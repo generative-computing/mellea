@@ -1139,7 +1139,8 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         messages: list[Message] = self.formatter.to_chat_messages(linearized_context)
 
         # Intrinsics render through IntrinsicsRewriter, which validates the conversation
-        # against a strict ChatCompletion whose message `content` must be a plain string.
+        # against a strict ChatCompletion whose message `content` must be a plain string
+        # (or None on a tool-call-only assistant turn).
         # Any multimodal content list fails that with a dozen pydantic errors naming
         # message variants the caller never chose, so reject it here with something
         # actionable. Mirrors LocalHFBackend, which guards its intrinsic path the same way
@@ -1346,14 +1347,14 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         # set tool_choice accordingly (e.g. "auto" or "required").
         intrinsic_tool_choice = "none"
 
-        tool_choice_value: str | None = intrinsic_tool_choice if use_tools else None
+        if use_tools:
+            api_params.setdefault("tool_choice", intrinsic_tool_choice)
 
         chat_response = _await_generation_reporting_error(
             self._async_client.chat.completions.create(
                 model=self._model_id,
                 messages=messages_dicts,  # type: ignore
                 tools=formatted_tools if use_tools else None,  # type: ignore
-                tool_choice=tool_choice_value,  # type: ignore
                 extra_body=extra_body,
                 **api_params,
             ),

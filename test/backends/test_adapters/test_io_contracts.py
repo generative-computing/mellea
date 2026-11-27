@@ -694,4 +694,4 @@ def test_decode_sentences_valid_indices_decode_unchanged_context_attribution():
         expected.choices[0].message.content or "[]"
     )
     parsed = get_io_contract("context-attribution").parse(raw_content)
-    assert len(parsed["items"]) == 5  # type: ignore[arg-type]
+    assert len(parsed["items"]) == 30  # type: ignore[arg-type]

@@ -1786,3 +1786,93 @@ async def test_probe_label_order_comes_from_io_yaml():
     assert result["token"] == "yes"
     assert result["labels"] == ["yes", "no"]
     assert set(result["label_logprobs"]) == {"yes", "no"}
+
+
+# ---------------------------------------------------------------------------
+# Tool calls and tool_choice on the intrinsic path (issue #1874)
+# ---------------------------------------------------------------------------
+
+
+def _get_weather(city: str) -> str:
+    """Get the weather for a city.
+
+    Args:
+        city: City name.
+    """
+    return "sunny"
+
+
+async def _intrinsic_request_kwargs(
+    ctx: ChatContext, model_options: dict | None = None, tool_calls: bool = False
+) -> dict:
+    """Run one intrinsic call against a mocked client and return its kwargs."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            ctx,
+            backend,
+            strategy=None,
+            model_options=model_options or {},
+            tool_calls=tool_calls,
+        )
+        await mot.avalue()
+    return dict(mock_create.call_args.kwargs)
+
+
+def _tool_options() -> dict:
+    from mellea.backends.tools import MelleaTool
+
+    return {ModelOption.TOOLS: [MelleaTool.from_callable(_get_weather)]}
+
+
+async def test_tool_call_history_reaches_request():
+    tool_call = {
+        "id": "w1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What's the weather in Paris?"))
+        .add(Message("assistant", "", tool_calls=[tool_call]))
+        .add(Message("tool", "sunny", tool_call_id="w1"))
+        .add(Message("assistant", "It is sunny."))
+    )
+    kwargs = await _intrinsic_request_kwargs(ctx)
+    tool_turns = [m for m in kwargs["messages"] if m.get("tool_calls")]
+    assert len(tool_turns) == 1
+    assert tool_turns[0]["content"] is None
+    assert tool_turns[0]["tool_calls"][0]["function"]["name"] == "get_weather"
+
+
+async def test_no_tool_choice_sent_without_tools():
+    # An explicit `"tool_choice": null` makes vLLM >= 0.23 reject any request
+    # that also includes structured_outputs, so the key must be absent.
+    kwargs = await _intrinsic_request_kwargs(_make_context())
+    assert "tool_choice" not in kwargs
+
+
+async def test_tool_choice_none_when_tools_declared():
+    kwargs = await _intrinsic_request_kwargs(
+        _make_context(), model_options=_tool_options(), tool_calls=True
+    )
+    assert kwargs["tools"]
+    assert kwargs["tool_choice"] == "none"
+
+
+async def test_caller_tool_choice_overrides_default():
+    kwargs = await _intrinsic_request_kwargs(
+        _make_context(),
+        model_options={**_tool_options(), ModelOption.TOOL_CHOICE: "auto"},
+        tool_calls=True,
+    )
+    assert kwargs["tool_choice"] == "auto"

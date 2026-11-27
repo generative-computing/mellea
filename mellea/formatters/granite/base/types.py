@@ -120,7 +120,7 @@ class _ChatMessageBase(pydantic.BaseModel, NoDefaultsMixin):
     """
 
     content: str | None = None
-    """The message's text content. ``None`` on tool-call-only assistant turns
+    """The message's text content. `None` on tool-call-only assistant turns
     (the OpenAI format: Granite 4.1+ templates handle it natively).
     Granite 3.x/4.0 templates require non-None content and are no longer
     supported on the intrinsics path."""
@@ -156,7 +156,7 @@ class DocumentMessage(_ChatMessageBase):
 class ToolCallFunction(pydantic.BaseModel, NoDefaultsMixin):
     """The function a tool call invokes: its name and arguments.
 
-    Part of the OpenAI tool-call format, nested inside :class:`ToolCall`.
+    Part of the OpenAI tool-call format, nested inside `ToolCall`.
 
     Attributes:
         name (str): The name of the tool to invoke.
@@ -179,7 +179,7 @@ class ToolCall(pydantic.BaseModel, NoDefaultsMixin):
     Attributes:
         id (str | None): An optional unique identifier for this tool call,
             used to correlate calls with their results.
-        type (str): Always ``"function"``.
+        type (str): Always `"function"`.
         function (ToolCallFunction): The function name and arguments.
     """
 
