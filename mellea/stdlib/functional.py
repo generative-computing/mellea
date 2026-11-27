@@ -13,7 +13,19 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Coroutine, Iterable
+from collections import deque
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Sequence,
+)
+from concurrent.futures import ThreadPoolExecutor
+from itertools import accumulate, islice
 from typing import Any, Literal, TypeVar, cast, overload
 
 from PIL import Image as PILImage
@@ -2258,3 +2270,344 @@ async def acall_tools(result: ModelOutputThunk, backend: Backend) -> list[ToolMe
 #   from mellea.stdlib.functional import call_tools   # ✓ new
 _call_tools = call_tools
 _acall_tools = acall_tools
+
+
+# --- map / accumulate / reduce over LLM calls ---
+
+ItemT = TypeVar("ItemT")
+OutT = TypeVar("OutT")
+StateT = TypeVar("StateT")
+
+MapStep = Callable[[ItemT, Context, Backend], tuple[OutT, Context]]
+AMapStep = Callable[[ItemT, Context, Backend], Awaitable[tuple[OutT, Context]]]
+AccumulateStep = Callable[[ItemT, StateT, Backend], tuple[OutT, StateT]]
+AAccumulateStep = Callable[[ItemT, StateT, Backend], Awaitable[tuple[OutT, StateT]]]
+
+
+def _check(items: object, parallelism: int = 1, fan_in: int = 2) -> None:
+    """Validate the arguments shared by the map, accumulate and reduce functions."""
+    if isinstance(items, (str, bytes)):
+        raise TypeError("items must be an iterable of items, not str or bytes")
+    if parallelism < 1:
+        raise ValueError("workers / concurrency must be >= 1")
+    if fan_in < 2:
+        raise ValueError("fan_in must be >= 2")
+
+
+async def _aiter(items: Iterable[ItemT] | AsyncIterable[ItemT]) -> AsyncIterator[ItemT]:
+    if isinstance(items, AsyncIterable):
+        async for item in items:
+            yield item
+    else:
+        for item in items:
+            yield item
+
+
+def prompt_each(
+    step: MapStep[ItemT, OutT],
+    items: Iterable[ItemT],
+    context: Context,
+    backend: Backend,
+    *,
+    workers: int = 1,
+) -> Iterator[OutT]:
+    """Call `step` on every item and yield the outputs lazily, in input order.
+
+    Nothing runs until iteration starts. At most `workers` calls run at once and up
+    to `2 * workers` items are queued ahead of the consumer. Every step receives the
+    same `context`; the context each step returns is discarded. To stop early, wrap
+    the result in `contextlib.closing`: queued calls never start, and running calls
+    finish and are discarded. Use a backend through either the sync or the async
+    interface, not both.
+
+    Args:
+        step: Function `(item, context, backend) -> (output, context)`, usually a
+            wrapper around `instruct`.
+        items: The items to process; consumed once.
+        context: Base context passed to every step.
+        backend: Backend passed to every step.
+        workers: Maximum number of concurrent calls.
+
+    Returns:
+        Iterator[OutT]: The step outputs, in input order.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+        ValueError: If `workers` is less than 1.
+    """
+    _check(items, workers)
+
+    def run() -> Iterator[OutT]:
+        pool = ThreadPoolExecutor(workers)
+        pending = deque[Any]()
+        try:
+            for item in items:
+                pending.append(pool.submit(step, item, context, backend))
+                if len(pending) >= 2 * workers:
+                    yield pending.popleft().result()[0]
+            while pending:
+                yield pending.popleft().result()[0]
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    return run()
+
+
+def aprompt_each(
+    step: AMapStep[ItemT, OutT],
+    items: Iterable[ItemT] | AsyncIterable[ItemT],
+    context: Context,
+    backend: Backend,
+    *,
+    concurrency: int = 1,
+) -> AsyncIterator[OutT]:
+    """Async version of `prompt_each`.
+
+    At most `concurrency` calls run at once. To stop early, wrap the result in
+    `contextlib.aclosing`: queued calls never start and running calls are cancelled.
+    A step that uses a non-`SimpleContext` should pass
+    `silence_context_type_warning=True` to `aact` / `ainstruct`.
+
+    Args:
+        step: Coroutine function `(item, context, backend) -> (output, context)`.
+        items: The items to process, sync or async; consumed once.
+        context: Base context passed to every step.
+        backend: Backend passed to every step.
+        concurrency: Maximum number of concurrent calls.
+
+    Returns:
+        AsyncIterator[OutT]: The step outputs, in input order.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+        ValueError: If `concurrency` is less than 1.
+    """
+    _check(items, concurrency)
+
+    async def run() -> AsyncIterator[OutT]:
+        sem = asyncio.Semaphore(concurrency)
+
+        async def call(item: ItemT) -> OutT:
+            async with sem:
+                return (await step(item, context, backend))[0]
+
+        pending = deque[asyncio.Task[OutT]]()
+        try:
+            async for item in _aiter(items):
+                pending.append(asyncio.create_task(call(item)))
+                if len(pending) >= 2 * concurrency:
+                    yield await pending.popleft()
+            while pending:
+                yield await pending.popleft()
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)  # cleanup only
+
+    return run()
+
+
+def prompt_accumulate(
+    step: AccumulateStep[ItemT, StateT, OutT],
+    items: Iterable[ItemT],
+    initial: StateT,
+    backend: Backend,
+) -> Iterator[OutT]:
+    """Call `step` on each item in order, passing each call the previous state.
+
+    Sequential and lazy: each `next()` makes exactly one call.
+
+    Args:
+        step: Function `(item, state, backend) -> (output, next_state)`.
+        items: The items to process; consumed once.
+        initial: The state passed to the first call.
+        backend: Backend passed to every step.
+
+    Returns:
+        Iterator[OutT]: The step outputs, in input order.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+    """
+    _check(items)
+    pairs = accumulate(
+        items,
+        lambda acc, item: step(item, acc[1], backend),
+        initial=cast(tuple[Any, Any], (None, initial)),
+    )
+    return (out for out, _ in islice(pairs, 1, None))
+
+
+def aprompt_accumulate(
+    step: AAccumulateStep[ItemT, StateT, OutT],
+    items: Iterable[ItemT] | AsyncIterable[ItemT],
+    initial: StateT,
+    backend: Backend,
+) -> AsyncIterator[OutT]:
+    """Async version of `prompt_accumulate`.
+
+    Args:
+        step: Coroutine function `(item, state, backend) -> (output, next_state)`.
+        items: The items to process, sync or async; consumed once.
+        initial: The state passed to the first call.
+        backend: Backend passed to every step.
+
+    Returns:
+        AsyncIterator[OutT]: The step outputs, in input order.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+    """
+    _check(items)
+
+    async def run() -> AsyncIterator[OutT]:
+        state = initial
+        async for item in _aiter(items):
+            out, state = await step(item, state, backend)
+            yield out
+
+    return run()
+
+
+def prompt_reduce(
+    step: MapStep[Sequence[ItemT], OutT],
+    items: Iterable[ItemT],
+    context: Context,
+    backend: Backend,
+) -> OutT:
+    """Call `step` once on all `items` and return its output.
+
+    Args:
+        step: Function `(group, context, backend) -> (result, context)`.
+        items: The items to reduce; consumed once.
+        context: Context passed to the step.
+        backend: Backend passed to the step.
+
+    Returns:
+        OutT: The step's output.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+        ValueError: If `items` is empty.
+    """
+    _check(items)
+    group = list(items)
+    if not group:
+        raise ValueError("items must not be empty")
+    return step(group, context, backend)[0]
+
+
+async def aprompt_reduce(
+    step: AMapStep[Sequence[ItemT], OutT],
+    items: Iterable[ItemT] | AsyncIterable[ItemT],
+    context: Context,
+    backend: Backend,
+) -> OutT:
+    """Async version of `prompt_reduce`; argument errors raise on `await`.
+
+    Args:
+        step: Coroutine function `(group, context, backend) -> (result, context)`.
+        items: The items to reduce, sync or async; consumed once.
+        context: Context passed to the step.
+        backend: Backend passed to the step.
+
+    Returns:
+        OutT: The step's output.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+        ValueError: If `items` is empty.
+    """
+    _check(items)
+    group = [item async for item in _aiter(items)]
+    if not group:
+        raise ValueError("items must not be empty")
+    return (await step(group, context, backend))[0]
+
+
+def prompt_tree_reduce(
+    step: MapStep[Sequence[ItemT], ItemT],
+    items: Iterable[ItemT],
+    context: Context,
+    backend: Backend,
+    *,
+    fan_in: int,
+    workers: int = 1,
+) -> ItemT:
+    """Reduce `items` to one value by repeatedly reducing groups of `fan_in`.
+
+    Splits the items into ordered groups of `fan_in`, reduces each group with `step`
+    (one `prompt_each` per level) and repeats on the results until one value remains.
+    `step` is called on every group, including a group of one, and must not depend on
+    how items are grouped; otherwise use `prompt_reduce`.
+
+    Args:
+        step: Function `(group, context, backend) -> (element, context)` returning the
+            same type it receives.
+        items: The items to reduce; consumed once.
+        context: Context passed to every step.
+        backend: Backend passed to every step.
+        fan_in: Group size; at least 2.
+        workers: Maximum number of concurrent calls per level.
+
+    Returns:
+        ItemT: The single remaining value.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+        ValueError: If `items` is empty, `fan_in` is less than 2 or `workers` is less
+            than 1.
+    """
+    _check(items, workers, fan_in)
+    level = list(items)
+    if not level:
+        raise ValueError("items must not be empty")
+    while True:
+        groups = [level[i : i + fan_in] for i in range(0, len(level), fan_in)]
+        level = list(prompt_each(step, groups, context, backend, workers=workers))
+        if len(level) == 1:
+            return level[0]
+
+
+async def aprompt_tree_reduce(
+    step: AMapStep[Sequence[ItemT], ItemT],
+    items: Iterable[ItemT] | AsyncIterable[ItemT],
+    context: Context,
+    backend: Backend,
+    *,
+    fan_in: int,
+    concurrency: int = 1,
+) -> ItemT:
+    """Async version of `prompt_tree_reduce`; argument errors raise on `await`.
+
+    Args:
+        step: Coroutine function `(group, context, backend) -> (element, context)`
+            returning the same type it receives.
+        items: The items to reduce, sync or async; consumed once.
+        context: Context passed to every step.
+        backend: Backend passed to every step.
+        fan_in: Group size; at least 2.
+        concurrency: Maximum number of concurrent calls per level.
+
+    Returns:
+        ItemT: The single remaining value.
+
+    Raises:
+        TypeError: If `items` is a `str` or `bytes`.
+        ValueError: If `items` is empty, `fan_in` is less than 2 or `concurrency` is
+            less than 1.
+    """
+    _check(items, concurrency, fan_in)
+    level = [item async for item in _aiter(items)]
+    if not level:
+        raise ValueError("items must not be empty")
+    while True:
+        groups = [level[i : i + fan_in] for i in range(0, len(level), fan_in)]
+        level = [
+            x
+            async for x in aprompt_each(
+                step, groups, context, backend, concurrency=concurrency
+            )
+        ]
+        if len(level) == 1:
+            return level[0]
