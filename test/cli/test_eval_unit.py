@@ -283,6 +283,17 @@ def test_create_session_litellm_string_model_passes_through(stub_backend):
     assert cls.call_args.kwargs["model_id"] == "ollama_chat/granite4.2:3b"
 
 
+def test_create_session_litellm_rejects_model_identifier_name(stub_backend):
+    """A `ModelIdentifier` has no LiteLLM name, so eval refuses it before building."""
+    cls = stub_backend("litellm")
+    with pytest.raises(ValueError) as excinfo:
+        create_session(backend="litellm", model="IBM_GRANITE_4_2_3B", max_tokens=8)
+    message = str(excinfo.value)
+    assert "IBM_GRANITE_4_2_3B" in message
+    assert "ollama_chat/granite4.2:3b" in message
+    cls.assert_not_called()
+
+
 # --- create_session thinking default ---
 
 _UNSET = object()  # THINKING is not in the options at all
