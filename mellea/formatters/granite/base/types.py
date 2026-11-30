@@ -119,11 +119,9 @@ class _ChatMessageBase(pydantic.BaseModel, NoDefaultsMixin):
     subclasses of this one.
     """
 
-    content: str | None = None
-    """The message's text content. `None` on tool-call-only assistant turns
-    (the OpenAI format: Granite 4.1+ templates handle it natively).
-    Granite 3.x/4.0 templates require non-None content and are no longer
-    supported on the intrinsics path."""
+    content: str
+    """The message's text content. Only `AssistantMessage` may have none (a
+    turn that only calls tools)."""
 
     def _keep_these_fields(self):
         return ("role",)
@@ -172,9 +170,9 @@ class ToolCallFunction(pydantic.BaseModel, NoDefaultsMixin):
 class ToolCall(pydantic.BaseModel, NoDefaultsMixin):
     """A single tool-call entry in the OpenAI format.
 
-    This is the format Granite 4.1+ models are trained with and what every
-    OpenAI-compatible backend produces.  Granite 3.x/4.0 models inlined tool
-    calls in message content and are no longer supported on the intrinsics path.
+    This is the format every OpenAI-compatible backend produces, and the one
+    the Granite 4.0 and 4.1 chat templates render. Granite 3.x chat templates
+    cannot render conversations with tool calls in this format.
 
     Attributes:
         id (str | None): An optional unique identifier for this tool call,
@@ -196,6 +194,10 @@ class AssistantMessage(_ChatMessageBase):
 
     Attributes:
         role (str): Always `"assistant"`, identifying the message sender.
+        content (str | None): The message's text content; `None` on a turn
+            that only calls tools (the OpenAI format). In a request, an
+            assistant turn has content, tool calls, or both
+            (`ChatCompletion` checks it).
         tool_calls (list[ToolCall] | None): Optional list of tool calls
             requested by the assistant during this turn.
         reasoning_content (str | None): Optional chain-of-thought or reasoning
@@ -203,6 +205,7 @@ class AssistantMessage(_ChatMessageBase):
     """
 
     role: Literal["assistant"] = "assistant"
+    content: str | None = None  # type: ignore[assignment]
     tool_calls: list[ToolCall] | None = None
     reasoning_content: str | None = None
 
@@ -406,6 +409,28 @@ class ChatCompletion(pydantic.BaseModel, NoDefaultsMixin):
     extra_body: VLLMExtraBody | None = Field(
         default=None, description=("Additional VLLM-specific arguments go here.")
     )
+
+    @pydantic.model_validator(mode="after")
+    def _validate_assistant_turns(self):
+        """Validate that every assistant turn has content or tool calls.
+
+        Only a request is checked: a model's response may come back with no
+        content (a server that strips tokens from it; see the result
+        processor's `logprobs_workaround`).
+
+        Raises:
+            ValueError: If an assistant message has neither content nor tool calls.
+        """
+        for i, message in enumerate(self.messages):
+            if (
+                isinstance(message, AssistantMessage)
+                and message.content is None
+                and not message.tool_calls
+            ):
+                raise ValueError(
+                    f"Assistant message {i} has neither content nor tool calls."
+                )
+        return self
 
     def _documents(self) -> list[Document] | None:
         """Fetch documents attached to chat completion.

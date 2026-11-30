@@ -143,3 +143,28 @@ def test_decode_history_sentences_skips_tool_call_turn():
     records = json.loads(content)
     assert [r["attribution_msg_index"] for r in records] == [2]
     assert records[0]["attribution_text"].startswith("18C.")
+
+
+@pytest.mark.parametrize("role", ["user", "system", "tool"])
+def test_only_assistant_turns_may_lack_content(role):
+    message = {"role": role, "content": None}
+    if role == "tool":
+        message["tool_call_id"] = "w1"
+    with pytest.raises(pydantic.ValidationError):
+        ChatCompletion.model_validate({"messages": [message]})
+
+
+def test_request_assistant_turn_needs_content_or_tool_calls():
+    with pytest.raises(pydantic.ValidationError, match="neither content nor tool"):
+        ChatCompletion.model_validate(
+            {"messages": [{"role": "user", "content": "Hi."}, {"role": "assistant"}]}
+        )
+
+
+def test_response_without_content_still_parses():
+    # A server may strip a response's content; the result processor's
+    # logprobs workaround recovers it, so parsing must not reject it.
+    response = ChatCompletionResponse.model_validate(
+        {"choices": [{"index": 0, "message": {"role": "assistant", "content": None}}]}
+    )
+    assert response.choices[0].message.content is None
