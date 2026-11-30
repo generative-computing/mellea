@@ -4,13 +4,16 @@
 """Unit tests for the Instruction component — init, jinja rendering, copy/repair, parts, format."""
 
 import base64
+from copy import deepcopy
 
 import pytest
 
+from mellea.backends.dummy import DummyBackend
 from mellea.core import (
     AudioBlock,
     AudioUrlBlock,
     CBlock,
+    GenerateLog,
     ImageBlock,
     ImageUrlBlock,
     ModelOutputThunk,
@@ -18,6 +21,7 @@ from mellea.core import (
     TemplateRepresentation,
 )
 from mellea.stdlib.components.instruction import Instruction
+from mellea.stdlib.session import MelleaSession
 
 # --- basic init ---
 
@@ -137,10 +141,139 @@ def test_user_variables_applied_to_icl_examples():
 
 
 def test_user_variables_applied_to_grounding_context():
+    """Grounding documents are data: `{{ ref }}` is not substituted."""
     ins = Instruction(
         grounding_context={"doc": "See {{ ref }}"}, user_variables={"ref": "section 3"}
     )
-    assert str(ins._grounding_context["doc"]) == "See section 3"
+    assert str(ins._grounding_context["doc"]) == "See {{ ref }}"
+
+
+def test_user_variables_do_not_mutate_caller_collections():
+    """Caller lists and dicts stay equal to a snapshot taken before the call."""
+    grounding_context = {"doc": "See {{ ref }}"}
+    requirement = Requirement(description="use {{ tone }}")
+    requirements: list[Requirement | str] = ["must be in {{ lang }}", requirement]
+    icl_examples = ["Example: {{ ex }}"]
+    before = deepcopy(
+        {
+            "grounding_context": grounding_context,
+            "requirement_text": [
+                item if isinstance(item, str) else item.description
+                for item in requirements
+            ],
+            "icl_examples": icl_examples,
+        }
+    )
+
+    ins = Instruction(
+        description="Task: {{ task }}",
+        requirements=requirements,
+        icl_examples=icl_examples,
+        grounding_context=grounding_context,
+        user_variables={
+            "task": "translate",
+            "lang": "French",
+            "tone": "formal",
+            "ex": "blue",
+            "ref": "section 3",
+        },
+    )
+
+    assert grounding_context == before["grounding_context"]
+    assert icl_examples == before["icl_examples"]
+    assert [
+        item if isinstance(item, str) else item.description for item in requirements
+    ] == before["requirement_text"]
+    assert requirements[1] is requirement
+    # Templating still applies to the copied description, requirements, and examples.
+    assert str(ins._description) == "Task: translate"
+    assert ins._requirements[0].description == "must be in French"
+    assert ins._requirements[1].description == "use formal"
+    assert str(ins._icl_examples[0]) == "Example: blue"
+
+
+def test_grounding_documents_with_template_syntax_are_unchanged():
+    """Jinja and Handlebars syntax in documents is passed through and does not raise."""
+    documents = {
+        "braces": "In Handlebars templates, write {{name}} to insert the user's name.",
+        "partial": "Handlebars partials are included with {{> partialName}}.",
+        "block": "{% if x %}yes{% endif %}",
+    }
+    ins = Instruction(
+        description="Answer: {{ question }}",
+        grounding_context=documents,
+        user_variables={"question": "How?", "name": "Ada", "x": "1"},
+    )
+    assert str(ins._description) == "Answer: How?"
+    for key, text in documents.items():
+        assert str(ins._grounding_context[key]) == text
+
+
+def test_user_variables_accept_cblock_grounding_document():
+    """A `CBlock` grounding value is valid when `user_variables` is set."""
+    document = CBlock("See {{ name }}")
+    ins = Instruction(
+        grounding_context={"doc": document}, user_variables={"name": "Ada"}
+    )
+    assert ins._grounding_context["doc"] is document
+    assert str(ins._grounding_context["doc"]) == "See {{ name }}"
+
+
+def test_user_variables_still_render_description_and_requirements():
+    """`{{ var }}` in the description and in requirement strings is still rendered."""
+    ins = Instruction(
+        description="Translate {{ text }}",
+        requirements=["must be in {{ lang }}"],
+        prefix="{{ prefix_word }}:",
+        user_variables={"text": "hello", "lang": "French", "prefix_word": "Answer"},
+    )
+    assert str(ins._description) == "Translate hello"
+    assert ins._requirements[0].description == "must be in French"
+    assert str(ins._prefix) == "Answer:"
+
+
+class _LoggedDummyBackend(DummyBackend):
+    """`DummyBackend` that stamps the `GenerateLog` synchronous `instruct` expects.
+
+    `DummyBackend` returns an already-computed thunk, so the post-generation
+    log that real backends attach never runs. `aact` asserts that log exists.
+    """
+
+    async def _generate_from_context(
+        self, action, ctx, *, format=None, model_options=None, tool_calls=False
+    ):
+        mot, new_ctx = await super()._generate_from_context(
+            action,
+            ctx,
+            format=format,
+            model_options=model_options,
+            tool_calls=tool_calls,
+        )
+        mot._generate_log = GenerateLog()
+        return mot, new_ctx
+
+
+def test_instruct_leaves_caller_grounding_context_unchanged():
+    """`m.instruct` does not rewrite the caller's grounding documents."""
+    grounding_context = {
+        "doc0": "In Handlebars templates, write {{name}} to insert the user's name.",
+        "doc1": "Handlebars partials are included with {{> partialName}}.",
+    }
+    original = deepcopy(grounding_context)
+    session = MelleaSession(_LoggedDummyBackend(responses=None))
+    session.instruct(
+        "Using the documents, answer: {{ question }}",
+        user_variables={"question": "How do I insert the user's name?"},
+        grounding_context=grounding_context,
+        strategy=None,
+    )
+    assert grounding_context == original
+    instruction = next(
+        item for item in session.ctx.as_list() if isinstance(item, Instruction)
+    )
+    shown = instruction.format_for_llm().args["grounding_context"]
+    assert str(shown["doc0"]) == original["doc0"]
+    assert str(shown["doc1"]) == original["doc1"]
 
 
 def test_user_variables_description_must_be_string():
