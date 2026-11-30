@@ -167,6 +167,8 @@ def create_session(
         model: Model ID or `ModelIdentifier` attribute name, or `None`
             to let the backend choose its own default model. The `"hf"`
             backend has no default of its own, so `None` selects Granite 4.2 3B.
+            The `"litellm"` backend takes only a LiteLLM model string, such
+            as `"ollama_chat/granite4.2:3b"`.
         max_tokens: Maximum number of tokens to generate, or `None` for
             the backend default.
         thinking: Force reasoning on or off, or `None` for the automatic
@@ -176,9 +178,10 @@ def create_session(
         A configured `MelleaSession` ready for generation.
 
     Raises:
-        ValueError: If `backend` is not one of the supported backend names, or
+        ValueError: If `backend` is not one of the supported backend names,
             if `backend` is `"openai"`, `model` is `None`, and
-            `OPENAI_BASE_URL` is not the OpenAI platform.
+            `OPENAI_BASE_URL` is not the OpenAI platform, or if `backend` is
+            `"litellm"` and `model` names a `ModelIdentifier`.
         Exception: Re-raised from backend or session construction if
             initialisation fails.
     """
@@ -246,14 +249,19 @@ def create_session(
             )
 
         elif backend_lower == "litellm":
+            # LiteLLM routes on a provider-prefixed string, and a ModelIdentifier
+            # has no such name, so refuse one instead of guessing a provider.
+            if isinstance(model_id, mellea.model_ids.ModelIdentifier):
+                raise ValueError(
+                    f"{model} is a ModelIdentifier name, which the litellm "
+                    "backend cannot route. Pass a LiteLLM model string to "
+                    "--model or --judge-model instead, such as "
+                    "ollama_chat/granite4.2:3b."
+                )
             from mellea.backends.litellm import LiteLLMBackend
 
-            # LiteLLM takes a plain string, so convert a resolved ModelIdentifier.
-            litellm_kwargs: dict[str, Any] = (
-                {} if model_id is None else {"model_id": str(model_id)}
-            )
             backend_instance = LiteLLMBackend(
-                **litellm_kwargs, model_options={ModelOption.MAX_NEW_TOKENS: max_tokens}
+                **model_kwargs, model_options={ModelOption.MAX_NEW_TOKENS: max_tokens}
             )
 
         else:

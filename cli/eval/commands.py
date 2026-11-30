@@ -25,7 +25,8 @@ def eval_run(
         "--model",
         help="Model for generating responses. If omitted, the backend picks its own "
         "default (hf: Granite 4.2 3B). With openai, --model is required unless "
-        "OPENAI_BASE_URL is the OpenAI platform.",
+        "OPENAI_BASE_URL is the OpenAI platform. With litellm, pass a LiteLLM "
+        "model string such as ollama_chat/granite4.2:3b.",
     ),
     max_gen_tokens: int = typer.Option(
         256, "--max-gen-tokens", help="Max tokens to generate for responses"
@@ -41,7 +42,8 @@ def eval_run(
         "--judge-model",
         help="Model for the judge. If omitted, the judge backend picks its own "
         "default; it does not reuse --model (hf: Granite 4.2 3B). With openai, "
-        "--judge-model is required unless OPENAI_BASE_URL is the OpenAI platform.",
+        "--judge-model is required unless OPENAI_BASE_URL is the OpenAI platform. "
+        "With litellm, pass a LiteLLM model string as for --model.",
     ),
     max_judge_tokens: int = typer.Option(
         256, "--max-judge-tokens", help="Max tokens for the judge model's judgement."
@@ -74,7 +76,8 @@ def eval_run(
     When `--model` or `--judge-model` is omitted, that backend chooses its own
     default model (for `hf`, Granite 4.2 3B). The judge does not reuse
     `--model`. With `openai`, a model is required unless `OPENAI_BASE_URL` is
-    the OpenAI platform.
+    the OpenAI platform. With `litellm`, a model must be a LiteLLM model string
+    such as `ollama_chat/granite4.2:3b`, not a `ModelIdentifier` name.
 
     Reasoning tokens count against `--max-gen-tokens` and `--max-judge-tokens`,
     so thinking is turned off for `ollama`, `hf`, Ollama-routed `litellm`
@@ -104,12 +107,13 @@ def eval_run(
         model: Model for the generation backend, or `None` to let the backend
             choose its own default (Granite 4.2 3B for `hf`). With `openai`, a
             model is required unless `OPENAI_BASE_URL` is the OpenAI platform.
+            With `litellm`, it must be a LiteLLM model string.
         max_gen_tokens: Maximum tokens to generate for each response.
         judge_backend: Judge backend name, or `None` to reuse the generation
             backend.
         judge_model: Model for the judge, or `None` to let the judge backend
             choose its own default. This does not fall back to `model`. The
-            `hf` and `openai` rules are the same as for `model`.
+            `hf`, `openai`, and `litellm` rules are the same as for `model`.
         max_judge_tokens: Maximum tokens for the judge model's output.
         thinking: Force reasoning on or off for both models, or `None` for
             the automatic per-backend default.
