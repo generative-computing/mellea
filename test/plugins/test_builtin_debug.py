@@ -117,6 +117,46 @@ class TestGenerationPreCallPlugin:
         assert any("GEN-PRE-CALL" in r.message for r in caplog.records)
         assert any("no-id" in r.message for r in caplog.records)
 
+    async def test_generation_pre_call_logs_model_from_payload(self, caplog) -> None:
+        """Pre-call hook logs model from payload.model."""
+        register(log_generation_pre_call)
+
+        payload = GenerationPreCallPayload(
+            action="test action",
+            context=MagicMock(),
+            generation_id="gen-123",
+            model="granite-4",
+        )
+
+        with caplog.at_level(
+            logging.DEBUG, logger="mellea.plugins.builtin_debug.generation"
+        ):
+            await invoke_hook(HookType.GENERATION_PRE_CALL, payload)
+
+        assert any("model=granite-4" in r.message for r in caplog.records)
+        assert not any("model=unknown" in r.message for r in caplog.records)
+
+    @pytest.mark.parametrize("model", [None, ""])
+    async def test_generation_pre_call_falls_back_to_unknown_when_model_empty(
+        self, caplog, model: str | None
+    ) -> None:
+        """Pre-call hook falls back to model=unknown when payload.model is None or empty."""
+        register(log_generation_pre_call)
+
+        payload = GenerationPreCallPayload(
+            action="test action",
+            context=MagicMock(),
+            generation_id="gen-123",
+            model=model,
+        )
+
+        with caplog.at_level(
+            logging.DEBUG, logger="mellea.plugins.builtin_debug.generation"
+        ):
+            await invoke_hook(HookType.GENERATION_PRE_CALL, payload)
+
+        assert any("model=unknown" in r.message for r in caplog.records)
+
 
 class TestGenerationPostCallPlugin:
     """Tests for log_generation_post_call hook."""
@@ -184,6 +224,74 @@ class TestGenerationPostCallPlugin:
 
         assert any("GEN-POST-CALL" in r.message for r in caplog.records)
         assert any("(no value)" in r.message for r in caplog.records)
+
+    async def test_generation_post_call_logs_model_from_generation_metadata(
+        self, caplog
+    ) -> None:
+        """Post-call hook logs model from payload.model_output.generation.model without backend_name."""
+        register(log_generation_post_call)
+
+        model_output = MagicMock()
+        model_output.value = "test response"
+        model_output.generation = MagicMock()
+        model_output.generation.model = "granite-4"
+        model_output.generation.usage = None
+
+        payload = GenerationPostCallPayload(
+            model_output=model_output, generation_id="gen-123", latency_ms=42.0
+        )
+
+        with caplog.at_level(
+            logging.DEBUG, logger="mellea.plugins.builtin_debug.generation"
+        ):
+            await invoke_hook(HookType.GENERATION_POST_CALL, payload)
+
+        assert any("model=granite-4" in r.message for r in caplog.records)
+        assert not any("model=unknown" in r.message for r in caplog.records)
+
+    async def test_generation_post_call_falls_back_to_unknown_when_generation_model_none(
+        self, caplog
+    ) -> None:
+        """Post-call hook falls back to model=unknown when generation.model is None."""
+        register(log_generation_post_call)
+
+        model_output = MagicMock()
+        model_output.value = "test response"
+        model_output.generation = MagicMock()
+        model_output.generation.model = None
+        model_output.generation.usage = None
+
+        payload = GenerationPostCallPayload(
+            model_output=model_output, generation_id="gen-123", latency_ms=10.0
+        )
+
+        with caplog.at_level(
+            logging.DEBUG, logger="mellea.plugins.builtin_debug.generation"
+        ):
+            await invoke_hook(HookType.GENERATION_POST_CALL, payload)
+
+        assert any("model=unknown" in r.message for r in caplog.records)
+
+    async def test_generation_post_call_falls_back_to_unknown_when_generation_none(
+        self, caplog
+    ) -> None:
+        """Post-call hook falls back to model=unknown when model_output.generation is None."""
+        register(log_generation_post_call)
+
+        model_output = MagicMock()
+        model_output.value = "test response"
+        model_output.generation = None
+
+        payload = GenerationPostCallPayload(
+            model_output=model_output, generation_id="gen-123", latency_ms=10.0
+        )
+
+        with caplog.at_level(
+            logging.DEBUG, logger="mellea.plugins.builtin_debug.generation"
+        ):
+            await invoke_hook(HookType.GENERATION_POST_CALL, payload)
+
+        assert any("model=unknown" in r.message for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------

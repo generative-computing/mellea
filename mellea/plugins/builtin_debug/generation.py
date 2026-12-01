@@ -112,14 +112,10 @@ async def log_generation_pre_call(
     """Log request details before calling the LLM.
 
     Args:
-        payload: GenerationPreCallPayload containing action, generation_id.
-        ctx: Plugin context for hook execution; backend_name is in global_context.state.
+        payload: GenerationPreCallPayload containing action, generation_id, and model.
+        ctx: Plugin context for hook execution.
     """
-    model_id = "unknown"
-    if ctx and hasattr(ctx, "global_context") and ctx.global_context:
-        gc_state = getattr(ctx.global_context, "state", {})
-        if gc_state:
-            model_id = gc_state.get("backend_name", "unknown")
+    model_id = payload.model or "unknown"
     gen_id = payload.generation_id or "no-id"
 
     # Extract all data from the action
@@ -166,14 +162,15 @@ async def log_generation_post_call(
     """Log response details after LLM returns.
 
     Args:
-        payload: GenerationPostCallPayload containing model_output, generation_id, latency_ms.
-        ctx: Plugin context for hook execution; backend_name is in global_context.state.
+        payload: GenerationPostCallPayload containing model_output (with
+            generation.model), generation_id, and latency_ms.
+        ctx: Plugin context for hook execution.
     """
-    model_id = "unknown"
-    if ctx and hasattr(ctx, "global_context") and ctx.global_context:
-        gc_state = getattr(ctx.global_context, "state", {})
-        if gc_state:
-            model_id = gc_state.get("backend_name", "unknown")
+    model_output = payload.model_output
+    gen = (
+        getattr(model_output, "generation", None) if model_output is not None else None
+    )
+    model_id = getattr(gen, "model", None) or "unknown"
 
     gen_id = payload.generation_id or "no-id"
     latency_ms = payload.latency_ms or 0
