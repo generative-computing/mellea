@@ -2658,6 +2658,28 @@ def test_unload_peft_adapter_tolerates_peft_also_having_nothing_registered():
     backend.unload_peft_adapter("never-registered_alora")  # must not raise
 
 
+def _make_hf_backend_stub():
+    """Construct a LocalHFBackend without loading a model.
+
+    Bypasses `__init__` because the real constructor downloads weights. We only
+    need `from_mellea_model_opts_map` for the round-trip mapping check.
+    """
+    backend = LocalHFBackend.__new__(LocalHFBackend)
+    backend.from_mellea_model_opts_map = {  # type: ignore[attr-defined]
+        ModelOption.STOP_SEQUENCES: "stop_strings"
+    }
+    return backend
+
+
+def test_hf_stop_sequences_maps_to_stop_strings():
+    backend = _make_hf_backend_stub()
+    kwargs = backend._make_backend_specific_and_remove(
+        {ModelOption.STOP_SEQUENCES: ["END"]}
+    )
+    assert kwargs["stop_strings"] == ["END"]
+    assert ModelOption.STOP_SEQUENCES not in kwargs
+
+
 def test_seed_forces_do_sample_true(stub_backend):
     """Issue #40: a seed alone must flip do_sample=True so it isn't ignored."""
     out = _call(stub_backend, {ModelOption.SEED: 42})
