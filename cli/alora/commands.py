@@ -373,7 +373,9 @@ def alora_add_readme(
         help="Adapter layout of the target repository: 'auto' looks it up on "
         "Hugging Face with read-only requests and asks when it cannot be "
         "verified, 'intrinsic' is <name>/<base-model>/<lora|alora>/, and 'flat' "
-        "is the repository root. 'intrinsic' and 'flat' make no requests.",
+        "is the repository root. Without a token 'auto' skips the requests and "
+        "asks which layout you intend to upload; with no terminal to ask on it "
+        "exits and asks for --layout. 'intrinsic' and 'flat' make no requests.",
     ),
 ):
     """Generate and upload an INTRINSIC_README.md for a trained adapter.
@@ -397,7 +399,8 @@ def alora_add_readme(
     instead; a token is only required to upload the README.
 
     Prerequisites:
-        Hugging Face token available (set `HF_TOKEN` or run `hf auth login`).
+        Hugging Face token, needed to upload the README and for `--layout auto`
+        to inspect the repository (set `HF_TOKEN` or run `hf auth login`).
         An LLM backend available for README generation.
 
     Output:
