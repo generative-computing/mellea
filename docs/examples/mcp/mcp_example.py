@@ -17,10 +17,7 @@ Usage:
 import io
 from contextlib import redirect_stdout
 
-try:
-    from mcp.server.mcpserver import MCPServer  # mcp 2.x
-except ImportError:
-    from mcp.server.fastmcp import FastMCP as MCPServer  # mcp 1.x
+from mcp.server.mcpserver import MCPServer
 
 from mellea import MelleaSession
 from mellea.backends import ModelOption, model_ids

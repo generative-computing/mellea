@@ -13,9 +13,6 @@ and call it from Claude Desktop, Cursor, or any MCP-compatible client.
 
 **Prerequisites:** `pip install mellea`, `pip install "mcp[cli]"`, Ollama running locally.
 
-> **Note:** `MCPServer` is the server class in mcp 2.x; it was called `FastMCP` in
-> mcp 1.x. The examples below import whichever one is installed.
-
 ## Creating an MCP server
 
 Decorate any function with `@mcp.tool()`. The docstring becomes the tool description
@@ -24,10 +21,7 @@ visible to the AI client.
 ```python
 # Requires: mcp[cli], mellea[ollama]
 # Returns: str
-try:
-    from mcp.server.mcpserver import MCPServer  # mcp 2.x
-except ImportError:
-    from mcp.server.fastmcp import FastMCP as MCPServer  # mcp 1.x
+from mcp.server.mcpserver import MCPServer
 from mellea import MelleaSession
 from mellea.backends import ModelOption, model_ids
 from mellea.backends.ollama import OllamaModelBackend
@@ -74,10 +68,7 @@ A single `MCPServer` instance can expose multiple tools, resources, and prompts:
 ```python
 # Requires: mcp[cli], mellea[ollama]
 # Returns: str
-try:
-    from mcp.server.mcpserver import MCPServer  # mcp 2.x
-except ImportError:
-    from mcp.server.fastmcp import FastMCP as MCPServer  # mcp 1.x
+from mcp.server.mcpserver import MCPServer
 from mellea import MelleaSession, generative, start_session
 from mellea.backends.ollama import OllamaModelBackend
 from typing import Literal

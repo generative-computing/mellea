@@ -21,13 +21,13 @@ Mellea's shared background event loop via `_run_async_in_thread`.
 """
 
 import asyncio
-import importlib
 import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 try:
+    import httpx2
     from mcp import ClientSession, StdioServerParameters, stdio_client
     from mcp.client.sse import sse_client
     from mcp.client.streamable_http import streamable_http_client
@@ -38,17 +38,10 @@ try:
         ResourceLink,
         TextContent,
         TextResourceContents,
-        Tool,
     )
-
-    # mcp 2.x renamed the model fields to snake_case (`inputSchema` ->
-    # `input_schema`) and moved its HTTP stack from `httpx` to `httpx2`. The
-    # client below follows whichever major version is installed.
-    _MCP_V2 = "input_schema" in Tool.model_fields
-    httpx: Any = importlib.import_module("httpx2" if _MCP_V2 else "httpx")
 except ImportError as e:
     raise ImportError(
-        "MCP integration requires the `mcp` and `httpx` packages. "
+        "MCP integration requires the `mcp` and `httpx2` packages. "
         "Please install mellea with tools support: uv add 'mellea[tools]'"
     ) from e
 
@@ -56,14 +49,6 @@ from mellea.backends.tools import MelleaTool
 from mellea.helpers.event_loop_helper import _run_async_in_thread
 
 logger = logging.getLogger(__name__)
-
-
-def _field(obj: Any, snake: str, camel: str) -> Any:
-    """Read a model field that mcp 2.x spells `snake` and mcp 1.x spells `camel`."""
-    try:
-        return getattr(obj, snake)
-    except AttributeError:
-        return getattr(obj, camel)
 
 
 class MCPToolSpec:
@@ -152,7 +137,9 @@ async def discover_mcp_tools(connection: dict[str, Any]) -> list[MCPToolSpec]:
             MCPToolSpec(
                 name=tool.name,
                 description=tool.description or "",
-                input_schema=_field(tool, "input_schema", "inputSchema") or {},
+                input_schema=(
+                    tool.input_schema if tool.input_schema is not None else {}
+                ),
                 connection=connection,
             )
             for tool in result.tools
@@ -268,21 +255,18 @@ async def _open_session(
     read_timeout: float = connection.get("read_timeout", 300.0)
 
     if transport == "streamable_http":
-        timeout = httpx.Timeout(
+        timeout = httpx2.Timeout(
             connect=connect_timeout,
             read=read_timeout,
             write=connect_timeout,
             pool=connect_timeout,
         )
-        async with httpx.AsyncClient(
+        async with httpx2.AsyncClient(
             headers=connection.get("headers", {}), timeout=timeout
         ) as http_client:
             async with streamable_http_client(
                 connection["url"], http_client=http_client
-            ) as streams:
-                # mcp 1.x yields (read, write, get_session_id); mcp 2.x yields
-                # (read, write).
-                read, write = streams[0], streams[1]
+            ) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     yield session
@@ -320,7 +304,7 @@ async def _execute_tool(
     """Open a session, invoke the tool, and flatten the result to a string."""
     async with _open_session(connection) as session:
         result = await session.call_tool(tool_name, arguments=kwargs)
-        if _field(result, "is_error", "isError"):
+        if result.is_error:
             error_parts = [
                 b.text for b in (result.content or []) if isinstance(b, TextContent)
             ]
@@ -336,7 +320,7 @@ async def _execute_tool(
                 ):
                     parts.append(block.resource.text)
                 elif isinstance(block, (ImageContent, AudioContent)):
-                    parts.append(f"[binary: {_field(block, 'mime_type', 'mimeType')}]")
+                    parts.append(f"[binary: {block.mime_type}]")
                 elif isinstance(block, ResourceLink):
                     try:
                         resource_result = await session.read_resource(block.uri)
@@ -344,9 +328,7 @@ async def _execute_tool(
                             if isinstance(item, TextResourceContents):
                                 parts.append(item.text)
                             else:
-                                mime = (
-                                    _field(item, "mime_type", "mimeType") or "unknown"
-                                )
+                                mime = item.mime_type or "unknown"
                                 parts.append(f"[binary: {mime}]")
                     except Exception:
                         logger.debug(
@@ -355,7 +337,7 @@ async def _execute_tool(
                         parts.append(f"[resource: {block.uri}]")
                 elif isinstance(block, EmbeddedResource):
                     # BlobResourceContents
-                    mime = _field(block.resource, "mime_type", "mimeType") or "unknown"
+                    mime = block.resource.mime_type or "unknown"
                     parts.append(f"[binary: {mime}]")
             return "\n".join(parts) if parts else ""
         return ""

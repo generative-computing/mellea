@@ -3,32 +3,16 @@
 
 """Minimal MCP server for the transport tests in `test_mcp_transports.py`.
 
-Runs on both mcp 1.x (`FastMCP`) and mcp 2.x (`MCPServer`).
-
 Usage:
     python mcp_test_server.py stdio
     python mcp_test_server.py streamable_http <port>
     python mcp_test_server.py sse <port>
 """
 
-import importlib
 import sys
-from typing import Any
 
-
-def _load() -> tuple[Any, Any]:
-    """Return (server class, ToolError) for whichever mcp major is installed."""
-    try:
-        server_mod = importlib.import_module("mcp.server.mcpserver")
-        errors_mod = importlib.import_module("mcp.server.mcpserver.exceptions")
-        return server_mod.MCPServer, errors_mod.ToolError
-    except ImportError:  # mcp 1.x
-        server_mod = importlib.import_module("mcp.server.fastmcp")
-        errors_mod = importlib.import_module("mcp.server.fastmcp.exceptions")
-        return server_mod.FastMCP, errors_mod.ToolError
-
-
-MCPServer, ToolError = _load()
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 server = MCPServer("mellea-test-server")
 

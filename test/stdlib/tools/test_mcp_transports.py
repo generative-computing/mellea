@@ -6,7 +6,7 @@
 `test_mcp.py` mocks `_open_session`, so the transport code (HTTP client
 construction, stream unpacking, session setup) never runs there. These tests
 start `mcp_test_server.py` in a subprocess and talk to it over stdio,
-Streamable HTTP and SSE. They run unchanged on mcp 1.x and mcp 2.x.
+Streamable HTTP and SSE.
 """
 
 import socket
