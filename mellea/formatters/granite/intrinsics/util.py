@@ -39,7 +39,7 @@ def output_type(config: dict) -> str:
 
 
 def json_field(value: object) -> object:
-    """A JSON-valued configuration field (``response_format``), parsed.
+    """A JSON-valued configuration field (`response_format`), parsed.
 
     Args:
         value: The field as written (a JSON string) or already parsed.

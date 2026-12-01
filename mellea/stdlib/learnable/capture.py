@@ -3,13 +3,13 @@
 
 """Capture: run a driver over episodes, record every learnable call, score them, write them.
 
-An *episode* is ``(key, run)``: ``run()`` is plain driver code that calls
+An *episode* is `(key, run)`: `run()` is plain driver code that calls
 learnable functions (an environment's loop, a simulated user, recorded
 traffic), so a conversation's next input can depend on the last output.
-``capture`` runs each episode under a ``Recorder``, which keeps its calls as a
+`capture` runs each episode under a `Recorder`, which keeps its calls as a
 tree: the driver's own calls, each holding the calls its body made. Then, the
 episode ended, it scores every call the body left unscored, with
-``score(record, episode)``, which sees the whole tree, so what followed the
+`score(record, episode)`, which sees the whole tree, so what followed the
 call; and it writes the episode's top-level calls together, one row each with
 its nested calls inside, kept or not, each with its episode's key and number of
 top-level calls. So a rerun skips the episodes already written and writes again
@@ -27,19 +27,19 @@ capture([(key, lambda t=t: run(t)) for key, t in tickets],
         Path("shard_0.jsonl.gz"), shard="0/8", score=score, student=backend)
 ```
 
-``student=backend`` names the backend whose rendering defines the student's
+`student=backend` names the backend whose rendering defines the student's
 input (the base model's chat template): each call is rendered by it before its
-body runs, and that request is the prompt. ``sft_rows`` turns the kept thunks
+body runs, and that request is the prompt. `sft_rows` turns the kept thunks
 of one function, at any depth, into TRL's conversational prompt-completion
-rows; ``preference_rows`` pairs a call's kept thunks with its others into TRL's
+rows; `preference_rows` pairs a call's kept thunks with its others into TRL's
 preference rows. Every thunk is written, kept or not: those not kept are the
 other side of preferences, and later of RL.
 
 The name is a CUDA graph's: run the real operations once, under a recording
-mode, and keep a replayable record of them for a later step (``instantiate``,
+mode, and keep a replayable record of them for a later step (`instantiate`,
 then training) to learn from. Nothing is trained here.
 
-An output path ending in ``.gz`` is written gzip-compressed (``read_rows``
+An output path ending in `.gz` is written gzip-compressed (`read_rows`
 reads either): every record holds its request's full conversation, so the
 records of a long conversation repeat it, and compress well.
 """
@@ -197,40 +197,40 @@ def capture(
     student: Backend | None = None,
     log: Callable[[str], None] | None = print,
 ) -> dict[str, Any]:
-    """Run the episodes, and write every learnable call they made to ``out``.
+    """Run the episodes, and write every learnable call they made to `out`.
 
-    Scoring: ``score`` is called once for every record, at any depth, whose
-    ``scores`` the body left ``None``, in start order, and its whole list
+    Scoring: `score` is called once for every record, at any depth, whose
+    `scores` the body left `None`, in start order, and its whole list
     assigned at once; a record the body scored is not scored again. It receives
     the record and the episode's whole tree, so it can judge a nested call
     against what an enclosing or a sibling call did, and a call against what
-    followed it. Without ``score``, unscored records stay unscored, which
+    followed it. Without `score`, unscored records stay unscored, which
     training reads as every thunk kept.
 
     Args:
-        episodes: ``(key, run)`` pairs; ``run()`` is the episode's driver.
+        episodes: `(key, run)` pairs; `run()` is the episode's driver.
         out: The JSONL file the records go to (appended); gzip-compressed if
-            its name ends in ``.gz``.
-        shard: ``"k/n"``: every n-th episode from the k-th.
-        resume: Skip the episodes ``out`` already holds whole.
-        score: ``score(record, episode)``: one ``Score`` per thunk of
-            ``record``, given the episode's top-level records.
+            its name ends in `.gz`.
+        shard: `"k/n"`: every n-th episode from the k-th.
+        resume: Skip the episodes `out` already holds whole.
+        score: `score(record, episode)`: one `Score` per thunk of
+            `record`, given the episode's top-level records.
         record: A top-level record's row, its nested calls included (default
-            ``Record.to_json``); the episode's key and number of top-level
+            `Record.to_json`); the episode's key and number of top-level
             calls are added to it.
         meta: The run's own notes (the code's version, its settings), written
-            with every row as ``run``.
-        keep: Which calls of each function are written (``Recorder``'s
-            ``keep``; ``every(n)`` writes one in n), counted per episode.
+            with every row as `run`.
+        keep: Which calls of each function are written (`Recorder`'s
+            `keep`; `every(n)` writes one in n), counted per episode.
         student: The backend whose rendering defines the student's input
-            (``Recorder``'s ``student``): each call's ``request``, what
-            ``sft_rows`` trains on. One per capture; without it, the rows hold
+            (`Recorder`'s `student`): each call's `request`, what
+            `sft_rows` trains on. One per capture; without it, the rows hold
             no request and cannot be trained on.
-        log: Where a line per episode goes (``None``: nowhere).
+        log: Where a line per episode goes (`None`: nowhere).
 
     Returns:
-        ``{"episodes", "calls", "kept", "thunks", "failed"}``: what this run
-        wrote (``calls``: at every depth; ``kept``: calls whose own thunk, the
+        `{"episodes", "calls", "kept", "thunks", "failed"}`: what this run
+        wrote (`calls`: at every depth; `kept`: calls whose own thunk, the
         first, was kept) and the keys of the episodes that failed (run again to
         write them). An episode fails if its driver raises, or if a scorer
         raises or returns a list of the wrong length.
@@ -318,24 +318,24 @@ def _request(r: dict[str, Any]) -> dict[str, Any]:
 def sft_rows(
     rows: Iterable[dict[str, Any]], function: Learnable | str
 ) -> list[dict[str, Any]]:
-    """The kept thunks of ``function`` as TRL's conversational prompt-completion rows.
+    """The kept thunks of `function` as TRL's conversational prompt-completion rows.
 
-    Each is ``{"prompt": messages, "completion": [assistant message], "tools"}``:
+    Each is `{"prompt": messages, "completion": [assistant message], "tools"}`:
     the prompt and the tools are the call's rendered request (the student's
     input, as its backend sends it; nothing privileged is in it), the
-    completion a thunk's response. The calls of ``function`` are found at any
+    completion a thunk's response. The calls of `function` are found at any
     depth.
 
     Args:
-        rows: Written rows (as ``Record.to_json`` writes them: ``function``,
-            ``request``, ``thunks``, ``scores`` and the nested ``calls``).
+        rows: Written rows (as `Record.to_json` writes them: `function`,
+            `request`, `thunks`, `scores` and the nested `calls`).
         function: The learnable function, or its qualified name.
 
     Returns:
         One row per thunk kept, in order.
 
     Raises:
-        ValueError: If a record of ``function`` holds no request (recorded
+        ValueError: If a record of `function` holds no request (recorded
             without a student backend).
     """
     out = []
@@ -358,20 +358,20 @@ def preference_rows(
 ) -> list[dict[str, Any]]:
     """Each call's kept thunks against its others, as TRL's preference rows.
 
-    Each is ``{"prompt": messages, "chosen": [assistant message], "rejected":
-    [assistant message], "tools", "meta"}`` (``meta``: the two thunks' own,
+    Each is `{"prompt": messages, "chosen": [assistant message], "rejected":
+    [assistant message], "tools", "meta"}` (`meta`: the two thunks' own,
     for analysis). The prompt and the tools are the call's rendered request,
-    as for ``sft_rows``. The calls of ``function`` are found at any depth.
+    as for `sft_rows`. The calls of `function` are found at any depth.
 
     Args:
-        rows: Written rows, as for ``sft_rows``.
+        rows: Written rows, as for `sft_rows`.
         function: The learnable function, or its qualified name.
 
     Returns:
         One row per (kept, not kept) pair of a call's thunks, in order.
 
     Raises:
-        ValueError: If a record of ``function`` holds no request (recorded
+        ValueError: If a record of `function` holds no request (recorded
             without a student backend).
     """
     out = []

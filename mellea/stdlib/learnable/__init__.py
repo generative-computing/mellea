@@ -3,17 +3,17 @@
 
 """Learning functions into adapters.
 
-* ``learnable``: ``@learnable`` functions (each an ``AdapterFunction`` whose
-  teacher is its body, which returns its ``demonstration``), the policy that
-  answers a call (``Learnable.policy``;
-  ``adapter_student`` serves the trained adapter), and the ``Record`` each call
-  leaves inside a ``Recorder`` (a tree: each record holds the calls its body
-  made, and the call as the student backend renders it; ``keep`` and
-  ``every`` record only some).
-* ``capture``: a driver run over episodes, its calls scored and written
-  (``read_rows`` reads them back); ``sft_rows`` and ``preference_rows``, the
+* `learnable`: `@learnable` functions (each an `AdapterFunction` whose
+  teacher is its body, which returns its `demonstration`), the policy that
+  answers a call (`Learnable.policy`;
+  `adapter_student` serves the trained adapter), and the `Record` each call
+  leaves inside a `Recorder` (a tree: each record holds the calls its body
+  made, and the call as the student backend renders it; `keep` and
+  `every` record only some).
+* `capture`: a driver run over episodes, its calls scored and written
+  (`read_rows` reads them back); `sft_rows` and `preference_rows`, the
   thunks as training rows.
-* ``instantiate``: the functions of a tree learned inner first, each pass
+* `instantiate`: the functions of a tree learned inner first, each pass
   captured again with the students trained so far installed.
 """
 

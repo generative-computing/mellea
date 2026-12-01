@@ -167,29 +167,29 @@ def instantiate(
     See the module's docstring for the loop.
 
     Args:
-        episodes: ``(key, run)`` pairs, as ``capture`` takes them; run once per
-            level, so each ``run()`` must start afresh.
-        out_dir: Where each pass's rows go (``pass_<L>.jsonl.gz``).
+        episodes: `(key, run)` pairs, as `capture` takes them; run once per
+            level, so each `run()` must start afresh.
+        out_dir: Where each pass's rows go (`pass_<L>.jsonl.gz`).
         functions: Every learnable function the episodes call, at any depth.
-        train: ``train(fn, rows_path)``: ``fn``'s student, trained on those
+        train: `train(fn, rows_path)`: `fn`'s student, trained on those
             rows.
-        score: Passed to ``capture`` on every pass.
-        record: Passed to ``capture`` on every pass; it must keep each row's
-            ``function`` and ``calls``.
-        meta: Passed to ``capture`` on every pass.
+        score: Passed to `capture` on every pass.
+        record: Passed to `capture` on every pass; it must keep each row's
+            `function` and `calls`.
+        meta: Passed to `capture` on every pass.
         student: The backend whose rendering defines every call's input,
-            passed to ``capture`` on every pass (``train`` reads the rows'
+            passed to `capture` on every pass (`train` reads the rows'
             requests).
-        log: Where progress goes (``None``: nowhere); passed to ``capture``.
+        log: Where progress goes (`None`: nowhere); passed to `capture`.
 
     Returns:
         Each function's student, by qualified name. They are no longer
-        installed, so install them (``policy``) to serve.
+        installed, so install them (`policy`) to serve.
 
     Raises:
         ValueError: If the episodes call a learnable function not in
-            ``functions``, if one in ``functions`` is never called, or if a row
-            has no ``function`` or ``calls``.
+            `functions`, if one in `functions` is never called, or if a row
+            has no `function` or `calls`.
         RuntimeError: If an episode fails on any pass.
     """
     episodes = list(episodes)

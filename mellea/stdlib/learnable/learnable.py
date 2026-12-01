@@ -3,8 +3,8 @@
 
 """Learnable functions: adapter functions whose teacher is a Python body.
 
-A *learnable function* is an ordinary Python function marked ``@learnable``.
-It declares an `AdapterFunction` (``mellea.stdlib.components.intrinsic``): a
+A *learnable function* is an ordinary Python function marked `@learnable`.
+It declares an `AdapterFunction` (`mellea.stdlib.components.intrinsic`): a
 call to a model, what it reads, which tools it is served with, what it may
 output. Its body is the teacher, and can be anything (model calls, an
 instruct-validate-repair loop, an RL policy, code). Learning it is emulation: a
@@ -14,63 +14,63 @@ the body's own business.
 
 The signature is the call:
 
-* At most one parameter is typed as a ``Context``: the **context argument**,
-  the conversation the call takes place in (the call's ``ctx``). The others
+* At most one parameter is typed as a `Context`: the **context argument**,
+  the conversation the call takes place in (the call's `ctx`). The others
   are **structured arguments**: the visible ones are one final user turn, as
   sorted-key JSON.
-* ``@learnable(tools=[get_order_status])``: the tools the call is served with
-  (``model_options[ModelOption.TOOLS]``, ``tool_calls=True``,
-  ``tool_choice="none"``).
-* **Privileged parameters** (``@learnable(privileged=("turn",))``) are facts
+* `@learnable(tools=[get_order_status])`: the tools the call is served with
+  (`model_options[ModelOption.TOOLS]`, `tool_calls=True`,
+  `tool_choice="none"`).
+* **Privileged parameters** (`@learnable(privileged=("turn",))`) are facts
   the caller knows and the student is never told, given to the body to steer
   and check its output. They are not in the call. **The rule that comes with
   them:** they may steer and check, but any fact the output states must be
   recoverable from the visible arguments, or the student learns to invent it.
-* On a method, ``self`` is the teacher's state between calls: hidden state,
+* On a method, `self` is the teacher's state between calls: hidden state,
   which the student has to infer from its context. It is never recorded.
-* The **return annotation is the output**: ``str`` (or no annotation), a
-  ``Literal`` of strings (one of them, read from the first token), or a
-  Pydantic model (JSON matching its schema). ``Learnable.io_config`` is the
-  ``io.yaml`` a trained adapter of the function declares.
+* The **return annotation is the output**: `str` (or no annotation), a
+  `Literal` of strings (one of them, read from the first token), or a
+  Pydantic model (JSON matching its schema). `Learnable.io_config` is the
+  `io.yaml` a trained adapter of the function declares.
 
-A body returns its **demonstration**, not a value: ``return
-demonstration(outputs)``, or ``demonstration(outputs, scores)`` with a
-``Score`` for each, from a non-empty ``list[ComputedModelOutputThunk]``. The
+A body returns its **demonstration**, not a value: `return
+demonstration(outputs)`, or `demonstration(outputs, scores)` with a
+`Score` for each, from a non-empty `list[ComputedModelOutputThunk]`. The
 first output is what the call returned; the rest are candidates not taken.
-Each output's text is its ``value``; what the body notes about it goes in its
-``meta``. ``demonstration`` is typed ``Any``, so a body type-checks against the
-return annotation, which is the student's output; a bare list, or ``(outputs,
-scores)``, is still accepted.
+Each output's text is its `value`; what the body notes about it goes in its
+`meta`. `demonstration` is typed `Any`, so a body type-checks against the
+return annotation, which is the student's output; a bare list, or `(outputs,
+scores)`, is still accepted.
 
-**The student's input is the call, rendered.** Inside a ``Recorder`` with a
-student backend (``Recorder(student=backend)``, ``capture(..., student=)``),
-each call is rendered by that backend (``AdapterFunction.render``, the same
+**The student's input is the call, rendered.** Inside a `Recorder` with a
+student backend (`Recorder(student=backend)`, `capture(..., student=)`),
+each call is rendered by that backend (`AdapterFunction.render`, the same
 rendering its generate path sends) *before* the body runs: the record's
-``request``, what ``sft_rows`` and ``preference_rows`` train on. The body's
+`request`, what `sft_rows` and `preference_rows` train on. The body's
 own model calls do not enter it, so a teacher may generate from anything (its
 own instructions, privileged facts) or make no model call at all. Each output
-is also kept as a ``Thunk`` snapshot, the teacher's trace: the context and
+is also kept as a `Thunk` snapshot, the teacher's trace: the context and
 tools its backend used (empty for an output no backend produced), the full
 assistant response, the model and latency.
 
 **Two roles in every call.** The *policy* produces the output the call returns,
 which the caller uses, so the rest of the episode follows from it. The
 *teacher* labels the call: its outputs and their scores are what training
-learns. In a plain call the body is both. ``fn.policy(student)`` makes a
+learns. In a plain call the body is both. `fn.policy(student)` makes a
 student the policy for the calls inside its block (given the visible arguments,
-it returns what a body returns); ``fn.policy(adapter_student(backend))`` serves
+it returns what a body returns); `fn.policy(adapter_student(backend))` serves
 the call itself through the backend's adapter-function path. With no teacher,
 it is inference (serving, evaluation, a scripted test double); with
-``label=True``, the body still runs and labels, on the state the student's
+`label=True`, the body still runs and labels, on the state the student's
 earlier outputs led to: on-policy data. The caller gets the policy's first
 output, parsed, on every path, so the driver making the calls cannot tell who
-answered, nor whether a ``Recorder`` was listening.
+answered, nor whether a `Recorder` was listening.
 
-Called inside a ``Recorder``, each call leaves a ``Record``: the call's
+Called inside a `Recorder`, each call leaves a `Record`: the call's
 arguments, its rendered request, its thunks (the teacher's snapshots, or with
-no teacher the policy's), their scores if given, who answered (``policy``), and
-the learnable calls its body made (``calls``), so the calls of an episode form
-a tree. A recorder may keep only some of a function's calls (``keep``).
+no teacher the policy's), their scores if given, who answered (`policy`), and
+the learnable calls its body made (`calls`), so the calls of an episode form
+a tree. A recorder may keep only some of a function's calls (`keep`).
 Outside a recorder, a learnable function is a plain function call.
 """
 
@@ -131,12 +131,12 @@ class Thunk:
     Captured AFTER the call, from what the backend actually sent.
 
     Args:
-        context: ``_call.context`` as OpenAI messages.
-        tools: Tools from ``_call.model_options``, or ``None``.
+        context: `_call.context` as OpenAI messages.
+        tools: Tools from `_call.model_options`, or `None`.
         response: The full assistant message: content, tool_calls, reasoning_content.
         meta: The thunk's metadata dict.
-        model: The model identifier from ``thunk.generation``.
-        latency_ms: Time-to-first-token in milliseconds, or ``None``.
+        model: The model identifier from `thunk.generation`.
+        latency_ms: Time-to-first-token in milliseconds, or `None`.
     """
 
     context: list[dict[str, Any]]
@@ -148,7 +148,7 @@ class Thunk:
 
 
 def _snapshot(thunk: ComputedModelOutputThunk) -> Thunk:
-    """Capture a `Thunk` from a computed thunk, reading ``_call`` for what the backend used."""
+    """Capture a `Thunk` from a computed thunk, reading `_call` for what the backend used."""
     # Context: convert the span list the backend saw.
     context = _spans_to_openai(thunk._call.context or [])
 
@@ -265,14 +265,14 @@ class Record:
         privileged: Names of the privileged parameters.
         thunks: One `Thunk` per completion (the teacher's outputs, or the
             policy's when there is no teacher): the teacher's trace.
-        scores: ``None``, or one `Score` per thunk, in order: a call is
+        scores: `None`, or one `Score` per thunk, in order: a call is
             scored whole or not at all.
         calls: The learnable calls its body made, in the order they started.
-        policy: ``None`` when the body answered (a plain call); otherwise who
+        policy: `None` when the body answered (a plain call); otherwise who
             did and what it returned.
         request: The call as the recorder's student backend renders it,
             before the body ran: the student's input, what training reads.
-            ``None`` when recorded without a student backend.
+            `None` when recorded without a student backend.
     """
 
     function: str
@@ -288,8 +288,8 @@ class Record:
         """Check that the scores, if any, are one per thunk.
 
         Raises:
-            ValueError: If ``scores`` is not ``None`` and its length differs
-                from that of ``thunks``.
+            ValueError: If `scores` is not `None` and its length differs
+                from that of `thunks`.
         """
         if self.scores is not None and len(self.scores) != len(self.thunks):
             raise ValueError(
@@ -301,12 +301,12 @@ class Record:
         """The record as written (the standard row), its nested calls inside it.
 
         Returns:
-            Its fields as JSON-ready data: ``request`` as ``None`` or its
-            fields (``messages``, ``tools``, ``tool_choice``, ``constraint``,
-            ``adapter``), each thunk as its dataclass dict, ``scores`` as
-            ``None`` or a list of ``Score``'s fields, ``calls`` as their own
-            rows, and ``policy`` as ``None`` or ``{"by", "completion",
-            "meta"}``.
+            Its fields as JSON-ready data: `request` as `None` or its
+            fields (`messages`, `tools`, `tool_choice`, `constraint`,
+            `adapter`), each thunk as its dataclass dict, `scores` as
+            `None` or a list of `Score`'s fields, `calls` as their own
+            rows, and `policy` as `None` or `{"by", "completion",
+            "meta"}`.
         """
         return {
             "function": self.function,
@@ -357,27 +357,27 @@ def every(n: int) -> Keep:
 class Recorder:
     """Collects a `Record` for every learnable call made inside it.
 
-    Use as a context manager. ``records`` holds the top-level calls, in the
-    order they started; each holds the calls its body made (``Record.calls``).
+    Use as a context manager. `records` holds the top-level calls, in the
+    order they started; each holds the calls its body made (`Record.calls`).
     A call that raised leaves no record, nor do any of the calls it made.
     Recorders do not nest.
 
-    ``keep`` records only some of a function's calls: it maps a learnable
-    function to a rule (``every(n)``, or any ``Keep``), which sees the call's
+    `keep` records only some of a function's calls: it maps a learnable
+    function to a rule (`every(n)`, or any `Keep`), which sees the call's
     index among that function's calls since the recorder started. A function
     not in it is kept every time. A call not kept runs exactly as one kept does
     and returns its output; it leaves no record, and neither do the calls its
     body made.
 
-    ``student`` is the backend whose rendering defines the student's input
+    `student` is the backend whose rendering defines the student's input
     (the base model's chat template): each call kept is rendered by it before
-    its body runs (``Record.request``). Without one, records hold no request,
-    and training cannot read them (``sft_rows``). Each thunk is snapshot after
-    the call, reading ``_call`` for the context and tools its backend used.
+    its body runs (`Record.request`). Without one, records hold no request,
+    and training cannot read them (`sft_rows`). Each thunk is snapshot after
+    the call, reading `_call` for the context and tools its backend used.
 
     Args:
         keep: Each function's rule.
-        student: The backend that renders each call, or ``None``.
+        student: The backend that renders each call, or `None`.
     """
 
     def __init__(
@@ -612,7 +612,7 @@ class Learnable(AdapterFunction):
     def _run(
         self, bound: inspect.BoundArguments, arguments: dict[str, Any]
     ) -> tuple[Any, Any]:
-        """The teacher's outputs and the student's, each checked, or ``None``.
+        """The teacher's outputs and the student's, each checked, or `None`.
 
         The body runs unless a student answers alone.  The student receives the
         visible arguments dict (privileged keys excluded, Context objects
