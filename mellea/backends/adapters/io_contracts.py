@@ -135,10 +135,10 @@ class _GuardianCheckContract(IOContract):
 class _TextContract(IOContract):
     """Pass-through contract for adapters whose output is free text.
 
-    An adapter whose ``io.yaml`` declares ``output: {type: text}`` produces a
+    An adapter whose `io.yaml` declares `output: {type: text}` produces a
     plain string (a sentence, a rewrite, a line), not JSON.  The result
     processor returns it as written; this contract wraps it in
-    ``{"text": content}`` so ``call_intrinsic``'s ``dict`` return type holds.
+    `{"text": content}` so `call_intrinsic`'s `dict` return type holds.
     """
 
     def build_prompt(self, **_kwargs: object) -> "Component":
@@ -151,7 +151,7 @@ class _TextContract(IOContract):
             raw: The model's output, as a plain string.
 
         Returns:
-            ``{"text": raw}``
+            `{"text": raw}`
         """
         return {"text": raw}
 
@@ -562,12 +562,12 @@ def io_contract_for(name: str, config: dict | None) -> IOContract:
     """Return the output contract for an adapter, considering its io.yaml config.
 
     Like :func:`get_io_contract`, but when the adapter's configuration declares
-    ``output: {type: text}``, returns a :class:`_TextContract` that passes raw
+    `output: {type: text}`, returns a :class:`_TextContract` that passes raw
     text through instead of requiring JSON.
 
     Args:
         name: Catalog name of the adapter function.
-        config: The adapter's parsed io.yaml configuration, or ``None``.
+        config: The adapter's parsed io.yaml configuration, or `None`.
 
     Returns:
         The contract matching the adapter's declared output type.

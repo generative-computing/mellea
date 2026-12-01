@@ -558,8 +558,8 @@ def _embedded_adapter_from_entry(
             is keyed by name, so reusing a generative capability's name would
             apply that capability's schema to the one-token readout.
         config (dict | None): The adapter's parsed io.yaml configuration, used
-            to select the right I/O contract (e.g. ``_TextContract`` when the
-            io.yaml declares ``output: {type: text}``).
+            to select the right I/O contract (e.g. `_TextContract` when the
+            io.yaml declares `output: {type: text}`).
 
     Returns:
         _AdapterCore: A composed `Adapter` whose `weights` is an
