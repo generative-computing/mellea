@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -2767,7 +2768,7 @@ class _MockLazyBackend(Backend):
             thunk._underlying_value += str(chunk)
 
         async def _post_process(thunk):
-            pass
+            thunk.generation.model = self._model_id
 
         mot._gen.process = _process
         mot._gen.post_process = _post_process
@@ -2850,6 +2851,30 @@ class TestGenerationPostCallObserveOnlyLazyPath:
         # Second avalue call should not re-fire
         await result.avalue()
         assert fire_count == 1
+
+
+class TestDebugPluginModelName:
+    """Regression test for #1864: the debug plugin logs the model, not model=unknown."""
+
+    async def test_log_generation_post_call_logs_backend_model_name(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """log_generation_post_call logs the backend model_id instead of model=unknown."""
+        from mellea.plugins.builtin_debug.generation import log_generation_post_call
+
+        register(log_generation_post_call)
+        backend = _MockLazyBackend()
+
+        with caplog.at_level(
+            logging.DEBUG, logger="mellea.plugins.builtin_debug.generation"
+        ):
+            mot, _ = await backend.generate_from_context(
+                CBlock("debug log test"), MagicMock(spec=Context)
+            )
+            await mot.avalue()
+
+        assert "model=mock-lazy-model" in caplog.text
+        assert "model=unknown" not in caplog.text
 
 
 class TestSamplingLoopEndObserveOnly:
