@@ -1876,3 +1876,22 @@ async def test_caller_tool_choice_overrides_default():
         tool_calls=True,
     )
     assert kwargs["tool_choice"] == "auto"
+
+
+async def test_tool_result_without_id_reaches_request():
+    # A context from a backend whose tool calls carry no id (Hugging Face,
+    # Ollama): the adapter-function call goes through (review of #1877).
+    tool_call = {
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What's the weather in Paris?"))
+        .add(Message("assistant", "", tool_calls=[tool_call]))
+        .add(Message("tool", "sunny"))
+        .add(Message("assistant", "It is sunny."))
+    )
+    kwargs = await _intrinsic_request_kwargs(ctx)
+    tool_turns = [m for m in kwargs["messages"] if m["role"] == "tool"]
+    assert len(tool_turns) == 1 and "tool_call_id" not in tool_turns[0]

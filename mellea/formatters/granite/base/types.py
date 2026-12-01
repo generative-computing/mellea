@@ -218,11 +218,14 @@ class ToolResultMessage(_ChatMessageBase):
 
     Attributes:
         role (str): Always `"tool"`, identifying this as a tool-result message.
-        tool_call_id (str): The identifier of the tool call this message responds to.
+        tool_call_id (str | None): The identifier of the tool call this message
+            responds to, when the backend that made the call gave it one
+            (OpenAI-compatible backends do; Hugging Face and Ollama usually
+            do not), as `ToolCall.id` is optional.
     """
 
     role: Literal["tool"] = "tool"
-    tool_call_id: str
+    tool_call_id: str | None = None
 
 
 class SystemMessage(_ChatMessageBase):

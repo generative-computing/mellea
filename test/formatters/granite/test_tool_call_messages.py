@@ -168,3 +168,27 @@ def test_response_without_content_still_parses():
         {"choices": [{"index": 0, "message": {"role": "assistant", "content": None}}]}
     )
     assert response.choices[0].message.content is None
+
+
+_ID_LESS_TOOL_CALL = {
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+}
+
+
+def test_tool_result_without_id_validates():
+    # Hugging Face and Ollama tool calls usually carry no id, so neither does
+    # the tool result answering them (review of #1877).
+    from mellea.helpers.openai_compatible_helpers import message_to_openai_message
+    from mellea.stdlib.components import Message
+
+    msgs = [
+        Message("user", "What's the weather in Paris?"),
+        Message("assistant", "", tool_calls=[_ID_LESS_TOOL_CALL]),
+        Message("tool", "sunny"),
+        Message("assistant", "It is sunny."),
+    ]
+    dicts = [message_to_openai_message(m) for m in msgs]
+    assert "tool_call_id" not in dicts[2]
+    parsed = ChatCompletion.model_validate({"messages": dicts})
+    assert parsed.messages[2].tool_call_id is None
