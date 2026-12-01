@@ -39,10 +39,12 @@ from mellea.stdlib.components import Intrinsic, Message
 from mellea.stdlib.context import ChatContext
 from mellea.stdlib.learnable import (
     AdapterFunction,
+    Demonstration,
     Recorder,
     Score,
     adapter_student,
     capture,
+    demonstration,
     learnable,
     preference_rows,
     read_rows,
@@ -57,7 +59,7 @@ STATE = {
         "parameters": {"type": "object", "properties": {}, "required": []},
     },
 }
-get_state = MelleaTool("get_state", dict, STATE)
+get_state: MelleaTool[..., dict] = MelleaTool("get_state", dict, STATE)
 
 TEACHER_INSTRUCTIONS = "You are the writer. SECRET-INSTRUCTIONS. Write his line."
 
@@ -159,7 +161,7 @@ def answer(chat: ChatContext, *, question: str) -> str:
     # the student's conversation.
     ctx = ChatContext().add(Message("system", TEACHER_INSTRUCTIONS))
     out, _ = mfuncs.act(Message("user", question), ctx, teacher, strategy=None)
-    return [out]
+    return demonstration([out])
 
 
 @learnable
@@ -168,7 +170,7 @@ def move(chat: ChatContext) -> Literal["fire", "forward", "turn"]:
     # No model call: an RL policy's choice, as hand-built thunks with scores.
     words = ["fire", "forward", "turn"]
     probs = [0.7, 0.2, 0.1]
-    return (
+    return demonstration(
         [ComputedModelOutputThunk(ModelOutputThunk(w)) for w in words],
         [Score(value=p, keep=i == 0) for i, p in enumerate(probs)],
     )
@@ -177,7 +179,7 @@ def move(chat: ChatContext) -> Literal["fire", "forward", "turn"]:
 @learnable(privileged=("secret",))
 def plan(chat: ChatContext, *, goal: str, secret: str) -> str:
     """The plan toward `goal`."""
-    return [ComputedModelOutputThunk(ModelOutputThunk(f"go to {goal}"))]
+    return demonstration([ComputedModelOutputThunk(ModelOutputThunk(f"go to {goal}"))])
 
 
 # --- 1. a teacher generating from a different conversation ------------------
@@ -308,7 +310,9 @@ def test_a_json_output_is_parsed():
     @learnable
     def order(chat: ChatContext) -> Order:
         """Where to go."""
-        return [ComputedModelOutputThunk(ModelOutputThunk('{"where": "the BFG"}'))]
+        return demonstration(
+            [ComputedModelOutputThunk(ModelOutputThunk('{"where": "the BFG"}'))]
+        )
 
     assert order(_chat()) == Order(where="the BFG")
     config = order.io_config()
@@ -436,7 +440,7 @@ def test_a_decision_may_carry_the_tools_it_declares():
     @learnable(tools=[get_state])
     def pick(chat: ChatContext) -> Literal["a", "b"]:
         """A pick."""
-        return [ComputedModelOutputThunk(ModelOutputThunk("a"))]
+        return demonstration([ComputedModelOutputThunk(ModelOutputThunk("a"))])
 
     request = {
         "messages": [{"role": "user", "content": "pick"}],
@@ -467,3 +471,24 @@ def test_adapter_student_serves_the_checkpoints_name_for_the_function():
     (r,) = rec.records
     assert r.policy is not None and r.policy.by == "adapter:answers"
     assert sent["messages"] == r.request.messages and sent["tools"] == r.request.tools
+
+
+def test_a_body_returns_a_demonstration_or_a_bare_list():
+    """`demonstration(...)` and the bare list answer alike; a `Demonstration`
+    holds the outputs and scores it was given."""
+    out = ComputedModelOutputThunk(ModelOutputThunk("go"))
+
+    @learnable
+    def bare(chat: ChatContext) -> str:
+        """Bare."""
+        return [out]  # type: ignore[return-value]
+
+    @learnable
+    def demonstrated(chat: ChatContext) -> str:
+        """Demonstrated."""
+        return demonstration([out])
+
+    assert bare(_chat()) == demonstrated(_chat()) == "go"
+    d = demonstration((out,), (Score(value=1.0),))
+    assert isinstance(d, Demonstration)
+    assert d.outputs == [out] and d.scores == [Score(value=1.0)]

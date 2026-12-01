@@ -4,7 +4,8 @@
 """Learning functions into adapters.
 
 * ``learnable``: ``@learnable`` functions (each an ``AdapterFunction`` whose
-  teacher is its body), the policy that answers a call (``Learnable.policy``;
+  teacher is its body, which returns its ``demonstration``), the policy that
+  answers a call (``Learnable.policy``;
   ``adapter_student`` serves the trained adapter), and the ``Record`` each call
   leaves inside a ``Recorder`` (a tree: each record holds the calls its body
   made, and the call as the student backend renders it; ``keep`` and
@@ -29,6 +30,7 @@ from .capture import (
 from .instantiate import Trainer, instantiate, levels
 from .learnable import (
     AdapterStudent,
+    Demonstration,
     Keep,
     Learnable,
     Policy,
@@ -39,6 +41,7 @@ from .learnable import (
     Student,
     Thunk,
     adapter_student,
+    demonstration,
     every,
     learnable,
 )
@@ -46,6 +49,7 @@ from .learnable import (
 __all__ = [
     "AdapterFunction",
     "AdapterStudent",
+    "Demonstration",
     "Keep",
     "Learnable",
     "OutputSpec",
@@ -60,6 +64,7 @@ __all__ = [
     "Trainer",
     "adapter_student",
     "capture",
+    "demonstration",
     "every",
     "instantiate",
     "learnable",

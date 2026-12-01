@@ -33,11 +33,14 @@ The signature is the call:
   Pydantic model (JSON matching its schema). ``Learnable.io_config`` is the
   ``io.yaml`` a trained adapter of the function declares.
 
-A body returns its outputs, not a value: a non-empty
-``list[ComputedModelOutputThunk]``, or that list with a ``Score`` for each
-(``(outputs, scores)``). The first output is what the call returned; the rest
-are candidates not taken. Each output's text is its ``value``; what the body
-notes about it goes in its ``meta``.
+A body returns its **demonstration**, not a value: ``return
+demonstration(outputs)``, or ``demonstration(outputs, scores)`` with a
+``Score`` for each, from a non-empty ``list[ComputedModelOutputThunk]``. The
+first output is what the call returned; the rest are candidates not taken.
+Each output's text is its ``value``; what the body notes about it goes in its
+``meta``. ``demonstration`` is typed ``Any``, so a body type-checks against the
+return annotation, which is the student's output; a bare list, or ``(outputs,
+scores)``, is still accepted.
 
 **The student's input is the call, rendered.** Inside a ``Recorder`` with a
 student backend (``Recorder(student=backend)``, ``capture(..., student=)``),
@@ -183,11 +186,51 @@ def _snapshot(thunk: ComputedModelOutputThunk) -> Thunk:
     )
 
 
+@dataclass(frozen=True)
+class Demonstration:
+    """What a learnable function's body returns: the teacher's demonstration.
+
+    The student learns to produce the first output; the others are candidates
+    not taken. Build one with `demonstration`.
+
+    Args:
+        outputs: The outputs, the first the call's answer.
+        scores: A `Score` for each output, or `None`.
+    """
+
+    outputs: list[ComputedModelOutputThunk]
+    scores: list[Score] | None = None
+
+
+def demonstration(
+    outputs: Sequence[ComputedModelOutputThunk], scores: Sequence[Score] | None = None
+) -> Any:
+    """The teacher's demonstration, as a learnable function's body returns it.
+
+    A body ends with `return demonstration([out])`, or with a score for each
+    output. A learnable function's return annotation is the student's output
+    (what a call returns, parsed), not what its body returns; this is typed
+    `Any` so the body type-checks against it.
+
+    Args:
+        outputs: The outputs: the first is what the call returns; the rest are
+            candidates not taken.
+        scores: A `Score` for each output, or `None`.
+
+    Returns:
+        The `Demonstration`.
+    """
+    return Demonstration(list(outputs), None if scores is None else list(scores))
+
+
 Returned: TypeAlias = (
-    list[ComputedModelOutputThunk] | tuple[list[ComputedModelOutputThunk], list[Score]]
+    Demonstration
+    | list[ComputedModelOutputThunk]
+    | tuple[list[ComputedModelOutputThunk], list[Score]]
 )
-"""What a body, or a student standing in for it as the policy, returns: its
-outputs, or its outputs and a score for each."""
+"""What a body, or a student standing in for it as the policy, returns: a
+`Demonstration` (`demonstration(...)`), or as a bare value its outputs, or its
+outputs and a score for each."""
 
 Student: TypeAlias = Callable[[dict[str, Any]], Returned]
 """A policy other than the body: given a call's visible arguments (a dict from
@@ -542,8 +585,8 @@ class Learnable(AdapterFunction):
 
         Raises:
             TypeError: If the body or the student returns anything but a
-                non-empty list of `ComputedModelOutputThunk`, or that list and
-                a list of `Score`.
+                `Demonstration` (`demonstration(...)`), a non-empty list of
+                `ComputedModelOutputThunk`, or that list and a list of `Score`.
             ValueError: If a first output is not one of a `Literal`'s values,
                 or the scores are not one per output.
         """
@@ -649,6 +692,8 @@ class Learnable(AdapterFunction):
     ) -> tuple[list[ComputedModelOutputThunk], list[Score] | None]:
         """A body's or a student's return, checked, its first output's text too."""
         scores = None
+        if isinstance(out, Demonstration):
+            out = out.outputs if out.scores is None else (out.outputs, out.scores)
         if isinstance(out, tuple) and len(out) == 2:
             out, scores = out
             if not isinstance(scores, list) or not all(
@@ -661,9 +706,9 @@ class Learnable(AdapterFunction):
             or not all(isinstance(c, ComputedModelOutputThunk) for c in out)
         ):
             raise TypeError(
-                f"{self.name}: a body (or a student standing in for it) returns a "
-                f"non-empty list of ComputedModelOutputThunk, or (that list, its "
-                f"scores); got {type(out).__name__}"
+                f"{self.name}: a body (or a student standing in for it) returns "
+                f"`demonstration(outputs, scores=None)`, from a non-empty list of "
+                f"ComputedModelOutputThunk; got {type(out).__name__}"
             )
         if scores is not None and len(scores) != len(out):
             raise ValueError(
