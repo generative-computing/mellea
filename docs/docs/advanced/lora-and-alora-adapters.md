@@ -162,8 +162,6 @@ m = MelleaSession(backend, ctx=ChatContext())
 failure_check = ALoraRequirement(
     "The failure mode must not be 'no_failure'.",
     intrinsic_name="custom-failure-check",
-    # Required for a name outside the intrinsics catalog — see Intrinsic.
-    adapter_types=(AdapterType.ALORA,),
 )
 result = m.instruct(
     "Write a triage summary based on this technician note: {{note}}",
@@ -216,8 +214,9 @@ unparsable adapter response apart from an ordinary "requirement not met".
 The automatic routing matches only an aLoRA. A [prompt fallback](intrinsics.md#prompt-fallback)
 registers a `"prompt"` binding, which the routing skips: intrinsic helpers run the prompt,
 and `Requirement.validate()` falls back to LLM-as-a-judge. To route validation through
-the prompt, request it explicitly with
-`ALoraRequirement("…", adapter_types=(AdapterType.PROMPT,))`.
+the prompt, register it first with
+`backend.resolve_adapter("requirement-check", adapter_types=(AdapterType.PROMPT,))`,
+then use an explicit `ALoraRequirement("…")`.
 
 If you want to force the adapter path even when using `generate_from_context`
 directly (bypassing the normal `validate()` call), use `ALoraRequirement` from

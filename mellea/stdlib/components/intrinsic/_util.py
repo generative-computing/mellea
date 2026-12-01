@@ -7,7 +7,7 @@ from typing import cast
 
 from ....backends import ModelOption
 from ....backends._options import resolve_model_options
-from ....backends.adapters import AdapterMixin, AdapterType
+from ....backends.adapters import AdapterMixin
 from ....core import Backend, ModelOutputThunk
 from ....stdlib import functional as mfuncs
 from ...components import Document
@@ -238,11 +238,7 @@ def _call_intrinsic_raw(
     # its generation lock and activates the adapter inside adapter_scope(), driven
     # from _generate_composed_local_file_with_adapter_scope immediately before generation.
     # Activating here (outside that lock) would race with concurrent async requests.
-    intrinsic = Intrinsic(
-        intrinsic_name,
-        intrinsic_kwargs=kwargs,
-        adapter_types=(AdapterType.ALORA, AdapterType.LORA),
-    )
+    intrinsic = Intrinsic(intrinsic_name, intrinsic_kwargs=kwargs)
 
     resolved_opts = resolve_model_options(
         backend_defaults={},

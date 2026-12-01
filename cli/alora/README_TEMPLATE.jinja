@@ -80,13 +80,9 @@ def _{{ intrinsic_name }}_adapter() -> Adapter:
 
 class {{ intrinsic_name_camelcase }}Intrinsic(Intrinsic, SimpleComponent):
     def __init__(self, {{ arglist }}):
-        # adapter_types is required here: "{{ intrinsic_name }}" is outside
-        # Mellea's intrinsics catalog, so Intrinsic has no catalog entry to
-        # fall back to.
         Intrinsic.__init__(
             self,
             intrinsic_name=_INTRINSIC_ADAPTER_NAME,
-            adapter_types=(AdapterType.{{ adapter_type | upper }},),
             # `_generate_from_intrinsic` never adds `action` to the context —
             # intrinsics reach the model only through their rewriter, driven
             # by `intrinsic_kwargs` — so these arguments must be passed here,

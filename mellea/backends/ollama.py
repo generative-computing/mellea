@@ -48,7 +48,14 @@ from ..stdlib.components import Intrinsic, Message
 from ..stdlib.requirements import ALoraRequirement, LLMaJRequirement, Requirement
 from ..telemetry.context import generate_request_id, with_context
 from .adapters._core import Adapter as _AdapterCore, Identity, ServerMediatedBinding
-from .adapters.adapter import AdapterInput, AdapterMixin, _composed_adapter_key
+from .adapters.adapter import (
+    AdapterInput,
+    AdapterMixin,
+    _composed_adapter_key,
+    _format_adapter_type_filter,
+    _normalize_adapter_type_filter,
+    _validate_registered_type,
+)
 from .adapters.catalog import AdapterType, fetch_intrinsic_metadata
 from .adapters.io_contracts import get_io_contract
 from .backend import FormatterBackend
@@ -284,6 +291,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         # don't redundantly re-download/re-parse the same io.yaml (resolve_adapter
         # is invoked from a worker thread via asyncio.to_thread).
         self._resolve_adapter_lock = threading.Lock()
+        # Makes add_adapter()'s checks and registry writes atomic.
+        self._adapter_lock = threading.RLock()
 
         # Setup the client and ensure that we have the model available.
         self._base_url = base_url
@@ -379,6 +388,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         Raises:
             TypeError: If `adapter` does not use `ServerMediatedBinding`.
             ValueError: If `config` is omitted for a composed adapter.
+            ValueError: If a different adapter for the same name or capability
+                is already registered.
         """
         if not isinstance(adapter, _AdapterCore) or not isinstance(
             adapter.weights, ServerMediatedBinding
@@ -395,14 +406,16 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 "leave it discoverable but unable to generate."
             )
         key = _composed_adapter_key(adapter)
-        if key in self._added_adapters:
-            MelleaLogger.get_logger().warning(
-                f"attempted to add adapter {key!r} but it is already registered; "
-                "refusing to overwrite it."
-            )
-            return
-        self._added_adapters[key] = adapter
-        self._composed_adapter_configs[key] = config
+        with self._adapter_lock:
+            if key in self._added_adapters:
+                MelleaLogger.get_logger().warning(
+                    f"attempted to add adapter {key!r} but it is already "
+                    "registered; refusing to overwrite it."
+                )
+                return
+            self._check_one_adapter_per_capability(adapter)
+            self._added_adapters[key] = adapter
+            self._composed_adapter_configs[key] = config
 
     def list_adapters(self) -> list[str]:
         """Return qualified names of all registered adapters.
@@ -412,7 +425,9 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         """
         return list(self._added_adapters.keys())
 
-    def resolve_adapter(self, name: str) -> _AdapterCore:
+    def resolve_adapter(
+        self, name: str, adapter_types: tuple[AdapterType, ...] | None = None
+    ) -> _AdapterCore:
         """Find or register an Ollama model-mediated adapter by capability name.
 
         The model tag selected through `adapter_models` contains the adapter
@@ -425,6 +440,10 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
 
         Args:
             name (str): Catalogued adapter function name.
+            adapter_types (tuple[AdapterType, ...] | None): Adapter types this
+                resolve may register; `None` allows any. Ollama cannot read the
+                type from the model tag, so it assumes the catalog's preferred
+                type, and the filter can only accept or refuse that type.
 
         Returns:
             _AdapterCore: The registered server-mediated adapter.
@@ -432,19 +451,27 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         Raises:
             ValueError: If `name` has no entry in `adapter_models`, or if the
                 catalogued `io.yaml` is invalid.
+            ValueError: If `adapter_types` is an empty tuple.
+            ValueError: If `name` is already registered as a type not in
+                `adapter_types`.
+            ValueError: If the configured model tag serves `name` as a type not
+                in `adapter_types`.
             KeyError: If registration does not yield a discoverable adapter.
         """
+        allowed = _normalize_adapter_type_filter(adapter_types)
         found = self._find_adapter(name)
         if found is not None:
-            return found
+            return _validate_registered_type(self, name, found, allowed)
         with self._resolve_adapter_lock:
-            return self._resolve_adapter_uncoalesced(name)
+            return self._resolve_adapter_uncoalesced(name, allowed)
 
-    def _resolve_adapter_uncoalesced(self, name: str) -> _AdapterCore:
+    def _resolve_adapter_uncoalesced(
+        self, name: str, allowed: frozenset[str] | None = None
+    ) -> _AdapterCore:
         """Cold-resolve path for `resolve_adapter`, run under `_resolve_adapter_lock`."""
         found = self._find_adapter(name)
         if found is not None:
-            return found
+            return _validate_registered_type(self, name, found, allowed)
 
         if name not in self._adapter_models:
             raise ValueError(
@@ -458,6 +485,14 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         # hallucination_detection, context-attribution ship LoRA only).
         use_alora = AdapterType.ALORA in metadata.adapter_types
         adapter_type = AdapterType.ALORA if use_alora else AdapterType.LORA
+        if allowed is not None and adapter_type.value not in allowed:
+            raise ValueError(
+                f"Adapter function {name!r} is not available as "
+                f"{_format_adapter_type_filter(allowed)} on this backend: Ollama "
+                f"assumes model tag {self._adapter_models[name]!r} serves it as "
+                f"{adapter_type.value!r}, the catalog's preferred type, since it "
+                "cannot read the type from the tag."
+            )
         try:
             config_path = granite_formatters.intrinsics.obtain_io_yaml(
                 name,
@@ -741,8 +776,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 "Intrinsics do not support streaming due to structured output parsing."
             )
 
-        allowed_types = tuple(at.value for at in action.adapter_types)
-        adapter = self._find_adapter(action.intrinsic_name, allowed_types)
+        adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
             raise ValueError(
                 f"backend ({self}) has no adapter for processing adapter function: "
@@ -928,8 +962,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
 
         Raises:
             ValueError: If `action` is an `ALoraRequirement` and its adapter is
-                unavailable (not registered on this backend, excluded by
-                `adapter_types`, unresolvable, or missing an Ollama model tag).
+                unavailable (not registered on this backend, unresolvable, or
+                missing an Ollama model tag).
 
         Returns:
             tuple[ModelOutputThunk[C], Context]: A thunk holding the (lazy) model output
@@ -966,25 +1000,16 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                explicit_types = getattr(alora_action, "_adapter_types", None)
+                # An explicit ALoraRequirement runs whatever is registered under
+                # its name; the automatic reroute only takes an aLoRA.
                 search_types = (
-                    tuple(adapter_type.value for adapter_type in explicit_types)
-                    if explicit_types
-                    else ("alora",)
+                    None if isinstance(action, ALoraRequirement) else ("alora",)
                 )
                 alora_req_adapter = self._find_adapter(adapter_name, search_types)
-                # resolve_adapter() has no way to request a specific adapter
-                # type — it picks aLoRA over LoRA whenever the catalog says
-                # aLoRA is published. Skip the opportunistic resolve only
-                # when an explicit override would rule out whatever it
-                # produces (i.e. the override excludes aLoRA); an explicit
-                # override that includes aLoRA is exactly what a cold resolve
-                # would satisfy, so it shouldn't block the attempt.
                 if (
                     alora_req_adapter is None
                     and reroute_to_alora
                     and adapter_name in self._adapter_models
-                    and (not explicit_types or AdapterType.ALORA in explicit_types)
                 ):
                     try:
                         await asyncio.to_thread(self.resolve_adapter, adapter_name)

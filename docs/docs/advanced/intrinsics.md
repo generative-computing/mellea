@@ -657,7 +657,7 @@ out, _ = mfuncs.act(
 print(out)  # {"requirement_check": {"score": 1.0}}
 ```
 
-The `Intrinsic` component loads aLoRA adapters (falling back to LoRA) by task name.
+The `Intrinsic` component runs whatever adapter is registered for its task name.
 For OpenAI backends with Granite Switch, adapters are loaded from the model's
 Hugging Face repository configuration instead of the adapter function catalog.
 Output format is task-specific — `requirement-check` returns `{"requirement_check": {"score": <float>}}`.
@@ -665,6 +665,27 @@ Output format is task-specific — `requirement-check` returns `{"requirement_ch
 For a fully custom, non-catalog adapter — your own trained LoRA/aLoRA weights,
 not one of the built-in adapter functions — see
 [Adding a custom adapter function in 20 lines](../tutorials/07-custom-adapter-function.md).
+
+### Choosing an adapter type
+
+To pin an adapter type, pass `adapter_types` when registering:
+
+```python
+from mellea.backends.adapters import AdapterType
+
+backend.resolve_adapter("answerability", adapter_types=(AdapterType.LORA,))
+```
+
+Later helper calls and `Intrinsic`s for that capability then use the LoRA.
+`adapter_types` is a filter, not a priority list: resolution keeps its usual order
+and skips any type not listed.
+
+A backend holds one adapter per capability, so pin the type before the first helper
+call for that capability: `resolve_adapter` raises if the registered adapter is a
+type the filter excludes. On a backend that serves a fixed set of adapters (e.g., a
+Granite Switch model), the filter can only choose among what is served. Ollama
+cannot read an adapter's type from a model tag, so it assumes the catalog's
+preferred type and filters on that.
 
 ## Prompt fallback
 

@@ -96,15 +96,13 @@ need raw output or a pass/fail validation.
 ### Directly, for raw output
 
 ```python
-from mellea.backends.adapters.catalog import AdapterType
 from mellea.stdlib.components.intrinsic import Intrinsic
 import mellea.stdlib.functional as mfuncs
 from mellea.stdlib.components import Message
 from mellea.stdlib.context import ChatContext
 
-# adapter_types is required for a name outside the catalog — Intrinsic has
-# no catalog entry to look up adapter_types from otherwise.
-action = Intrinsic("custom-failure-check", adapter_types=(AdapterType.ALORA,))
+# Runs the adapter registered in Step 2.
+action = Intrinsic("custom-failure-check")
 ctx = ChatContext().add(Message("user", "Observed black soot on intake."))
 out, _ = mfuncs.act(action, ctx, backend)
 print(out)
@@ -125,8 +123,6 @@ m = MelleaSession(backend, ctx=ChatContext())
 failure_check = ALoraRequirement(
     "The failure mode must not be 'no_failure'.",
     intrinsic_name="custom-failure-check",
-    # Required for the same reason as Intrinsic's adapter_types above.
-    adapter_types=(AdapterType.ALORA,),
 )
 result = m.instruct(
     "Summarize this technician note: {{note}}",
@@ -145,9 +141,8 @@ that this tutorial's composed `Adapter` replaces without a class of its own:
 2. **Making the name usable by `Intrinsic`/`ALoraRequirement`** —
    `CustomIntrinsicAdapter` monkey-patched Mellea's global intrinsics catalog
    to add the custom name before constructing anything. `Intrinsic` and
-   `ALoraRequirement` now accept `adapter_types` explicitly instead, so no
-   catalog mutation is needed — only the caller's own process is affected,
-   and there is no shared global state to leak between callers.
+   `ALoraRequirement` now accept a name outside the catalog directly, so the
+   catalog never needs patching.
 
 **See also:** [Adapter functions](../advanced/intrinsics.md) |
 [LoRA and aLoRA adapters](../advanced/lora-and-alora-adapters.md) |

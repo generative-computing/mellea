@@ -546,9 +546,10 @@ def test_resolve_adapter_holds_resolve_lock_once_across_embedded_loop():
     iterations). `_adapter_resolve_lock()`, not `_adapter_activation_lock()` —
     see the lock-order note on the latter.
     """
+    # Distinct capabilities, so both survive the dedupe and the loop runs twice.
     embedded_adapters = [
         (_make_composed_adapter("answerability", technology="alora"), {"k": "v"}),
-        (_make_composed_adapter("answerability", technology="lora"), {"k": "v"}),
+        (_make_composed_adapter("citations", technology="lora"), {"k": "v"}),
     ]
 
     mock_backend = MagicMock(spec=AdapterMixin)
