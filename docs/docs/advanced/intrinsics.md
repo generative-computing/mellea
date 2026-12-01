@@ -467,6 +467,35 @@ Every decision is logged with its question, answer distribution, label
 mass, and latency; set `MELLEA_LOGS_LEVEL=DEBUG` to also log option
 descriptions and the full state.
 
+## Choosing an adapter
+
+Use this table to pick an adapter from one place. Adapters in the same
+group overlap; the "Reach for this when" column separates them.
+
+| Adapter function | Group | Input | Output | Reach for this when |
+|---|---|---|---|---|
+| `check_answerability` (`answerability`) | RAG | question, documents, context | `bool` | You need to know whether retrieved documents can answer the question at all, before generating. |
+| `rewrite_answer_for_relevance` (`answer_relevance`) | RAG | response, documents, context | `str` | An answer is off-topic or partly irrelevant, and you want a more specific rewrite. |
+| `rewrite_question` (`query_rewrite`) | RAG | question, context | `str` | A follow-up question depends on earlier turns (for example, pronouns) and needs a standalone form before retrieval. |
+| `flag_hallucinated_content` (`hallucination_detection`) | RAG | response, documents, context | `list[str]` | You want the response sentences that are not supported by the documents flagged. |
+| `find_citations` (`citations`) | RAG | response, documents, context | `dict` | You want each response sentence linked to the document sentences that support it. |
+| `context-attribution` | Attribution | response, documents, context | adapter-specific | You want to know which context drove a given response, not only whether it is supported. |
+| `factuality-detection` | Factuality | response (and optionally documents) | `score` | You want a single factuality score for a response, without per-sentence detail. |
+| `factuality-correction` | Factuality | response | corrected response | You want a factually wrong response rewritten, not just flagged. |
+| `requirement-check` | Requirements | requirement, response | adapter-specific (see the catalog) | You want to check one stated requirement against a response. |
+| `policy-guardrails` | Safety | policy, response | adapter-specific (see the catalog) | You want to check a response against a written policy or guardrail, such as content rules. |
+
+Overlapping pairs to compare most often:
+
+- `factuality-detection` vs. `hallucination_detection`: the first gives a
+  score for the whole response; the second lists the unsupported sentences
+  against documents you provide.
+- `requirement-check` vs. `policy-guardrails`: the first checks one
+  requirement you state; the second checks against a policy or rule set.
+- `context-attribution` vs. `citations`: `citations` links sentences to
+  supporting documents; `context-attribution` explains which context
+  influenced the response.
+
 ## Answerability
 
 Check whether a set of retrieved documents can answer a given question:
@@ -601,6 +630,43 @@ result = rag.find_citations(response, documents, context, backend)
 print(result)
 # Maps each response sentence to supporting document sentences
 ```
+
+## Combining adapters in a pipeline
+
+A common RAG pattern runs `answerability` first, generates only when the
+documents can answer, then checks the generated answer with
+`hallucination_detection` and `citations`:
+
+```python
+# Requires: mellea[hf]
+# Returns: None
+from mellea.backends.huggingface import LocalHFBackend
+from mellea.stdlib.components import Document, Message
+from mellea.stdlib.components.intrinsic import rag
+from mellea.stdlib.context import ChatContext
+
+backend = LocalHFBackend(model_id="ibm-granite/granite-4.1-3b")
+question = "What is the square root of 4?"
+documents = [Document("The square root of 4 is 2.")]
+context = ChatContext().add(Message("user", question))
+
+# 1. Stop early if the documents cannot answer the question.
+if not rag.check_answerability(question, documents, context, backend):
+    print("The documents do not contain an answer.")
+else:
+    # 2. Generate an answer from the documents with your own generation step.
+    response = "The square root of 4 is 2."
+
+    # 3. Flag sentences that the documents do not support.
+    unsupported = rag.flag_hallucinated_content(response, documents, context, backend)
+    print(unsupported)
+
+    # 4. Link each response sentence to its supporting document sentences.
+    print(rag.find_citations(response, documents, context, backend))
+```
+
+Each step reuses the same backend and context, so the adapters run on the
+same model without extra setup.
 
 ## Direct adapter function usage
 
