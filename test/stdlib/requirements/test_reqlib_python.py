@@ -144,6 +144,15 @@ def test_has_python_code_listing_rst_double_backtick():
     assert "def f" in result.reason  # type: ignore
 
 
+@pytest.mark.parametrize("tag", ["py", "py3", "python3", "Python", "PYTHON"])
+def test_has_python_code_listing_language_tag_aliases(tag):
+    """Common Python fence tags other than lowercase ``python`` are recognized."""
+    ctx = from_model(f"Here you go:\n```{tag}\nprint('hi')\n```\n")
+    result = _has_python_code_listing(ctx)
+    assert result.as_bool() is True
+    assert result.reason == "print('hi')"
+
+
 # endregion
 
 # region: Safe mode tests (default behavior)
