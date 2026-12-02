@@ -483,16 +483,17 @@ the notes below the table compare the adapters that overlap most.
 | `find_context_attributions` (`context-attribution`) | `core` | response, documents, context | `list[dict]` of spans from documents and earlier messages | You want to know which documents or earlier turns drove each response sentence. |
 | `check_certainty` (`uncertainty`) | `core` | context ending with an assistant answer | `float` (higher = more certain) | You want the model's confidence in its last answer. |
 | `requirement_check` (`requirement-check`) | `core` | context ending with the assistant answer, requirement | `float` between 0.0 and 1.0 (higher = more likely satisfied) | You want to check one stated requirement against an answer. |
-| `policy_guardrails` (`policy-guardrails`) | `guardian` | context ending with the assistant answer, policy text | `"Yes"` / `"No"` / `"Ambiguous"` (`"Yes"` = compliant) | You want to check an answer against a written policy. |
+| `policy_guardrails` (`policy-guardrails`) | `guardian` | context whose last message describes the scenario, policy text | `"Yes"` / `"No"` / `"Ambiguous"` (`"Yes"` = compliant) | You want to check whether a scenario or message complies with a written policy. |
 | `guardian_check` (`guardian-core`) | `guardian` | context, criteria | `float` risk score from 0.0 to 1.0 | You want a risk score against safety or quality criteria. |
-| `factuality_detection` (`factuality-detection`) | `guardian` | context ending with the assistant answer | `"yes"` / `"no"` (`"yes"` = factually incorrect) | You want one verdict on whether the last answer is factually incorrect. |
-| `factuality_correction` (`factuality-correction`) | `guardian` | context ending with the assistant answer | corrected answer `str` | You want a factually wrong answer rewritten, not just flagged. |
+| `factuality_detection` (`factuality-detection`) | `guardian` | context ending with the assistant answer, optional documents | `"yes"` / `"no"` (`"yes"` = factually incorrect) | You want one verdict on whether the last answer is factually incorrect. |
+| `factuality_correction` (`factuality-correction`) | `guardian` | context ending with the assistant answer, optional documents | corrected answer `str` | You want a factually wrong answer rewritten, not just flagged. |
 
 Overlapping pairs to compare most often:
 
-- `factuality-detection` vs. `hallucination_detection`: the first gives one
-  yes/no verdict for the whole response; the second labels each sentence as
-  faithful, partial, unfaithful, or NA against documents you provide.
+- `factuality-detection` vs. `hallucination_detection`: both check an answer
+  against reference documents; the first gives one yes/no verdict for the
+  whole answer, the second labels each sentence as faithful, partial,
+  unfaithful, or NA.
 - `requirement_check` vs. `policy_guardrails`: the first returns a score for
   one requirement you state; the second returns a Yes/No/Ambiguous label
   against a policy or rule set.
@@ -529,7 +530,7 @@ Flag sentences in an assistant response that are not grounded in the source docu
 
 ```python
 # Requires: mellea[hf]
-# Returns: list[str]
+# Returns: list[dict]
 from mellea.backends.huggingface import LocalHFBackend
 from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
@@ -585,7 +586,7 @@ Find supporting sentences in source documents for a given assistant response:
 
 ```python
 # Requires: mellea[hf]
-# Returns: dict
+# Returns: list[dict]
 from mellea.backends.huggingface import LocalHFBackend
 from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
@@ -621,13 +622,13 @@ documents can answer, then checks the generated answer with
 # Returns: None
 from mellea.backends.huggingface import LocalHFBackend
 import mellea.stdlib.functional as mfuncs
-from mellea.stdlib.components import Document
+from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
 from mellea.stdlib.context import ChatContext
 
 backend = LocalHFBackend(model_id="ibm-granite/granite-4.1-3b")
 question = "What is the square root of 4?"
-documents = [Document("The square root of 4 is 2.")]
+documents = [Document(doc_id="1", text="The square root of 4 is 2.")]
 context = ChatContext()
 
 # 1. Stop early if the documents cannot answer the question.
@@ -635,17 +636,23 @@ if rag.check_answerability(question, documents, context, backend) != "answerable
     print("The documents do not contain an answer.")
 else:
     # 2. Generate an answer grounded in the documents.
-    _, context = mfuncs.chat(question, context, backend, documents=documents)
+    answer, _ = mfuncs.chat(question, context, backend, documents=documents)
+
+    # The checks attach the documents themselves, so give them a context that
+    # ends at the question, without the copy attached during generation.
+    qa_context = context.add(Message("user", question))
 
     # 3. Label each sentence of the answer as faithful, partial, unfaithful, or NA.
-    print(rag.flag_hallucinated_content(None, documents, context, backend))
+    print(rag.flag_hallucinated_content(answer.content, documents, qa_context, backend))
 
     # 4. Link each answer sentence to its supporting document sentences.
-    print(rag.find_citations(None, documents, context, backend))
+    print(rag.find_citations(answer.content, documents, qa_context, backend))
 ```
 
-Each step reuses the same backend and context, so the adapters run on the
-same model without extra setup.
+Each step reuses the same backend, so the adapters run on the same model
+without extra setup.
+
+> **Full example:** [`docs/examples/intrinsics/rag_pipeline.py`](https://github.com/generative-computing/mellea/blob/main/docs/examples/intrinsics/rag_pipeline.py)
 
 ## Direct adapter function usage
 

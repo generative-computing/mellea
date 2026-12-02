@@ -17,7 +17,7 @@ Usage:
 
 import mellea.stdlib.functional as mfuncs
 from mellea import model_ids, start_backend
-from mellea.stdlib.components import Document
+from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
 
 ctx, backend = start_backend(
@@ -25,17 +25,21 @@ ctx, backend = start_backend(
 )
 
 question = "What is the square root of 4?"
-documents = [Document("The square root of 4 is 2.")]
+documents = [Document(doc_id="1", text="The square root of 4 is 2.")]
 
 # 1. Stop early if the documents cannot answer the question.
 if rag.check_answerability(question, documents, ctx, backend) != "answerable":
     print("The documents do not contain an answer.")
 else:
     # 2. Generate an answer grounded in the documents.
-    _, ctx = mfuncs.chat(question, ctx, backend, documents=documents)
+    answer, _ = mfuncs.chat(question, ctx, backend, documents=documents)
+
+    # The checks attach the documents themselves, so give them a context that
+    # ends at the question, without the copy attached during generation.
+    qa_ctx = ctx.add(Message("user", question))
 
     # 3. Label each sentence of the answer as faithful, partial, unfaithful, or NA.
-    print(rag.flag_hallucinated_content(None, documents, ctx, backend))
+    print(rag.flag_hallucinated_content(answer.content, documents, qa_ctx, backend))
 
     # 4. Link each answer sentence to its supporting document sentences.
-    print(rag.find_citations(None, documents, ctx, backend))
+    print(rag.find_citations(answer.content, documents, qa_ctx, backend))
