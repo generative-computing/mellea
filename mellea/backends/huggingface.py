@@ -1817,9 +1817,12 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                             )
 
                 # processing expects a str or a GenerateDecoderOnlyOutput. Extract the str.
-                return await self.processing(
-                    mot, res.choices[0].message.content, input_ids=input_ids
-                )
+                content = res.choices[0].message.content
+                if content is None:
+                    raise ValueError(
+                        "Intrinsic result has no content after post-processing."
+                    )
+                return await self.processing(mot, content, input_ids=input_ids)
             except json.JSONDecodeError as e:
                 error = e
                 raise ValueError(

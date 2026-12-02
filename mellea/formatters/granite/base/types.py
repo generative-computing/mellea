@@ -120,8 +120,8 @@ class _ChatMessageBase(pydantic.BaseModel, NoDefaultsMixin):
     """
 
     content: str
-    """Every message has raw string content, even if it also contains parsed structured
-    content such as a JSON record."""
+    """The message's text content. Only `AssistantMessage` may have none (a
+    turn that only calls tools)."""
 
     def _keep_these_fields(self):
         return ("role",)
@@ -151,27 +151,39 @@ class DocumentMessage(_ChatMessageBase):
     role: Annotated[str, StringConstraints(pattern=r"^document .+$")]
 
 
-class ToolCall(pydantic.BaseModel, NoDefaultsMixin):
-    """Represents a single tool-call entry produced by an assistant message.
+class ToolCallFunction(pydantic.BaseModel, NoDefaultsMixin):
+    """The function a tool call invokes: its name and arguments.
 
-    Captures the identifier, name, and arguments of a tool invocation returned
-    by the model during a chat completion response.
+    Part of the OpenAI tool-call format, nested inside `ToolCall`.
+
+    Attributes:
+        name (str): The name of the tool to invoke.
+        arguments (str | dict[str, Any] | None): The arguments, as a JSON
+            string (OpenAI wire format) or a parsed dict. Conforms to the
+            parameter schema of the associated tool definition.
+    """
+
+    name: str
+    arguments: str | dict[str, Any] | None = None
+
+
+class ToolCall(pydantic.BaseModel, NoDefaultsMixin):
+    """A single tool-call entry in the OpenAI format.
+
+    This is the format every OpenAI-compatible backend produces, and the one
+    the Granite 4.0 and 4.1 chat templates render. Granite 3.x chat templates
+    cannot render conversations with tool calls in this format.
 
     Attributes:
         id (str | None): An optional unique identifier for this tool call,
             used to correlate calls with their results.
-        name (str): The name of the tool to invoke.
-        arguments (dict[str, Any] | None): A mapping of argument names to
-            values, conforming to the parameter schema of the associated tool
-            definition.
+        type (str): Always `"function"`.
+        function (ToolCallFunction): The function name and arguments.
     """
 
     id: str | None = None
-    name: str
-
-    # This field should adhere to the argument schema from the  associated
-    # FunctionDefinition in the generation request that produced it.
-    arguments: dict[str, Any] | None
+    type: Literal["function"] = "function"
+    function: ToolCallFunction
 
 
 class AssistantMessage(_ChatMessageBase):
@@ -182,6 +194,10 @@ class AssistantMessage(_ChatMessageBase):
 
     Attributes:
         role (str): Always `"assistant"`, identifying the message sender.
+        content (str | None): The message's text content; `None` on a turn
+            that only calls tools (the OpenAI format). In a request, an
+            assistant turn has content, tool calls, or both
+            (`ChatCompletion` checks it).
         tool_calls (list[ToolCall] | None): Optional list of tool calls
             requested by the assistant during this turn.
         reasoning_content (str | None): Optional chain-of-thought or reasoning
@@ -189,6 +205,7 @@ class AssistantMessage(_ChatMessageBase):
     """
 
     role: Literal["assistant"] = "assistant"
+    content: str | None = None  # type: ignore[assignment]
     tool_calls: list[ToolCall] | None = None
     reasoning_content: str | None = None
 
@@ -201,11 +218,14 @@ class ToolResultMessage(_ChatMessageBase):
 
     Attributes:
         role (str): Always `"tool"`, identifying this as a tool-result message.
-        tool_call_id (str): The identifier of the tool call this message responds to.
+        tool_call_id (str | None): The identifier of the tool call this message
+            responds to, when the backend that made the call gave it one
+            (OpenAI-compatible backends do; Hugging Face and Ollama usually
+            do not), as `ToolCall.id` is optional.
     """
 
     role: Literal["tool"] = "tool"
-    tool_call_id: str
+    tool_call_id: str | None = None
 
 
 class SystemMessage(_ChatMessageBase):
@@ -392,6 +412,28 @@ class ChatCompletion(pydantic.BaseModel, NoDefaultsMixin):
     extra_body: VLLMExtraBody | None = Field(
         default=None, description=("Additional VLLM-specific arguments go here.")
     )
+
+    @pydantic.model_validator(mode="after")
+    def _validate_assistant_turns(self):
+        """Validate that every assistant turn has content or tool calls.
+
+        Only a request is checked: a model's response may come back with no
+        content (a server that strips tokens from it; see the result
+        processor's `logprobs_workaround`).
+
+        Raises:
+            ValueError: If an assistant message has neither content nor tool calls.
+        """
+        for i, message in enumerate(self.messages):
+            if (
+                isinstance(message, AssistantMessage)
+                and message.content is None
+                and not message.tool_calls
+            ):
+                raise ValueError(
+                    f"Assistant message {i} has neither content nor tool calls."
+                )
+        return self
 
     def _documents(self) -> list[Document] | None:
         """Fetch documents attached to chat completion.

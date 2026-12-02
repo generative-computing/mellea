@@ -34,7 +34,7 @@ def backend():
         pytest.skip(str(exc))
 
     with hf_skip():
-        return LocalHFBackend(model_id="ibm-granite/granite-4.0-micro")
+        return LocalHFBackend(model_id="ibm-granite/granite-4.1-3b")
 
 
 @pytest.fixture
