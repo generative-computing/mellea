@@ -1139,7 +1139,8 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         messages: list[Message] = self.formatter.to_chat_messages(linearized_context)
 
         # Intrinsics render through IntrinsicsRewriter, which validates the conversation
-        # against a strict ChatCompletion whose message `content` must be a plain string.
+        # against a strict ChatCompletion whose message `content` must be a plain string
+        # (or None on a tool-call-only assistant turn).
         # Any multimodal content list fails that with a dozen pydantic errors naming
         # message variants the caller never chose, so reject it here with something
         # actionable. Mirrors LocalHFBackend, which guards its intrinsic path the same way
@@ -1334,6 +1335,20 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             if "role" not in d:
                 d["role"] = m.role
             messages_dicts.append(d)
+
+        # --- tool_choice for the intrinsic path ----------------------------
+        # No current adapter generates tool calls; they potentially only
+        # need the tool declarations in the prompt for context.  Without an
+        # explicit tool_choice, vLLM defaults to "auto" and rejects the
+        # request unless --enable-auto-tool-choice is set.
+        #
+        # When an adapter that makes tool calls is added, its io.yaml
+        # should declare that; this block should then read the config and
+        # set tool_choice accordingly (e.g. "auto" or "required").
+        intrinsic_tool_choice = "none"
+
+        if use_tools:
+            api_params.setdefault("tool_choice", intrinsic_tool_choice)
 
         chat_response = _await_generation_reporting_error(
             self._async_client.chat.completions.create(
