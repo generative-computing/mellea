@@ -70,6 +70,13 @@ def double(x: int) -> int:
 my_tool = MelleaTool.from_callable(double)
 ```
 
+> **Note:** With the native Ollama backend, a tool parameter typed as a Pydantic model
+> or as `Model | None` can reach the model without its field names, because the
+> `ollama` client drops nested schema keywords. Mellea logs a warning when this
+> applies. See
+> [Tools with Pydantic-model parameters](../integrations/ollama.md#tools-with-pydantic-model-parameters)
+> for the workaround.
+
 ## Passing tools to `instruct()`
 
 Pass tools via `ModelOption.TOOLS`. The model can then choose to call them:

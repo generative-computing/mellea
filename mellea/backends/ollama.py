@@ -668,6 +668,45 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         )
         return merged
 
+    def _warn_if_tool_schema_is_trimmed(
+        self, tools: dict[str, AbstractMelleaTool]
+    ) -> None:
+        """Warn once per tool when the `ollama` client drops part of a parameter's schema.
+
+        The `ollama` client re-validates every tool into its own `Tool` model, which keeps
+        only the keywords it declares. A parameter that carries `properties`, `required` or
+        `anyOf` (a Pydantic-model parameter, or `Model | None`) therefore reaches the model
+        without them. `OpenAIBackend` against Ollama's `/v1` endpoint sends the schema as is.
+
+        Args:
+            tools: The tools about to be sent, keyed by name.
+        """
+        # Read from the installed client so the warning stops once upstream keeps these keywords.
+        dropped_by_client = {"properties", "required", "anyOf"} - set(
+            ollama.Tool.Function.Parameters.Property.model_fields
+        )
+        for name, tool in tools.items():
+            warn_key = f"ollama_tool_schema_trimmed:{name}"
+            if warn_key in self._warned_about:
+                continue
+            parameters = tool.as_json_tool.get("function", {}).get("parameters", {})
+            trimmed = {
+                param: sorted(dropped_by_client & schema.keys())
+                for param, schema in (parameters.get("properties") or {}).items()
+                if isinstance(schema, dict) and dropped_by_client & schema.keys()
+            }
+            if not trimmed:
+                continue
+            self._warned_about.add(warn_key)
+            details = "; ".join(f"`{p}` loses {k}" for p, k in trimmed.items())
+            MelleaLogger.get_logger().warning(
+                f"Tool '{name}': the `ollama` client drops parts of these parameter schemas "
+                f"before the request is sent ({details}), so the model may not see their "
+                "fields. Use `OpenAIBackend(base_url='http://localhost:11434/v1', "
+                "api_key='ollama')` for tools with Pydantic-model or `Model | None` "
+                "parameters."
+            )
+
     def _make_backend_specific_and_remove(
         self, model_options: dict[str, Any]
     ) -> dict[str, Any]:
@@ -805,6 +844,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
             add_tools_from_model_options(tools, model_options)
             add_tools_from_context_actions(tools, ctx.actions_for_available_tools())
             MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
+            self._warn_if_tool_schema_is_trimmed(tools)
 
         # io.yaml parameters are defaults, user model options override them
         params = dict(rewriter.parameters)
@@ -1204,6 +1244,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 # Add the tools from the action for this generation last so that
                 # they overwrite conflicting names.
                 add_tools_from_context_actions(tools, [action])
+                self._warn_if_tool_schema_is_trimmed(tools)
             MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
         # Extract top-level Ollama params that must not be forwarded into `options`.
         logprobs = model_opts.pop("logprobs", None)
