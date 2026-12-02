@@ -469,29 +469,33 @@ descriptions and the full state.
 
 ## Choosing an adapter
 
-Use this table to pick an adapter from one place. Adapters in the same
-group overlap; the "Reach for this when" column separates them.
+Use this table to pick an adapter from one place. Import each helper from its
+module (`from mellea.stdlib.components.intrinsic import core, guardian, rag`);
+the notes below the table compare the adapters that overlap most.
 
-| Adapter function | Group | Input | Output | Reach for this when |
+| Helper (adapter) | Module | Input | Output | Reach for this when |
 |---|---|---|---|---|
-| `check_answerability` (`answerability`) | RAG | question, documents, context | `bool` | You need to know whether retrieved documents can answer the question at all, before generating. |
-| `rewrite_answer_for_relevance` (`answer_relevance`) | RAG | response, documents, context | `str` | An answer is off-topic or partly irrelevant, and you want a more specific rewrite. |
-| `rewrite_question` (`query_rewrite`) | RAG | question, context | `str` | A follow-up question depends on earlier turns (for example, pronouns) and needs a standalone form before retrieval. |
-| `flag_hallucinated_content` (`hallucination_detection`) | RAG | response, documents, context | `list[str]` | You want the response sentences that are not supported by the documents flagged. |
-| `find_citations` (`citations`) | RAG | response, documents, context | `dict` | You want each response sentence linked to the document sentences that support it. |
-| `context-attribution` | Attribution | response, documents, context | adapter-specific | You want to know which context drove a given response, not only whether it is supported. |
-| `factuality-detection` | Factuality | response (and optionally documents) | `score` | You want a single factuality score for a response, without per-sentence detail. |
-| `factuality-correction` | Factuality | response | corrected response | You want a factually wrong response rewritten, not just flagged. |
-| `requirement-check` | Requirements | requirement, response | adapter-specific (see the catalog) | You want to check one stated requirement against a response. |
-| `policy-guardrails` | Safety | policy, response | adapter-specific (see the catalog) | You want to check a response against a written policy or guardrail, such as content rules. |
+| `check_answerability` (`answerability`) | `rag` | question, documents, context | `"answerable"` / `"unanswerable"` | You need to know whether retrieved documents can answer the question at all, before generating. |
+| `rewrite_question` (`query_rewrite`) | `rag` | question, context | `str` | A follow-up question depends on earlier turns (for example, pronouns) and needs a standalone form before retrieval. |
+| `clarify_query` (`query_clarification`) | `rag` | question, documents, context | clarifying question `str`, or `"CLEAR"` | The question is ambiguous given the retrieved documents and you want to ask the user to clarify. |
+| `flag_hallucinated_content` (`hallucination_detection`) | `rag` | response, documents, context | `list[dict]`, one record per sentence with a `faithfulness` label | You want each response sentence checked against documents you provide. |
+| `find_citations` (`citations`) | `rag` | response, documents, context | `list[dict]` of response-to-document sentence spans | You want each response sentence linked to the document sentences that support it. |
+| `find_context_attributions` (`context-attribution`) | `core` | response, documents, context | `list[dict]` of spans from documents and earlier messages | You want to know which documents or earlier turns drove each response sentence. |
+| `check_certainty` (`uncertainty`) | `core` | context ending with an assistant answer | `float` (higher = more certain) | You want the model's confidence in its last answer. |
+| `requirement_check` (`requirement-check`) | `core` | context ending with the assistant answer, requirement | `float` between 0.0 and 1.0 (higher = more likely satisfied) | You want to check one stated requirement against an answer. |
+| `policy_guardrails` (`policy-guardrails`) | `guardian` | context ending with the assistant answer, policy text | `"Yes"` / `"No"` / `"Ambiguous"` (`"Yes"` = compliant) | You want to check an answer against a written policy. |
+| `guardian_check` (`guardian-core`) | `guardian` | context, criteria | `float` risk score from 0.0 to 1.0 | You want a risk score against safety or quality criteria. |
+| `factuality_detection` (`factuality-detection`) | `guardian` | context ending with the assistant answer | `"yes"` / `"no"` (`"yes"` = factually incorrect) | You want one verdict on whether the last answer is factually incorrect. |
+| `factuality_correction` (`factuality-correction`) | `guardian` | context ending with the assistant answer | corrected answer `str` | You want a factually wrong answer rewritten, not just flagged. |
 
 Overlapping pairs to compare most often:
 
-- `factuality-detection` vs. `hallucination_detection`: the first gives a
-  score for the whole response; the second lists the unsupported sentences
-  against documents you provide.
-- `requirement-check` vs. `policy-guardrails`: the first checks one
-  requirement you state; the second checks against a policy or rule set.
+- `factuality-detection` vs. `hallucination_detection`: the first gives one
+  yes/no verdict for the whole response; the second labels each sentence as
+  faithful, partial, unfaithful, or NA against documents you provide.
+- `requirement_check` vs. `policy_guardrails`: the first returns a score for
+  one requirement you state; the second returns a Yes/No/Ambiguous label
+  against a policy or rule set.
 - `context-attribution` vs. `citations`: `citations` links sentences to
   supporting documents; `context-attribution` explains which context
   influenced the response.
@@ -502,7 +506,7 @@ Check whether a set of retrieved documents can answer a given question:
 
 ```python
 # Requires: mellea[hf]
-# Returns: bool
+# Returns: str
 from mellea.backends.huggingface import LocalHFBackend
 from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
@@ -515,8 +519,8 @@ question = "What is the square root of 4?"
 docs_answerable = [Document("The square root of 4 is 2.")]
 docs_not_answerable = [Document("The square root of 8 is approximately 2.83.")]
 
-print(rag.check_answerability(question, docs_answerable, context, backend))   # True
-print(rag.check_answerability(question, docs_not_answerable, context, backend))  # False
+print(rag.check_answerability(question, docs_answerable, context, backend))   # "answerable"
+print(rag.check_answerability(question, docs_not_answerable, context, backend))  # "unanswerable"
 ```
 
 ## Hallucination detection
@@ -546,31 +550,6 @@ documents = [
 result = rag.flag_hallucinated_content(response, documents, context, backend)
 print(result)
 # Flags "Green bumble fish are also yellow." as hallucinated
-```
-
-## Answer relevance rewriting
-
-Rewrite a vague or incomplete answer to be more grounded in the source documents:
-
-```python
-# Requires: mellea[hf]
-# Returns: str
-from mellea.backends.huggingface import LocalHFBackend
-from mellea.stdlib.components import Document, Message
-from mellea.stdlib.components.intrinsic import rag
-from mellea.stdlib.context import ChatContext
-
-backend = LocalHFBackend(model_id="ibm-granite/granite-4.1-3b")
-context = ChatContext().add(Message("user", "Who attended the meeting?"))
-documents = [
-    Document("Meeting attendees: Alice, Bob, Carol."),
-    Document("Meeting time: 9:00 am to 11:00 am."),
-]
-original = "Many people attended the meeting."
-
-result = rag.rewrite_answer_for_relevance(original, documents, context, backend)
-print(result)
-# A more specific, grounded answer — output will vary
 ```
 
 ## Query rewriting
@@ -641,28 +620,28 @@ documents can answer, then checks the generated answer with
 # Requires: mellea[hf]
 # Returns: None
 from mellea.backends.huggingface import LocalHFBackend
-from mellea.stdlib.components import Document, Message
+import mellea.stdlib.functional as mfuncs
+from mellea.stdlib.components import Document
 from mellea.stdlib.components.intrinsic import rag
 from mellea.stdlib.context import ChatContext
 
 backend = LocalHFBackend(model_id="ibm-granite/granite-4.1-3b")
 question = "What is the square root of 4?"
 documents = [Document("The square root of 4 is 2.")]
-context = ChatContext().add(Message("user", question))
+context = ChatContext()
 
 # 1. Stop early if the documents cannot answer the question.
-if not rag.check_answerability(question, documents, context, backend):
+if rag.check_answerability(question, documents, context, backend) != "answerable":
     print("The documents do not contain an answer.")
 else:
-    # 2. Generate an answer from the documents with your own generation step.
-    response = "The square root of 4 is 2."
+    # 2. Generate an answer grounded in the documents.
+    _, context = mfuncs.chat(question, context, backend, documents=documents)
 
-    # 3. Flag sentences that the documents do not support.
-    unsupported = rag.flag_hallucinated_content(response, documents, context, backend)
-    print(unsupported)
+    # 3. Label each sentence of the answer as faithful, partial, unfaithful, or NA.
+    print(rag.flag_hallucinated_content(None, documents, context, backend))
 
-    # 4. Link each response sentence to its supporting document sentences.
-    print(rag.find_citations(response, documents, context, backend))
+    # 4. Link each answer sentence to its supporting document sentences.
+    print(rag.find_citations(None, documents, context, backend))
 ```
 
 Each step reuses the same backend and context, so the adapters run on the
