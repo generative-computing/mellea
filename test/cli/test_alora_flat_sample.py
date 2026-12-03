@@ -45,9 +45,6 @@ class _FakeSession:
             {
                 "high_level_description": "Finds defective parts.",
                 "dataset_description": "Notes and labels.",
-                "userid": "acme",
-                "intrinsic_name": "stembolts",
-                "intrinsic_name_camelcase": "Stembolts",
                 "arglist": "description: str",
                 "arglist_without_type_annotations": "description",
             }

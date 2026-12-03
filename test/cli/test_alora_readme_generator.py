@@ -40,16 +40,13 @@ class _FakeSession:
             {
                 "high_level_description": "Finds defective parts.",
                 "dataset_description": "Notes and labels.",
-                "userid": "acme",
-                "intrinsic_name": "stembolts",
-                "intrinsic_name_camelcase": "Stembolts",
                 "arglist": "description: str",
                 "arglist_without_type_annotations": "description",
             }
         )
 
 
-def _template_vars(tmp_path, item, session=None, **kwargs):
+def _template_vars(tmp_path, item, session=None, name="acme/stembolts", **kwargs):
     data = tmp_path / "data.jsonl"
     data.write_text(json.dumps({"item": item, "label": "flywheel"}) + "\n")
     return make_readme_jinja_dict(
@@ -57,7 +54,7 @@ def _template_vars(tmp_path, item, session=None, **kwargs):
         str(data),
         "ibm-granite/granite-4.1-3b",
         kwargs.pop("prompt_file", ""),
-        "acme/stembolts",
+        name,
         None,
         **kwargs,
     )
@@ -156,7 +153,6 @@ def test_llm_prompt_calls_a_flat_adapter_an_adapter_not_an_intrinsic(tmp_path):
     prompt = session.description
     assert "machine learning adapter trained on the dataset" in prompt
     assert "what this adapter does" in prompt
-    assert "identifier for this adapter" in prompt
     assert "intrinsic adapter" not in prompt
     assert "this intrinsic" not in prompt
 
@@ -168,19 +164,41 @@ def test_llm_prompt_keeps_the_intrinsic_wording_for_intrinsic_repos(tmp_path):
     prompt = session.description
     assert "machine learning intrinsic adapter trained on the dataset" in prompt
     assert "what this intrinsic adapter does" in prompt
-    assert "identifier for this intrinsic" in prompt
 
 
 @pytest.mark.parametrize("layout", ["intrinsic", "flat"])
-def test_llm_prompt_keeps_the_field_names_the_model_must_fill(tmp_path, layout):
-    """`intrinsic_name` is a field identifier the output schema and template use,
-    not framing, so it stays in both prompts.
+def test_llm_prompt_asks_only_for_fields_the_llm_generates(tmp_path, layout):
+    """Every naming field is pinned from `--name`, so the prompt must not ask the
+    model for them: with a hyphenated or org-namespace repository name, the old
+    bullets' "your-username"/"No hyphens" guidance contradicted their own MUST
+    constraints, and small models burned the whole sampling budget trying to
+    reconcile the two.
     """
     session = _FakeSession()
     _template_vars(tmp_path, "note", session=session, layout=layout)
 
-    assert "- intrinsic_name:" in session.description
-    assert "- intrinsic_name_camelcase:" in session.description
+    prompt = session.description
+    assert "- userid:" not in prompt
+    assert "- intrinsic_name:" not in prompt
+    assert "- intrinsic_name_camelcase:" not in prompt
+    assert "- high_level_description:" in prompt
+    assert "- dataset_description:" in prompt
+    assert "- arglist:" in prompt
+
+
+def test_naming_fields_are_pinned_from_the_repository_name(tmp_path):
+    """`userid`, `intrinsic_name`, and `intrinsic_name_camelcase` come from
+    `--name` whatever the LLM returns, so repository names the prompt's examples
+    don't resemble cannot fail generation.
+    """
+    result = _template_vars(
+        tmp_path, "note", name="peft-internal-testing/opt-350m-lora"
+    )
+
+    assert result["userid"] == "peft-internal-testing"
+    assert result["intrinsic_name"] == "opt-350m-lora"
+    assert result["intrinsic_name_camelcase"] == "Opt350mLora"
+    assert result["adapter_name"] == "opt-350m-lora"
 
 
 def _generate(monkeypatch, tmp_path, **kwargs):
