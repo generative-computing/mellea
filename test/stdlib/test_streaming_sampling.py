@@ -6,6 +6,8 @@
 import asyncio
 from typing import Any
 
+import pytest
+
 from mellea.core.backend import Backend
 from mellea.core.base import CBlock, Context, GenerateType, ModelOutputThunk
 from mellea.core.requirement import (
@@ -15,7 +17,7 @@ from mellea.core.requirement import (
 )
 from mellea.stdlib.components import Instruction
 from mellea.stdlib.context import SimpleContext
-from mellea.stdlib.sampling import RejectionSamplingStrategy
+from mellea.stdlib.sampling import MultiTurnStrategy, RejectionSamplingStrategy
 from mellea.stdlib.streaming import (
     ChunkEvent,
     CompletedEvent,
@@ -176,6 +178,37 @@ async def _run_events(**kwargs: Any) -> tuple[list[StreamEvent], Any]:
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "requirement", [FailMidStreamReq("bad"), RequireMarkerReq("good")]
+)
+async def test_multi_turn_stream_checks_context_at_repair(
+    requirement: Requirement,
+) -> None:
+    backend = MultiResponseStreamingMockBackend(["bad"])
+    with pytest.raises(TypeError, match="ChatContext"):
+        await _run(
+            action=Instruction("write"),
+            backend=backend,
+            ctx=SimpleContext(),
+            requirements=[requirement],
+            strategy=MultiTurnStrategy(loop_budget=2),
+        )
+    assert backend._call_index == 1
+
+
+@pytest.mark.parametrize(("budget", "success"), [(2, True), (1, False)])
+async def test_multi_turn_stream_without_repair(budget: int, success: bool) -> None:
+    _, streamer = await _run(
+        action=Instruction("write"),
+        backend=MultiResponseStreamingMockBackend(["good" if success else "bad"]),
+        ctx=SimpleContext(),
+        requirements=[RequireMarkerReq("good")],
+        strategy=MultiTurnStrategy(loop_budget=budget),
+    )
+    assert streamer.sampling_success is success
+    assert len(streamer.attempts) == 1
 
 
 async def test_completed_fail_retries_then_succeeds() -> None:

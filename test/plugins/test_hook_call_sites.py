@@ -38,7 +38,7 @@ from mellea.core.sampling import SamplingResult
 from mellea.plugins import HookType, PluginResult, hook, register
 from mellea.stdlib.components import Instruction, Message
 from mellea.stdlib.context import ChatContext, SimpleContext
-from mellea.stdlib.sampling.base import RejectionSamplingStrategy
+from mellea.stdlib.sampling.base import MultiTurnStrategy, RejectionSamplingStrategy
 from mellea.stdlib.sampling.budget_forcing import BudgetForcingSamplingStrategy
 from mellea.stdlib.sampling.sofai import SOFAISamplingStrategy
 
@@ -970,6 +970,37 @@ class TestSamplingHookCallSites:
             show_progress=False,
         )
         assert observed[0].loop_budget == 3
+
+    @pytest.mark.parametrize(("configured", "effective"), [(1, 3), (3, 1)])
+    async def test_multi_turn_uses_hook_budget(
+        self, configured: int, effective: int
+    ) -> None:
+        @hook("sampling_loop_start")
+        async def change_budget(payload: Any, ctx: Any) -> PluginResult:
+            return PluginResult(
+                continue_processing=True,
+                modified_payload=payload.model_copy(update={"loop_budget": effective}),
+            )
+
+        register(change_budget)
+        backend = _MockBackend()
+        with patch.object(
+            backend, "generate_from_context", wraps=backend.generate_from_context
+        ) as generate:
+            sample = MultiTurnStrategy(loop_budget=configured).sample(
+                Instruction("x"),
+                context=SimpleContext(),
+                backend=backend,
+                requirements=[],
+            )
+            if effective > 1:
+                with pytest.raises(TypeError, match="ChatContext"):
+                    await sample
+                generate.assert_not_awaited()
+            else:
+                result = await sample
+                assert len(result.sample_generations) == 1
+                generate.assert_awaited_once()
 
     @pytest.mark.parametrize("bad_budget", [0, -1])
     async def test_sampling_loop_start_rejects_non_positive_loop_budget(
