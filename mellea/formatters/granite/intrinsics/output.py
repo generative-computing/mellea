@@ -1538,6 +1538,11 @@ class IntrinsicsResultProcessor(ChatCompletionResultProcessor):
         # The io.yaml declares `output: {type: text}` and has no transformation
         # rules; the adapter produces free text (a sentence, a rewrite), not JSON.
         if output_type(self.config) == "text" and not self.rules:
+            if not content.strip():
+                raise ValueError(
+                    "The text adapter returned no text (an empty or whitespace-only "
+                    "response); a text output has to say something."
+                )
             updated_message = choice.message.model_copy(update={"content": content})
             result = choice.model_copy(update={"message": updated_message})
             if result.logprobs is not None:
