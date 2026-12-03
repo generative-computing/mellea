@@ -1001,12 +1001,15 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                # An explicit ALoraRequirement runs whatever is registered under
-                # its name; the automatic reroute only takes an aLoRA.
-                search_types = (
-                    None if isinstance(action, ALoraRequirement) else ("alora",)
+                # An explicit ALoraRequirement runs whatever is registered under its
+                # name; the automatic reroute runs only an aLoRA or a prompt.
+                alora_req_adapter = (
+                    self._find_requirement_check_adapter(
+                        adapter_name, explicit=isinstance(action, ALoraRequirement)
+                    )
+                    if reroute_to_alora
+                    else None
                 )
-                alora_req_adapter = self._find_adapter(adapter_name, search_types)
                 if (
                     alora_req_adapter is None
                     and reroute_to_alora
@@ -1026,8 +1029,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                             f"defaulting to regular generation: {e}"
                         )
                     else:
-                        alora_req_adapter = self._find_adapter(
-                            adapter_name, search_types
+                        alora_req_adapter = self._find_requirement_check_adapter(
+                            adapter_name, explicit=isinstance(action, ALoraRequirement)
                         )
                 # An adapter can be warm (added via add_adapter()) without a
                 # matching adapter_models entry — the cold-resolve gate above
