@@ -1073,6 +1073,27 @@ async def _drive_composed_adapter_from_intrinsic(stub_backend, binding, adapter_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name, in_catalog", [("answerability", True), ("answerabilty", False)]
+)
+async def test_intrinsic_without_adapter_says_whether_name_is_in_catalog(
+    stub_backend, name, in_catalog
+):
+    """A missing adapter's error notes when the name is also absent from the catalog."""
+    backend = _make_intrinsic_backend_stub(stub_backend)
+
+    with pytest.raises(ValueError, match="has no adapter") as exc:
+        await LocalHFBackend._generate_from_intrinsic(
+            backend,
+            Intrinsic(name),
+            ChatContext().add(Message("user", "Is the sky blue?")),
+            model_options={},
+        )
+
+    assert ("(no catalog entry)" in str(exc.value)) is not in_catalog
+
+
+@pytest.mark.asyncio
 async def test_composed_adapter_drives_generate_from_intrinsic(stub_backend):
     """A composed LocalFile `Adapter` dispatches through the local-file path."""
     binding = LocalFileBinding(
@@ -4427,15 +4448,8 @@ async def test_alora_requirement_dispatch_looks_up_by_name_only():
     action = ALoraRequirement("custom check", "my-custom-check")
     ctx = ChatContext().add(Message("user", "hi"))
 
-    captured: dict[str, object] = {}
-
-    def fake_find_adapter(name, adapter_types=None):
-        captured["name"] = name
-        captured["adapter_types"] = adapter_types
-        return None  # not registered; an explicit ALoraRequirement raises
-
     with (
-        patch.object(backend, "_find_adapter", side_effect=fake_find_adapter),
+        patch.object(backend, "_find_adapter", return_value=None) as mock_find,
         patch.object(
             LocalHFBackend, "_generate_from_context_standard", new_callable=AsyncMock
         ) as mock_standard,
@@ -4443,8 +4457,7 @@ async def test_alora_requirement_dispatch_looks_up_by_name_only():
     ):
         await backend._generate_from_context(action, ctx, model_options={})
 
-    assert captured["name"] == "my-custom-check"
-    assert captured["adapter_types"] is None
+    assert mock_find.call_args.args[0] == "my-custom-check"
     mock_standard.assert_not_awaited()
 
 

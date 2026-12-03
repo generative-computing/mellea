@@ -1487,8 +1487,10 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
 
         adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
-                f"backend ({self}) has no adapter for processing intrinsic: {action.intrinsic_name}"
+                f"backend ({self}) has no adapter for processing intrinsic: "
+                f"{action.intrinsic_name}{hint}"
             )
 
         # TODO: Code below this point is mostly specific to RagIntrinsics
@@ -3255,8 +3257,9 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                 disagrees with its own `weights.adapter_type` — the two feed
                 different lookup paths and a mismatch surfaces as a spurious
                 "adapter not found" far from its cause.
-            ValueError: If a different adapter for the same name or capability
-                is already registered.
+            ValueError: If `adapter` is a composed `Adapter` and a different
+                composed `Adapter` for the same name or capability is already
+                registered.
             Exception: If `adapter` has already been added to a different backend.
         """
         if not isinstance(adapter, (LocalHFAdapter, LocalFileBinding, _AdapterCore)):

@@ -1114,9 +1114,10 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         # --- adapter lookup ------------------------------------------------
         adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
                 f"backend ({self}) has no adapter for processing adapter function: "
-                f"{action.intrinsic_name}"
+                f"{action.intrinsic_name}{hint}"
             )
 
         # TODO: OpenAIBackend only supports EmbeddedAdapters.

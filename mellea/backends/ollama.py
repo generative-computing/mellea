@@ -778,9 +778,10 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
 
         adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
                 f"backend ({self}) has no adapter for processing adapter function: "
-                f"{action.intrinsic_name}"
+                f"{action.intrinsic_name}{hint}"
             )
         key = _composed_adapter_key(adapter)
         intrinsic_config = self._composed_adapter_configs.get(key)
