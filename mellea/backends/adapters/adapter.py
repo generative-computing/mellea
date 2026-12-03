@@ -923,6 +923,33 @@ def _embedded_adapters_from_source(
     )
 
 
+_TRAINED_TYPE_PREFERENCE = (AdapterType.ALORA, AdapterType.LORA)
+
+
+def _dedupe_embedded_adapters(
+    discovered: list[tuple["_AdapterCore", dict]],
+) -> list[tuple["_AdapterCore", dict]]:
+    """Keep one discovered embedded adapter per capability, ranked by `_TRAINED_TYPE_PREFERENCE`."""
+    by_capability: dict[str, tuple[_AdapterCore, dict]] = {}
+    for adapter, config in sorted(
+        discovered,
+        key=lambda e: _TRAINED_TYPE_PREFERENCE.index(
+            AdapterType(e[0].identity.adapter_type)
+        ),
+    ):
+        capability = adapter.identity.capability or adapter.identity.name
+        if capability in by_capability:
+            MelleaLogger.get_logger().warning(
+                f"Embedded adapter index lists more than one adapter for "
+                f"{capability!r}; using "
+                f"{_composed_adapter_key(by_capability[capability][0])!r} and "
+                f"skipping {_composed_adapter_key(adapter)!r}."
+            )
+            continue
+        by_capability[capability] = (adapter, config)
+    return list(by_capability.values())
+
+
 def _discover_embedded_adapters(
     source: str,
     *,
@@ -1215,8 +1242,69 @@ def validate_prompt_config(config: dict, *, name: str, source: str) -> None:
         )
 
 
+def _normalize_adapter_type_filter(
+    adapter_types: "tuple[AdapterType, ...] | None",
+) -> frozenset[str] | None:
+    """Convert an `adapter_types` filter to a set of type strings.
+
+    Raises:
+        ValueError: `adapter_types` is empty.
+    """
+    if adapter_types is None:
+        return None
+    if len(adapter_types) == 0:
+        raise ValueError(
+            "adapter_types must name at least one adapter type; pass None to allow "
+            "every adapter type."
+        )
+    return frozenset(AdapterType(t).value for t in adapter_types)
+
+
+def _format_adapter_type_filter(allowed: frozenset[str]) -> str:
+    """Format an allowed-type set for an error message, e.g. `('alora', 'lora')`."""
+    return repr(tuple(sorted(allowed)))
+
+
+def _format_removal_hint(backend: "AdapterMixin", adapter: "_AdapterCore") -> str:
+    """Format how to remove a registered adapter, for an error message."""
+    key = _composed_adapter_key(adapter)
+    if isinstance(adapter.weights, LocalFileBinding):
+        return f"Free it first with its binding's `release()` (registered as {key!r})."
+    if type(backend).remove_adapter is AdapterMixin.remove_adapter:
+        return (
+            f"{type(backend).__name__} cannot deregister adapters; use a new "
+            "backend instance."
+        )
+    return f"Free it first with `backend.remove_adapter({key!r})`."
+
+
+def _validate_registered_type(
+    backend: "AdapterMixin",
+    name: str,
+    found: "_AdapterCore",
+    allowed: frozenset[str] | None,
+) -> "_AdapterCore":
+    """Return `found` if its type is in `allowed`.
+
+    Raises:
+        ValueError: `found`'s type is not in `allowed`.
+    """
+    if allowed is None or found.identity.adapter_type in allowed:
+        return found
+    raise ValueError(
+        f"Adapter function {name!r} is already registered on "
+        f"{type(backend).__name__} as {found.identity.adapter_type!r}, which "
+        f"adapter_types={_format_adapter_type_filter(allowed)} excludes. "
+        f"{_format_removal_hint(backend, found)}"
+    )
+
+
 def _register_available_composed_adapter(
-    backend: "AdapterMixin", name: str, base: str, metadata: IntrinsicsCatalogEntry
+    backend: "AdapterMixin",
+    name: str,
+    base: str,
+    metadata: IntrinsicsCatalogEntry,
+    allowed: frozenset[str] | None = None,
 ) -> None:
     """Register the first adapter in the fallback chain that exists for `base`.
 
@@ -1225,18 +1313,21 @@ def _register_available_composed_adapter(
     other errors propagate — and registers a `LocalFileBinding` (trained) or a
     `PromptBinding` (prompt, warning on `"any"`) for the first hit. Trained probes are
     limited to the catalogue's `adapter_types` for the capability; the trial-fetch is
-    the only per-model presence signal.
+    the only per-model presence signal. `allowed`, when given, skips the rungs whose
+    type it excludes.
 
     Module-level, not a method, so a spec'd mock backend in tests drives the real
     walk.
 
     Raises:
-        AdapterNotFoundError: No adapter or prompt fallback exists for `name` on
-            `base`.
+        AdapterNotFoundError: No adapter or prompt fallback allowed by `allowed`
+            exists for `name` on `base`.
     """
-    for adapter_type in (AdapterType.ALORA, AdapterType.LORA):
+    for adapter_type in _TRAINED_TYPE_PREFERENCE:
         # Skip a type the catalogue doesn't list, so a stray Hub dir can't win a denied type.
         if adapter_type not in metadata.adapter_types:
+            continue
+        if allowed is not None and adapter_type.value not in allowed:
             continue
         try:
             intrinsics.obtain_io_yaml(
@@ -1266,14 +1357,26 @@ def _register_available_composed_adapter(
         )
         return
 
+    if allowed is not None and AdapterType.PROMPT.value not in allowed:
+        raise AdapterNotFoundError(
+            f"Could not resolve an adapter of type "
+            f"{_format_adapter_type_filter(allowed)} for adapter function "
+            f"{name!r} on base model {base!r} from {metadata.repo_id}."
+        )
+
     try:
         io_yaml_path, used_any = intrinsics.resolve_prompt_io_yaml(
             name, base, metadata.repo_id, revision=metadata.revision
         )
     except AdapterNotFoundError as e:
+        wanted = (
+            "an adapter (aLoRA/LoRA) or prompt fallback"
+            if allowed is None
+            else f"an adapter of type {_format_adapter_type_filter(allowed)}"
+        )
         raise AdapterNotFoundError(
-            f"Could not resolve an adapter (aLoRA/LoRA) or prompt fallback for "
-            f"adapter function {name!r} on base model {base!r} from {metadata.repo_id}."
+            f"Could not resolve {wanted} for adapter function {name!r} on base "
+            f"model {base!r} from {metadata.repo_id}."
         ) from e
 
     target_model = "any" if used_any else base
@@ -1575,7 +1678,9 @@ class AdapterMixin(Backend, abc.ABC):
         """
         return contextlib.nullcontext()
 
-    def resolve_adapter(self, name: str) -> _AdapterCore:
+    def resolve_adapter(
+        self, name: str, adapter_types: tuple[AdapterType, ...] | None = None
+    ) -> _AdapterCore:
         """Find or lazily register an adapter by capability name.
 
         Default implementation preserves Phase 0 behaviour, using the internal
@@ -1584,14 +1689,22 @@ class AdapterMixin(Backend, abc.ABC):
 
         Args:
             name (str): Capability name (e.g. `"answerability"`).
+            adapter_types (tuple[AdapterType, ...] | None): Adapter types this
+                resolve may register. A filter, not a priority list: the walk
+                order is unchanged. `None` allows every type.
 
         Returns:
             _AdapterCore: The registered adapter with the given capability.
 
         Raises:
-            ValueError: If the backend has no model ID, or (for a backend that
-                supports composed adapters) if no trained adapter and no prompt
-                fallback exists for `name` on the backend's base model.
+            ValueError: If the backend has no model ID.
+            ValueError: If `adapter_types` is an empty tuple.
+            ValueError: If `name` is already registered as a type not in
+                `adapter_types`.
+            ValueError: If the backend serves `name` only as types not in
+                `adapter_types`.
+            AdapterNotFoundError: If no adapter of a type in `adapter_types`
+                exists for `name` on the base model.
             KeyError: If the adapter cannot be found after registration.
 
         Note:
@@ -1606,9 +1719,10 @@ class AdapterMixin(Backend, abc.ABC):
             on `_adapter_activation_lock()`). A warm cache after the first
             resolve avoids the download either way.
         """
+        allowed = _normalize_adapter_type_filter(adapter_types)
         found = self._find_adapter(name)
         if found is not None:
-            return found
+            return _validate_registered_type(self, name, found, allowed)
 
         base = self.base_model_name
         if base is None:
@@ -1634,7 +1748,7 @@ class AdapterMixin(Backend, abc.ABC):
             # misleading "client code ... not idempotent" warning.
             found = self._find_adapter(name)
             if found is not None:
-                return found
+                return _validate_registered_type(self, name, found, allowed)
 
             if getattr(self, "_uses_embedded_adapters", False):
                 repo_id = (
@@ -1663,14 +1777,30 @@ class AdapterMixin(Backend, abc.ABC):
                         **self._adapter_skip_reasons,
                         **skip_reasons,
                     }
-                for a, config in discovered:
+                if allowed is not None:
+                    allowed_discovered = [
+                        e for e in discovered if e[0].identity.adapter_type in allowed
+                    ]
+                    if discovered and not allowed_discovered:
+                        served = tuple(
+                            sorted({a.identity.adapter_type for a, _ in discovered})
+                        )
+                        raise ValueError(
+                            f"Adapter function {name!r} is not available as "
+                            f"{_format_adapter_type_filter(allowed)} on this "
+                            f"backend: {repo_id!r} serves it as {served!r}."
+                        )
+                    discovered = allowed_discovered
+                for a, config in _dedupe_embedded_adapters(discovered):
                     self.add_adapter(a, config=config)
             else:
                 metadata = fetch_intrinsic_metadata(name)
                 if self._supports_composed_adapters:
-                    # Register whichever adapter (or prompt) actually exists for
-                    # this base model.
-                    _register_available_composed_adapter(self, name, base, metadata)
+                    # Register whichever allowed adapter (or prompt) actually
+                    # exists for this base model.
+                    _register_available_composed_adapter(
+                        self, name, base, metadata, allowed
+                    )
                 else:
                     # A backend that does not support composed adapters predates
                     # the composed-Adapter contract (Epic #929, issue #1144).
@@ -1688,7 +1818,7 @@ class AdapterMixin(Backend, abc.ABC):
 
         found = self._find_adapter(name)
         if found is not None:
-            return found
+            return _validate_registered_type(self, name, found, allowed)
 
         # `_find_adapter` only matches `_AdapterCore` entries. If registration
         # above silently failed because a `LocalFileBinding` already claims a
@@ -1957,3 +2087,23 @@ class AdapterMixin(Backend, abc.ABC):
                 ):
                     return a
         return None
+
+    def _check_one_adapter_per_capability(self, adapter: "_AdapterCore") -> None:
+        """Raise if a different adapter for this name or capability is registered.
+
+        Raises:
+            ValueError: A different adapter for the same name or capability is
+                already registered.
+        """
+        key = _composed_adapter_key(adapter)
+        for name_or_capability in (adapter.identity.name, adapter.identity.capability):
+            if name_or_capability is None:
+                continue
+            existing = self._find_adapter(name_or_capability)
+            if existing is not None and _composed_adapter_key(existing) != key:
+                raise ValueError(
+                    f"Cannot register {key!r} on {type(self).__name__}: adapter "
+                    f"function {name_or_capability!r} is already registered as "
+                    f"{_composed_adapter_key(existing)!r}, and a backend holds one "
+                    f"adapter per capability. {_format_removal_hint(self, existing)}"
+                )

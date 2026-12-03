@@ -108,6 +108,7 @@ from .adapters.adapter import (
     AdapterInput,
     _alora_invocation_sequence_present,
     _composed_adapter_key,
+    _dedupe_embedded_adapters,
     _discover_embedded_adapters,
     _fire_invocation_complete,
     validate_prompt_config,
@@ -1021,16 +1022,10 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
                 # Check if a requirement-check (or AloraRequirement specified) adapter
-                # exists. An explicit adapter_types override (Epic #929, issue
-                # #1144) is honoured here — e.g. a custom, LoRA-only adapter
-                # would never be found by the ("alora",)-only default search,
-                # silently falling back to regular generation regardless of
-                # what the caller asked for.
-                explicit_types = getattr(alora_action, "_adapter_types", None)
+                # exists. An explicit ALoraRequirement runs whatever is registered
+                # under its name; the automatic reroute only takes an aLoRA.
                 search_types = (
-                    tuple(t.value for t in explicit_types)
-                    if explicit_types
-                    else ("alora",)
+                    None if isinstance(action, ALoraRequirement) else ("alora",)
                 )
                 alora_req_adapter = self._find_adapter(adapter_name, search_types)
                 if alora_req_adapter is None:
@@ -1490,13 +1485,12 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
 
         docs = messages_to_docs(ctx_as_message_list)
 
-        # resolve_adapter registers exactly one winner per capability, so match by
-        # name only: pass None (not action.adapter_types, which is never None) so a
-        # weightless PromptBinding winner isn't filtered out by adapter type.
-        adapter = self._find_adapter(action.intrinsic_name, None)
+        adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
-                f"backend ({self}) has no adapter for processing intrinsic: {action.intrinsic_name}"
+                f"backend ({self}) has no adapter for processing intrinsic: "
+                f"{action.intrinsic_name}{hint}"
             )
 
         # TODO: Code below this point is mostly specific to RagIntrinsics
@@ -3258,11 +3252,14 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             ValueError: If `adapter` is a composed `Adapter` whose `weights` is
                 an `EmbeddedBinding` and `config` is not given — registering it
                 without one would make it discoverable but permanently unable
-                to generate. Also raised if a composed `Adapter`'s
-                `identity.adapter_type` disagrees with its own
-                `weights.adapter_type` — the two feed different lookup paths and
-                a mismatch surfaces as a spurious "adapter not found" far from
-                its cause.
+                to generate.
+            ValueError: If a composed `Adapter`'s `identity.adapter_type`
+                disagrees with its own `weights.adapter_type` — the two feed
+                different lookup paths and a mismatch surfaces as a spurious
+                "adapter not found" far from its cause.
+            ValueError: If `adapter` is a composed `Adapter` and a different
+                composed `Adapter` for the same name or capability is already
+                registered.
             Exception: If `adapter` has already been added to a different backend.
         """
         if not isinstance(adapter, (LocalHFAdapter, LocalFileBinding, _AdapterCore)):
@@ -3338,6 +3335,7 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                             "loading is not idempotent."
                         )
                         return
+                    self._check_one_adapter_per_capability(adapter)
                     if isinstance(adapter.weights, EmbeddedBinding):
                         assert config is not None  # validated above
                         adapter.weights.source = self.base_model_name
@@ -3493,6 +3491,9 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             PermissionError: If the model repository is private or gated.
             FileNotFoundError: If the source has no adapter index.
             ValueError: If the source has no matching embedded adapter functions.
+            ValueError: If `intrinsic_name` is given and a different adapter is
+                already registered for its name or capability. Without
+                `intrinsic_name`, such an adapter is skipped with a warning.
             TypeError: If an adapter from the source has an unsupported binding.
         """
         # Locked (unlike __init__'s call to this, which still runs
@@ -3520,7 +3521,18 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                     **skip_reasons,
                 }
             names = []
-            for adapter, config in discovered:
+            for adapter, config in _dedupe_embedded_adapters(discovered):
+                # A bulk load skips an adapter whose capability is already
+                # registered; a request for one named adapter raises. Nothing
+                # can register before the add below: add_adapter() takes the
+                # resolve lock this whole method holds.
+                try:
+                    self._check_one_adapter_per_capability(adapter)
+                except ValueError as e:
+                    if intrinsic_name is not None:
+                        raise
+                    MelleaLogger.get_logger().warning(f"Skipping: {e}")
+                    continue
                 key = _composed_adapter_key(adapter)
                 # add_adapter() caches config atomically with registration now, so
                 # a refused duplicate (a different object already holding `key`)

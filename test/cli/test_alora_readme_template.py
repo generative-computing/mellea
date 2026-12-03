@@ -147,9 +147,8 @@ def test_readme_template_constructs_composed_adapter_for_non_catalog_name():
     """The generated composed `Adapter`/`Intrinsic` must construct for a non-catalog name.
 
     Regression guard: the generated `LocalFileBinding(...)` previously omitted
-    `revision=`, and the generated `Intrinsic.__init__(...)` previously omitted
-    `adapter_types=`. Since a trained user adapter is never in Mellea's
-    intrinsics catalog, both omissions raised
+    `revision=`. Since a trained user adapter is never in Mellea's
+    intrinsics catalog, that omission raised
     `ValueError: Unknown intrinsic name '...'` the first time a user followed
     this exact generated code.
     """
@@ -185,9 +184,6 @@ def test_readme_template_uses_the_detected_adapter_type_throughout(adapter_type)
     assert adapter.weights.adapter_type is expected
     assert adapter.identity.adapter_type == adapter_type
     assert namespace["_INTRINSIC_QUALIFIED_NAME"] == f"stembolts_{adapter_type}"
-
-    intrinsic = namespace["StemboltsIntrinsic"](description="a cracked stembolt")
-    assert intrinsic.adapter_types == (expected,)
 
 
 @pytest.mark.parametrize(

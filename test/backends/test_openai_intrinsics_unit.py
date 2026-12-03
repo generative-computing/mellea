@@ -423,6 +423,256 @@ def test_remove_composed_adapter_clears_cached_config():
     assert qualified_name not in backend._composed_adapter_configs
 
 
+def test_add_adapter_refuses_second_adapter_for_a_capability():
+    """A backend holds one adapter per capability; switching means freeing first."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    lora = _embedded_adapter_from_entry(
+        intrinsic_name="answerability", technology="lora"
+    )
+
+    with pytest.raises(ValueError, match=r"remove_adapter\('answerability_alora'\)"):
+        backend.add_adapter(lora, config=deepcopy(_SIMPLE_CONFIG))
+    assert backend.list_adapters() == ["answerability_alora"]
+
+    backend.remove_adapter("answerability_alora")
+    backend.add_adapter(lora, config=deepcopy(_SIMPLE_CONFIG))
+    assert backend.list_adapters() == ["answerability_lora"]
+
+
+def test_add_adapter_guard_matches_capability_as_well_as_name():
+    """`requirement-check`'s capability is `requirement_check`; both spellings collide."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology="alora"
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    other = _embedded_adapter_from_entry(
+        intrinsic_name="requirement_check", technology="lora"
+    )
+
+    with pytest.raises(ValueError, match="one adapter per capability"):
+        backend.add_adapter(other, config=deepcopy(_SIMPLE_CONFIG))
+
+
+def test_resolve_adapter_conflicting_filter_on_warm_hit_raises():
+    from mellea.backends.adapters import AdapterType
+
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+
+    with pytest.raises(ValueError, match="excludes"):
+        backend.resolve_adapter("answerability", adapter_types=(AdapterType.LORA,))
+    assert (
+        backend.resolve_adapter(
+            "answerability", adapter_types=(AdapterType.ALORA,)
+        ).identity.adapter_type
+        == "alora"
+    )
+
+
+def test_resolve_adapter_embedded_filter_accepts_or_refuses_served_type():
+    """The served model fixes the adapter type; the filter accepts or refuses it."""
+    from mellea.backends.adapters import AdapterType
+
+    served = [
+        (
+            _embedded_adapter_from_entry(
+                intrinsic_name="answerability", technology="alora"
+            ),
+            deepcopy(_SIMPLE_CONFIG),
+        )
+    ]
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    with patch(
+        "mellea.backends.adapters.adapter._discover_embedded_adapters",
+        return_value=(served, {}),
+    ):
+        with pytest.raises(ValueError, match="serves it as \\('alora',\\)"):
+            backend.resolve_adapter(
+                "answerability", adapter_types=(AdapterType.LORA, AdapterType.PROMPT)
+            )
+        assert backend.list_adapters() == []
+
+        adapter = backend.resolve_adapter(
+            "answerability", adapter_types=(AdapterType.ALORA,)
+        )
+    assert adapter.identity.adapter_type == "alora"
+
+
+def _duplicated_index():
+    """An embedded index listing both an aLoRA and a LoRA for answerability, LoRA first."""
+    return [
+        (
+            _embedded_adapter_from_entry(
+                intrinsic_name="answerability", technology="lora"
+            ),
+            deepcopy(_SIMPLE_CONFIG),
+        ),
+        (
+            _embedded_adapter_from_entry(
+                intrinsic_name="answerability", technology="alora"
+            ),
+            deepcopy(_SIMPLE_CONFIG),
+        ),
+    ]
+
+
+def test_dedupe_embedded_adapters_prefers_alora_and_logs(caplog):
+    from mellea.backends.adapters.adapter import _dedupe_embedded_adapters
+
+    probe = (
+        _embedded_adapter_from_entry(
+            intrinsic_name="answerability_probe", technology="probe"
+        ),
+        deepcopy(_SIMPLE_CONFIG),
+    )
+    with caplog.at_level(logging.WARNING):
+        picked = _dedupe_embedded_adapters([*_duplicated_index(), probe])
+
+    assert [(a.identity.name, a.identity.adapter_type) for a, _ in picked] == [
+        ("answerability", "alora"),
+        ("answerability_probe", "lora"),
+    ]
+    assert "skipping 'answerability_lora'" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("adapter_types", "expected"), [(None, "alora"), (("lora",), "lora")]
+)
+def test_resolve_adapter_duplicated_index_filters_then_dedupes(adapter_types, expected):
+    from mellea.backends.adapters import AdapterType
+
+    allowed = (
+        None if adapter_types is None else tuple(AdapterType(t) for t in adapter_types)
+    )
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    with patch(
+        "mellea.backends.adapters.adapter._discover_embedded_adapters",
+        return_value=(_duplicated_index(), {}),
+    ):
+        adapter = backend.resolve_adapter("answerability", adapter_types=allowed)
+
+    assert adapter.identity.adapter_type == expected
+    assert backend.list_adapters() == [f"answerability_{expected}"]
+
+
+def test_register_embedded_adapter_model_duplicated_index_registers_one():
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    with patch(
+        "mellea.backends.openai._discover_embedded_adapters",
+        return_value=(_duplicated_index(), {}),
+    ):
+        names = backend.register_embedded_adapter_model("some/switch-model")
+
+    assert names == ["answerability"]
+    assert backend.list_adapters() == ["answerability_alora"]
+
+
+def _backend_with_answerability_lora_and_switch_source():
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(intrinsic_name="answerability", technology="lora"),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    discovered = [
+        (
+            _embedded_adapter_from_entry(intrinsic_name=name, technology=tech),
+            deepcopy(_SIMPLE_CONFIG),
+        )
+        for name, tech in [
+            ("citations", "lora"),
+            ("answerability", "alora"),
+            ("query_rewrite", "lora"),
+        ]
+    ]
+    return backend, discovered
+
+
+def test_register_embedded_adapter_model_skips_conflicting_capability(caplog):
+    """A bulk load skips a capability that is already registered and loads the rest."""
+    backend, discovered = _backend_with_answerability_lora_and_switch_source()
+
+    with (
+        patch(
+            "mellea.backends.openai._discover_embedded_adapters",
+            return_value=(discovered, {}),
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        names = backend.register_embedded_adapter_model("some/switch-model")
+
+    assert names == ["citations", "query_rewrite"]
+    assert sorted(backend.list_adapters()) == [
+        "answerability_lora",
+        "citations_lora",
+        "query_rewrite_lora",
+    ]
+    assert "Cannot register 'answerability_alora'" in caplog.text
+
+
+def test_register_embedded_adapter_model_named_conflict_raises():
+    """Requesting one adapter whose capability is already registered raises."""
+    backend, discovered = _backend_with_answerability_lora_and_switch_source()
+    answerability = [e for e in discovered if e[0].identity.name == "answerability"]
+
+    with (
+        patch(
+            "mellea.backends.openai._discover_embedded_adapters",
+            return_value=(answerability, {}),
+        ),
+        pytest.raises(ValueError, match=r"Cannot register 'answerability_alora'"),
+    ):
+        backend.register_embedded_adapter_model(
+            "some/switch-model", intrinsic_name="answerability"
+        )
+
+    assert backend.list_adapters() == ["answerability_lora"]
+
+
+async def test_intrinsic_lookup_is_name_only():
+    """Generation looks the adapter up by name, with no type filter."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock(
+        return_value=_simple_chat_completion()
+    )
+    with (
+        patch.object(backend, "_find_adapter", wraps=backend._find_adapter) as spy,
+        patch.object(
+            OpenAIBackend,
+            "_async_client",
+            new_callable=PropertyMock,
+            return_value=mock_client,
+        ),
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), _make_context(), backend, strategy=None
+        )
+        await mot.avalue()
+    spy.assert_any_call("answerability")
+
+
 def test_remove_unregistered_adapter_is_noop(caplog):
     """Removing an unknown adapter logs the event and returns without error."""
     backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
@@ -1265,6 +1515,44 @@ async def test_alora_requirement_raises_when_adapter_not_registered():
 
     with pytest.raises(ValueError, match="no 'requirement-check' adapter registered"):
         await ALoraRequirement("must mention Paris").validate(backend, ctx)
+
+
+async def test_alora_requirement_runs_a_registered_lora():
+    """An explicit `ALoraRequirement` runs whatever is registered under its name, not only an aLoRA."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology="lora"
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            ALoraRequirement("must mention Paris"), ctx, backend, strategy=None
+        )
+        await mot.avalue()
+
+    mock_create.assert_called_once()
+    extra_body = mock_create.call_args.kwargs.get("extra_body", {})
+    assert extra_body["chat_template_kwargs"]["adapter_name"] == "requirement-check"
 
 
 async def test_plain_requirement_falls_back_when_adapter_not_registered():

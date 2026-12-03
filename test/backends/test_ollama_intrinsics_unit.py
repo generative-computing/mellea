@@ -345,23 +345,17 @@ async def test_alora_requirement_resolves_mapped_adapter(
     assert backend.list_adapters() == ["requirement-check_alora"]
 
 
-async def test_alora_requirement_with_explicit_alora_type_still_resolves(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    """An explicit `adapter_types=(ALORA,)` override doesn't block the resolve.
-
-    `resolve_adapter()` has no way to request a specific type — it always
-    prefers aLoRA when the catalog publishes it. An override that asks for
-    exactly that is satisfied by a cold resolve, so it shouldn't be treated
-    like an override the resolve can't satisfy.
-    """
-    config_path = tmp_path / "io.yaml"
-    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
-    monkeypatch.setattr(
-        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
-        lambda *_args, **_kwargs: config_path,
-    )
+async def test_alora_requirement_runs_a_registered_lora():
+    """An explicit `ALoraRequirement` runs whatever is registered under its name, not only an aLoRA."""
     backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type="lora"),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
+    )
     mock_chat = AsyncMock(return_value=_simple_chat_response())
     mock_client = MagicMock()
     mock_client.chat = mock_chat
@@ -373,9 +367,7 @@ async def test_alora_requirement_with_explicit_alora_type_still_resolves(
         return_value=mock_client,
     ):
         mot, _ = await mfuncs.aact(
-            ALoraRequirement(
-                "The response is correct.", adapter_types=(AdapterType.ALORA,)
-            ),
+            ALoraRequirement("The response is correct."),
             _make_context(),
             backend,
             strategy=None,
@@ -383,46 +375,83 @@ async def test_alora_requirement_with_explicit_alora_type_still_resolves(
         await mot.avalue()
 
     assert mock_chat.call_args.kwargs["model"] == _ADAPTER_TAG
+    assert backend.list_adapters() == ["requirement-check_lora"]
 
 
-async def test_alora_requirement_with_explicit_lora_type_skips_resolve(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("adapter_types", [(AdapterType.LORA,), (AdapterType.PROMPT,)])
+def test_resolve_adapter_refuses_type_the_tag_does_not_serve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, adapter_types
 ):
-    """An explicit override that excludes aLoRA does not trigger a cold resolve.
+    """The model tag fixes the adapter type, so a filter can only accept or refuse it.
 
-    `resolve_adapter()` can't be steered to a specific type, so resolving
-    here could register the wrong one. An explicit `ALoraRequirement` that
-    can't get its adapter raises instead of degrading to LLMaJ.
+    `requirement-check` is served as an aLoRA; Ollama has no prompt rung.
     """
     config_path = tmp_path / "io.yaml"
     config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
-    resolve_calls: list[str] = []
-
-    def _fake_obtain_io_yaml(name, *_args, **_kwargs) -> Path:
-        resolve_calls.append(name)
-        return config_path
-
     monkeypatch.setattr(
         "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
-        _fake_obtain_io_yaml,
+        lambda *_args, **_kwargs: config_path,
     )
     backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
-    action = ALoraRequirement(
-        "The response is correct.", adapter_types=(AdapterType.LORA,)
-    )
-    ctx = _make_context()
 
-    with (
-        patch.object(
-            OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
-        ) as mock_standard,
-        pytest.raises(ValueError, match="no usable 'requirement-check' adapter"),
-    ):
-        await backend._generate_from_context(action, ctx, model_options={})
-
-    assert resolve_calls == []
+    with pytest.raises(ValueError, match=r"not available as .* serves it as 'alora'"):
+        backend.resolve_adapter("requirement-check", adapter_types=adapter_types)
     assert backend.list_adapters() == []
-    mock_standard.assert_not_awaited()
+
+
+def test_resolve_adapter_accepts_type_the_tag_serves(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    config_path = tmp_path / "io.yaml"
+    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
+    monkeypatch.setattr(
+        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
+        lambda *_args, **_kwargs: config_path,
+    )
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+
+    adapter = backend.resolve_adapter(
+        "requirement-check", adapter_types=(AdapterType.LORA, AdapterType.ALORA)
+    )
+    assert adapter.identity.adapter_type == "alora"
+
+
+def test_resolve_adapter_conflicting_filter_on_warm_hit_raises():
+    """A filter that excludes what's registered raises; Ollama can't deregister."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+
+    with pytest.raises(ValueError, match="cannot deregister adapters"):
+        backend.resolve_adapter("uncertainty", adapter_types=(AdapterType.LORA,))
+    assert backend.resolve_adapter("uncertainty").identity.adapter_type == "alora"
+
+
+def test_add_adapter_refuses_second_adapter_for_a_capability():
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    lora = Adapter(
+        identity=Identity(name="uncertainty", adapter_type="lora"),
+        io_contract=get_io_contract("uncertainty"),
+        weights=ServerMediatedBinding(),
+    )
+
+    with pytest.raises(ValueError, match="one adapter per capability"):
+        backend.add_adapter(lora, config=_SIMPLE_CONFIG)
+    assert backend.list_adapters() == ["uncertainty_alora"]
+
+
+def test_add_adapter_same_key_duplicate_warns_and_keeps_original(caplog):
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    original = backend._added_adapters["uncertainty_alora"]
+    duplicate = Adapter(
+        identity=Identity(name="uncertainty", adapter_type="alora"),
+        io_contract=get_io_contract("uncertainty"),
+        weights=ServerMediatedBinding(),
+    )
+
+    with caplog.at_level("WARNING"):
+        backend.add_adapter(duplicate, config=_SIMPLE_CONFIG)
+
+    assert "already registered; refusing to overwrite it" in caplog.text
+    assert backend._added_adapters["uncertainty_alora"] is original
 
 
 async def test_llmaj_requirement_never_attempts_adapter_resolve():

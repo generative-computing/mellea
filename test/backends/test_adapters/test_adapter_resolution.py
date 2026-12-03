@@ -262,3 +262,116 @@ def test_nothing_found_raises_value_error():
                 self_mock, "answerability", _BASE_MODEL, _ANSWERABILITY_META
             )
     self_mock.add_adapter.assert_not_called()
+
+
+# --- adapter_types filter ------------------------------------------------------
+
+
+def _walk(allowed, *, alora_found=True, lora_found=True, prompt=None):
+    """Run the walk for answerability with `allowed`; return (self_mock, prompt_mock)."""
+    prompt_kwargs = (
+        {"return_value": prompt}
+        if prompt is not None
+        else {"side_effect": AdapterNotFoundError("not found")}
+    )
+    with (
+        patch(
+            f"{_INTRINSICS_MOD}.obtain_io_yaml",
+            side_effect=_obtain_io_yaml_stub(
+                alora_found=alora_found, lora_found=lora_found
+            ),
+        ),
+        patch(f"{_INTRINSICS_MOD}.resolve_prompt_io_yaml", **prompt_kwargs) as mp,
+    ):
+        self_mock = MagicMock()
+        _register_available_composed_adapter(
+            self_mock, "answerability", _BASE_MODEL, _ANSWERABILITY_META, allowed
+        )
+    return self_mock, mp
+
+
+def test_filter_skips_alora_rung_even_when_it_exists():
+    self_mock, _ = _walk(frozenset({"lora"}))
+    assert self_mock.add_adapter.call_args.args[0].identity.adapter_type == "lora"
+
+
+@pytest.mark.parametrize(
+    "allowed", [frozenset({"alora", "lora"}), frozenset({"lora", "alora"})]
+)
+def test_filter_order_does_not_change_priority(allowed):
+    self_mock, _ = _walk(allowed)
+    assert self_mock.add_adapter.call_args.args[0].identity.adapter_type == "alora"
+
+
+def test_filter_without_prompt_never_reaches_the_prompt_rung():
+    with pytest.raises(AdapterNotFoundError, match=r"of type \('alora', 'lora'\)"):
+        _walk(frozenset({"alora", "lora"}), alora_found=False, lora_found=False)
+
+
+def test_filter_prompt_only_skips_trained_rungs(tmp_path):
+    self_mock, _ = _walk(
+        frozenset({"prompt"}), prompt=(_write_io_yaml(tmp_path), False)
+    )
+    adapter = self_mock.add_adapter.call_args.args[0]
+    assert isinstance(adapter.weights, PromptBinding)
+
+
+def test_filter_names_itself_when_nothing_allowed_exists():
+    with pytest.raises(AdapterNotFoundError, match=r"of type \('lora', 'prompt'\)"):
+        _walk(frozenset({"lora", "prompt"}), lora_found=False)
+
+
+class TestFilterHelpers:
+    def test_none_allows_everything(self):
+        from mellea.backends.adapters.adapter import _normalize_adapter_type_filter
+
+        assert _normalize_adapter_type_filter(None) is None
+
+    def test_tuple_becomes_type_strings(self):
+        from mellea.backends.adapters.adapter import _normalize_adapter_type_filter
+
+        assert _normalize_adapter_type_filter(
+            (AdapterType.LORA, AdapterType.PROMPT)
+        ) == frozenset({"lora", "prompt"})
+
+    def test_empty_tuple_raises(self):
+        from mellea.backends.adapters.adapter import _normalize_adapter_type_filter
+
+        with pytest.raises(ValueError, match="at least one adapter type"):
+            _normalize_adapter_type_filter(())
+
+    def _registered(self, adapter_type="alora"):
+        from mellea.backends.adapters import Adapter, Identity
+        from mellea.backends.adapters.io_contracts import get_io_contract
+
+        return Adapter(
+            identity=Identity(name="answerability", adapter_type=adapter_type),
+            io_contract=get_io_contract("answerability"),
+            weights=LocalFileBinding(
+                name="answerability",
+                adapter_type=AdapterType(adapter_type),
+                repo_id="r",
+                revision="main",
+            ),
+        )
+
+    @pytest.mark.parametrize("allowed", [None, frozenset({"alora"})])
+    def test_validate_registered_type_returns_allowed(self, allowed):
+        from mellea.backends.adapters import AdapterMixin
+        from mellea.backends.adapters.adapter import _validate_registered_type
+
+        found = self._registered()
+        backend = MagicMock(spec=AdapterMixin)
+        assert (
+            _validate_registered_type(backend, "answerability", found, allowed) is found
+        )
+
+    def test_validate_registered_type_conflict_raises_with_release_hint(self):
+        from mellea.backends.adapters import AdapterMixin
+        from mellea.backends.adapters.adapter import _validate_registered_type
+
+        backend = MagicMock(spec=AdapterMixin)
+        with pytest.raises(ValueError, match=r"excludes.*release\(\)"):
+            _validate_registered_type(
+                backend, "answerability", self._registered(), frozenset({"lora"})
+            )

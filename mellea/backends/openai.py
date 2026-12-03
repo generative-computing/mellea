@@ -72,6 +72,7 @@ from .adapters.adapter import (
     AdapterInput,
     AdapterMixin,
     _composed_adapter_key,
+    _dedupe_embedded_adapters,
     _discover_embedded_adapters,
 )
 from .backend import FormatterBackend
@@ -392,6 +393,8 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             ValueError: If `config` is not given — registering the adapter
                 without one would make it discoverable but permanently unable
                 to generate.
+            ValueError: If a different adapter for the same name or capability
+                is already registered.
         """
         if isinstance(adapter, _AdapterCore):
             if not isinstance(adapter.weights, EmbeddedBinding):
@@ -426,6 +429,7 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                         "registered; refusing to overwrite it."
                     )
                     return
+                self._check_one_adapter_per_capability(adapter)
                 adapter.weights.source = self.base_model_name
                 self._added_adapters[key] = adapter
                 self._composed_adapter_configs[key] = config
@@ -544,6 +548,9 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             PermissionError: If the model repository is private or gated.
             FileNotFoundError: If the source has no adapter index.
             ValueError: If the source has no matching embedded adapter functions.
+            ValueError: If `intrinsic_name` is given and a different adapter is
+                already registered for its name or capability. Without
+                `intrinsic_name`, such an adapter is skipped with a warning.
             TypeError: If an adapter from the source has an unsupported binding.
         """
         # Locked (unlike __init__'s call to this, which still runs
@@ -571,21 +578,31 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                     **skip_reasons,
                 }
             names = []
-            for adapter, config in discovered:
-                key = _composed_adapter_key(adapter)
-                # add_adapter() caches config atomically with registration now, so
-                # a refused duplicate (a different object already holding `key`)
-                # never reaches that write — no separate clobber guard needed for
-                # the config. The identity check below is still required, though:
-                # add_adapter() returns None on both success and silent refusal,
-                # so this is the only way to know whether *this* adapter is the
-                # one that actually ended up registered, for the `names` result.
-                self.add_adapter(adapter, config=config)
-                with self._adapter_activation_lock():
-                    registered = self._added_adapters.get(key) is adapter
-                if not registered:
-                    continue
-                names.append(adapter.identity.name)
+            # Under the activation lock across the whole loop: each conflict
+            # check stays atomic with its add (no I/O here). Safe to hold
+            # across add_adapter(), which takes only this lock.
+            with self._adapter_activation_lock():
+                for adapter, config in _dedupe_embedded_adapters(discovered):
+                    # A bulk load skips an adapter whose capability is already
+                    # registered; a request for one named adapter raises.
+                    try:
+                        self._check_one_adapter_per_capability(adapter)
+                    except ValueError as e:
+                        if intrinsic_name is not None:
+                            raise
+                        MelleaLogger.get_logger().warning(f"Skipping: {e}")
+                        continue
+                    key = _composed_adapter_key(adapter)
+                    # add_adapter() caches config atomically with registration now, so
+                    # a refused duplicate (a different object already holding `key`)
+                    # never reaches that write — no separate clobber guard needed for
+                    # the config. The identity check below is still required, though:
+                    # add_adapter() returns None on both success and silent refusal,
+                    # so this is the only way to know whether *this* adapter is the
+                    # one that actually ended up registered, for the `names` result.
+                    self.add_adapter(adapter, config=config)
+                    if self._added_adapters.get(key) is adapter:
+                        names.append(adapter.identity.name)
             return names
 
     @property
@@ -915,16 +932,10 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                # An explicit adapter_types override (Epic #929, issue #1144)
-                # is honoured here — e.g. a custom, LoRA-only adapter would
-                # never be found by the ("alora",)-only default search,
-                # silently falling back to regular generation regardless of
-                # what the caller asked for.
-                explicit_types = getattr(alora_action, "_adapter_types", None)
+                # An explicit ALoraRequirement runs whatever is registered under
+                # its name; the automatic reroute only takes an aLoRA.
                 search_types = (
-                    tuple(t.value for t in explicit_types)
-                    if explicit_types
-                    else ("alora",)
+                    None if isinstance(action, ALoraRequirement) else ("alora",)
                 )
                 alora_req_adapter = self._find_adapter(adapter_name, search_types)
                 if alora_req_adapter is None:
@@ -1101,12 +1112,12 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             )
 
         # --- adapter lookup ------------------------------------------------
-        allowed_types = tuple(at.value for at in action.adapter_types)
-        adapter = self._find_adapter(action.intrinsic_name, allowed_types)
+        adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
                 f"backend ({self}) has no adapter for processing adapter function: "
-                f"{action.intrinsic_name}"
+                f"{action.intrinsic_name}{hint}"
             )
 
         # TODO: OpenAIBackend only supports EmbeddedAdapters.
