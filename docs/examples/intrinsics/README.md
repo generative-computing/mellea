@@ -18,6 +18,7 @@ see [`granite-switch/`](../granite-switch/README.md). To train your own adapter,
 | [`hallucination_detection.py`](./hallucination_detection.py) | Demonstrates detecting potentially hallucinated content. |
 | [`query_clarification.py`](./query_clarification.py) | Demonstrates generating clarification requests when needed. |
 | [`query_rewrite.py`](./query_rewrite.py) | Demonstrates rewriting queries for better retrieval. |
+| [`rag_pipeline.py`](./rag_pipeline.py) | Demonstrates combining answerability, hallucination detection and citations in one RAG pipeline. |
 | [`requirement_check.py`](./requirement_check.py) | Demonstrates validating requirements against model outputs. |
 | [`uncertainty.py`](./uncertainty.py) | Demonstrates assessing model certainty about its response. |
 | [`uncertainty_ollama.py`](./uncertainty_ollama.py) | `core.check_certainty()` on `OllamaModelBackend` using an Ollama model that bundles the uncertainty aLoRA (deprecated, see [#1633](https://github.com/generative-computing/mellea/issues/1633)). |
