@@ -283,6 +283,24 @@ def test_make_backend_specific_unknown_mellea_keys_removed(backend):
     assert ModelOption.SYSTEM_PROMPT not in result
 
 
+@pytest.mark.parametrize("context", ["chats", "completions"])
+def test_openai_stop_sequences_round_trip(backend, context):
+    """Native `stop` -> sentinel -> `stop` for both chat and completions."""
+    is_chat = context == "chats"
+    stops = ["END", "</s>"]
+
+    # to_mellea: native -> sentinel
+    simplified = backend._simplify_and_merge({"stop": stops}, is_chat_context=is_chat)
+    assert simplified[ModelOption.STOP_SEQUENCES] == stops
+
+    # from_mellea: sentinel -> native
+    backend_specific = backend._make_backend_specific_and_remove(
+        {ModelOption.STOP_SEQUENCES: stops}, is_chat_context=is_chat
+    )
+    assert backend_specific["stop"] == stops
+    assert ModelOption.STOP_SEQUENCES not in backend_specific
+
+
 # --- processing(): reasoning / thinking trace extraction ---
 
 

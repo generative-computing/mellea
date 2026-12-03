@@ -324,6 +324,20 @@ def test_make_backend_specific_removes_sentinel_keys(backend):
     assert ModelOption.SYSTEM_PROMPT not in result
 
 
+def test_ollama_stop_sequences_round_trip(backend):
+    """Native `stop` -> sentinel -> `stop` round trip."""
+    stops = ["END", "\n\nUser:"]
+
+    simplified = backend._simplify_and_merge({"stop": stops})
+    assert simplified[ModelOption.STOP_SEQUENCES] == stops
+
+    backend_specific = backend._make_backend_specific_and_remove(
+        {ModelOption.STOP_SEQUENCES: stops}
+    )
+    assert backend_specific["stop"] == stops
+    assert ModelOption.STOP_SEQUENCES not in backend_specific
+
+
 # --- chat_response_delta_merge ---
 
 
