@@ -25,4 +25,4 @@ permissions:
 
 jobs:
   label:
-    uses: generative-computing/.github/.github/workflows/pr-label.yml@1f982f682c89a9a1e11ee2ed44e0d1ba8c782f2f # main
+    uses: generative-computing/.github/.github/workflows/pr-label.yml@46673797962576df85379a9247c5b2cb14d4e5ae # main
