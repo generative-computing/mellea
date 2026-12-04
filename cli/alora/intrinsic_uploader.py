@@ -12,6 +12,7 @@ or running `hf auth login`.
 """
 
 import os
+import posixpath
 import shutil
 import tempfile
 from typing import Literal
@@ -116,7 +117,7 @@ def upload_intrinsic(
         upload_folder(
             repo_id=model_name,
             folder_path=target_dir,
-            path_in_repo=os.path.join(intrinsic_name, base_model_path, type),
+            path_in_repo=posixpath.join(intrinsic_name, base_model_path, type),
             commit_message="Upload adapter weights as intrinsic.",
             token=token,
         )
