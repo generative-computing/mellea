@@ -13,9 +13,9 @@ Sampling strategies control how Mellea handles validation failures during genera
   feedback can be incorporated into the instruction.
 
 - **MultiTurnStrategy**: Multi-turn conversational repair (requires ChatContext; a `TypeError`
-  is raised before non-streaming generation if more than one attempt is allowed and the context is not a
-  ChatContext). Adds validation failure reasons as new user messages in the conversation, allowing
-  iterative improvement through dialogue. Best for complex tasks and agentic workflows.
+  is raised before non-streaming generation if more than one attempt is allowed and the context
+  is not a ChatContext). Adds validation failure reasons as new user messages in the conversation,
+  allowing iterative improvement through dialogue. Best for complex tasks and agentic workflows.
 """
 
 import abc
@@ -834,6 +834,9 @@ class MultiTurnStrategy(BaseSamplingStrategy):
 
         Returns:
             The next action component and context to be used for the next generation attempt.
+
+        Raises:
+            TypeError: If `new_ctx` is not a `ChatContext`.
         """
         _require_chat_context(new_ctx)
 
@@ -882,6 +885,9 @@ class MultiTurnStrategy(BaseSamplingStrategy):
 
         Returns:
             The next action and context for the next generation attempt.
+
+        Raises:
+            TypeError: If `new_ctx` is not a `ChatContext`.
         """
         _require_chat_context(new_ctx)
         repair_lines = [
