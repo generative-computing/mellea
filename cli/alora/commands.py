@@ -157,14 +157,13 @@ def alora_upload(
                 "All adapter config files should have a base_model_name_or_path."
             )
             base_model = config["base_model_name_or_path"]
-            adapter_type = "alora" if "alora_invocation_tokens" in config else "lora"
+            adapter_type = adapter_type_from_config(config)
 
-        assert adapter_type in ["lora", "alora"]
         upload_intrinsic(
             weight_path=weight_path,
             model_name=name,
             base_model=base_model,
-            type=adapter_type,  # type: ignore
+            type=adapter_type,
             io_yaml=io_yaml,
         )
     else:

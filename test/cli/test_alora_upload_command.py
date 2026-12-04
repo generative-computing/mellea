@@ -73,4 +73,48 @@ def test_intrinsic_upload_does_not_warn_about_the_flat_layout(monkeypatch, tmp_p
 
     assert result.exit_code == 0, result.output
     assert uploaded["model_name"] == "acme/stembolts"
+    assert uploaded["type"] == "alora"
     assert "flat layout" not in result.output
+
+
+def test_plain_lora_intrinsic_upload_goes_to_the_lora_slot(monkeypatch, tmp_path):
+    """A plain LoRA must be uploaded under `lora/`, not `alora/` (issue #1873).
+
+    Regression guard: the slot was picked with
+    `"alora_invocation_tokens" in config`, but PEFT writes that key into every
+    LoRA config — `null` for a plain LoRA — so every adapter was filed under
+    `alora/`, where the LoRA loader cannot find it.
+    """
+    # The exact shape PEFT 0.19.1 writes for a plain LoRA: key present, null.
+    (tmp_path / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "base_model_name_or_path": "ibm-granite/granite-4.1-3b",
+                "alora_invocation_tokens": None,
+            }
+        )
+    )
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text("model: ~\n")
+    uploaded: dict = {}
+    monkeypatch.setattr(
+        "cli.alora.intrinsic_uploader.upload_intrinsic",
+        lambda **kwargs: uploaded.update(kwargs),
+    )
+
+    result = runner.invoke(
+        cli,
+        [
+            "alora",
+            "upload",
+            str(tmp_path),
+            "--name",
+            "acme/stembolts",
+            "--intrinsic",
+            "--io-yaml",
+            str(io_yaml),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert uploaded["type"] == "lora"
