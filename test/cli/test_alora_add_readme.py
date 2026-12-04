@@ -90,7 +90,10 @@ def _invoke_add_readme(
             "cli.alora.commands._stdin_is_interactive", lambda: interactive
         )
     monkeypatch.setattr("huggingface_hub.get_token", lambda: token)
-    monkeypatch.setattr("huggingface_hub.create_repo", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        "huggingface_hub.create_repo",
+        lambda **kwargs: captured.setdefault("create_repo", kwargs),
+    )
     monkeypatch.setattr(
         "huggingface_hub.upload_file",
         lambda **kwargs: captured.setdefault("upload_file", kwargs),
@@ -179,6 +182,99 @@ def test_both_adapter_types_present_documents_alora(monkeypatch):
     assert result.exit_code == 0, result.output
     assert captured["adapter_type"] == "alora"
     assert "both lora and alora weights" in _plain(result.output)
+
+
+@pytest.mark.parametrize("adapter_type", ["lora", "alora"])
+def test_auto_reads_only_the_selected_variants_schema(monkeypatch, adapter_type):
+    """Fetch the selected variant's io.yaml, not another model or adapter type."""
+    directory = f"stembolts/granite-4.1-3b/{adapter_type}"
+    filename = f"{directory}/io.yaml"
+    repo_files = [
+        f"{directory}/adapter_config.json",
+        filename,
+        "stembolts/granite-4.1-8b/alora/io.yaml",
+    ]
+    if adapter_type == "alora":
+        repo_files += ["stembolts/granite-4.1-3b/lora/io.yaml"]
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda: _FakeHfApi(repo_files))
+    schema = {"type": "object", "required": ["defective_part"]}
+    downloads = []
+
+    def download(**kwargs):
+        downloads.append(kwargs["filename"])
+        path = Path(kwargs["cache_dir"]) / "io.yaml"
+        path.write_text(
+            "model: null\ntransformations: null\nresponse_format: |\n"
+            f"  {json.dumps(schema)}\n"
+        )
+        return str(path)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    result, captured = _invoke_add_readme(monkeypatch, [])
+
+    assert result.exit_code == 0, result.output
+    assert captured["response_schema"] == schema
+    assert captured["adapter_type"] == adapter_type
+    assert downloads == [filename]
+
+
+@pytest.mark.parametrize(
+    "repo_files",
+    [["adapter_config.json"], ["stembolts/granite-4.1-3b/alora/adapter_config.json"]],
+)
+def test_no_io_yaml_warns_on_stderr_and_keeps_generic_readme(monkeypatch, repo_files):
+    """A missing file in a reachable repository does not prevent uploading."""
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda: _FakeHfApi(repo_files))
+
+    result, captured = _invoke_add_readme(monkeypatch, [])
+
+    assert result.exit_code == 0, result.output
+    assert "no output schema declared by io.yaml" in result.stderr
+    assert captured["response_schema"] is None
+    assert "upload_file" in captured
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        ("[unfinished", "Invalid"),
+        ("model: null\ntransformations: null\n", "Invalid"),
+        (
+            "model: null\ntransformations: null\nresponse_format: 'not JSON'\n",
+            "Invalid",
+        ),
+        (
+            "model: null\ntransformations: null\nresponse_format: []\n",
+            "response_format must be a JSON Schema object or boolean",
+        ),
+        (
+            "model: null\ntransformations: null\nresponse_format: {type: invalid}\n",
+            "Invalid",
+        ),
+        (None, "Could not download"),
+    ],
+)
+def test_io_yaml_failure_aborts_before_generation_or_writes(
+    monkeypatch, contents, message
+):
+    """Invalid or inaccessible io.yaml is not treated as an absent file."""
+    filename = "stembolts/granite-4.1-3b/alora/io.yaml"
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda: _FakeHfApi([filename]))
+
+    def download(**kwargs):
+        if contents is None:
+            raise OSError("connection reset")
+        path = Path(kwargs["cache_dir"]) / "io.yaml"
+        path.write_text(contents)
+        return str(path)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    result, captured = _invoke_add_readme(monkeypatch, [])
+
+    assert result.exit_code != 0
+    assert message in _plain(result.output)
+    assert filename in _plain(result.output)
+    assert captured == {}
 
 
 def test_nested_weights_for_another_base_model_warn_but_still_generate(monkeypatch):
@@ -361,8 +457,8 @@ def test_not_found_does_not_claim_the_repository_is_missing(monkeypatch):
     assert "Could not find acme/stembolts" in message
     assert "may not exist yet, or your token may not have access" in message
     assert "does not exist yet" not in message
-    # Unverifiable, so it falls through to asking, as before.
-    assert captured["layout"] == "intrinsic"
+    assert result.exit_code != 0
+    assert captured == {}
 
 
 def test_unreadable_flat_config_warns_and_reports_no_type(monkeypatch):
@@ -461,8 +557,8 @@ def test_layout_question_is_asked_again_after_an_invalid_answer(monkeypatch):
     assert captured["layout"] == "flat"
 
 
-def test_a_failed_listing_warns_and_asks_instead_of_failing(monkeypatch):
-    """Offline, rate-limited, or any other Hub error must not abort the command."""
+def test_a_failed_listing_aborts_before_generation_or_writes(monkeypatch):
+    """A network failure is different from an accessible repo with no schema."""
 
     class FailingApi:
         def model_info(self, **_kwargs):
@@ -472,12 +568,11 @@ def test_a_failed_listing_warns_and_asks_instead_of_failing(monkeypatch):
 
     result, captured = _invoke_add_readme(monkeypatch, [])
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code != 0
     message = _plain(result.output)
-    assert "could not inspect the layout of acme/stembolts" in message
+    assert "Could not inspect the layout of acme/stembolts" in message
     assert "connection reset by peer" in message
-    # Unverifiable, so it asks (the stubbed answer "yes" means an intrinsic upload).
-    assert captured["layout"] == "intrinsic"
+    assert captured == {}
 
 
 def test_unknown_layout_is_refused_when_stdin_is_really_not_a_terminal(monkeypatch):
@@ -495,7 +590,8 @@ def test_unknown_layout_is_refused_when_stdin_is_really_not_a_terminal(monkeypat
     assert captured == {}
 
 
-def test_a_timeout_asks_which_layout_to_use(monkeypatch):
+@pytest.mark.parametrize("interactive", [True, False])
+def test_a_timeout_aborts_before_generation_or_writes(monkeypatch, interactive):
     """A listing that never answers must not hang: give up and ask.
 
     `list_repo_files` takes no timeout, so a connection that accepts and then
@@ -513,33 +609,13 @@ def test_a_timeout_asks_which_layout_to_use(monkeypatch):
 
     monkeypatch.setattr("huggingface_hub.HfApi", TimingOutApi)
 
-    result, captured = _invoke_add_readme(monkeypatch, [])
-
-    assert result.exit_code == 0, result.output
-    message = _plain(result.output)
-    assert "timed out after 5 seconds" in message
-    # The request itself must carry the limit; otherwise a silent server hangs it.
-    assert calls[0]["timeout"] == 5
-    # Unverifiable, so it asks (the stubbed answer "yes" means an intrinsic upload).
-    assert captured["layout"] == "intrinsic"
-
-
-def test_a_timeout_without_a_terminal_fails_before_generation(monkeypatch):
-    """A timeout in a non-interactive run fails fast, naming `--layout`."""
-    import httpx
-
-    class TimingOutApi:
-        def model_info(self, **_kwargs):
-            raise httpx.TimeoutException("timed out")
-
-    monkeypatch.setattr("huggingface_hub.HfApi", TimingOutApi)
-
-    result, captured = _invoke_add_readme(monkeypatch, [], interactive=False)
+    result, captured = _invoke_add_readme(monkeypatch, [], interactive=interactive)
 
     assert result.exit_code != 0
     message = _plain(result.output)
     assert "timed out after 5 seconds" in message
-    assert "no terminal to ask" in message
+    # The request itself must carry the limit; otherwise a silent server hangs it.
+    assert calls[0]["timeout"] == 5
     assert captured == {}
 
 
