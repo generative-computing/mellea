@@ -109,8 +109,9 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         base_url (str | None): Base URL for the API endpoint; defaults to the
             standard OpenAI endpoint if not set.
         model_options (dict | None): Default model options for generation requests.
-        default_to_constraint_checking_alora (bool): If `False`, deactivates aLoRA
-            constraint checking; primarily for benchmarking and debugging.
+        default_to_constraint_checking_alora (bool): If `False`, deactivates
+            automatic rerouting of a plain `Requirement` to the
+            `requirement-check` adapter; primarily for benchmarking and debugging.
         load_embedded_adapters (bool): If `True`, automatically registers
             embedded intrinsic adapters from *adapter_source* (or *model_id* if
             *adapter_source* is not set). Looks first for a local directory
@@ -932,12 +933,18 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                # An explicit ALoraRequirement runs whatever is registered under
-                # its name; the automatic reroute only takes an aLoRA.
-                search_types = (
-                    None if isinstance(action, ALoraRequirement) else ("alora",)
+                if issubclass(type(action), LLMaJRequirement):
+                    reroute_to_alora = False
+
+                # An explicit ALoraRequirement runs whatever is registered under its
+                # name; the automatic reroute runs only an aLoRA or a prompt.
+                alora_req_adapter = (
+                    self._find_requirement_check_adapter(
+                        adapter_name, explicit=isinstance(action, ALoraRequirement)
+                    )
+                    if reroute_to_alora
+                    else None
                 )
-                alora_req_adapter = self._find_adapter(adapter_name, search_types)
                 if alora_req_adapter is None:
                     if isinstance(action, ALoraRequirement):
                         raise ValueError(
@@ -945,9 +952,6 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                             f"no {adapter_name!r} adapter registered. Register one with "
                             "backend.add_adapter(), or use a plain Requirement."
                         )
-                    reroute_to_alora = False
-
-                if issubclass(type(action), LLMaJRequirement):
                     reroute_to_alora = False
 
                 # The requirement-check adapter judges the last assistant turn of the

@@ -1453,6 +1453,9 @@ class AdapterMixin(Backend, abc.ABC):
     validation or a template check fails.
     """
 
+    _warned_about: set[str]
+    """Warn-once keys; set per instance by `FormatterBackend.__init__`."""
+
     # ---- Universal verbs (every adapter reality) ----
 
     @property
@@ -2086,6 +2089,41 @@ class AdapterMixin(Backend, abc.ABC):
                     and a.identity.adapter_type == preferred_type
                 ):
                     return a
+        return None
+
+    def _find_requirement_check_adapter(
+        self, adapter_name: str, *, explicit: bool
+    ) -> "_AdapterCore | None":
+        """Return the adapter to validate a requirement with, or `None` for LLM-as-a-judge.
+
+        An explicit `ALoraRequirement` gets whatever is registered; a plain
+        `Requirement` gets only an aLoRA or a prompt, and a skipped adapter warns
+        once.
+        """
+        found = self._find_adapter(adapter_name)
+        if explicit or found is None:
+            return found
+        if found.identity.adapter_type in ("alora", "prompt"):
+            return found
+        warn_key = f"requirement_reroute_skips_{_composed_adapter_key(found)}"
+        if warn_key not in self._warned_about:
+            self._warned_about.add(warn_key)
+            replace_hint = (
+                ""
+                if isinstance(found.weights, EmbeddedBinding)
+                else (
+                    " To route automatically, replace it with an aLoRA or prompt "
+                    f"adapter. {_format_removal_hint(self, found)}"
+                )
+            )
+            MelleaLogger.get_logger().warning(
+                f"not rerouting requirements to the {adapter_name!r} adapter: it is "
+                f"registered as {found.identity.adapter_type!r}, and automatic "
+                "routing only uses an aLoRA or a prompt; using LLM-as-a-judge "
+                "instead. To run it as is, use an ALoraRequirement."
+                f"{replace_hint} To keep LLM-as-a-judge without this warning, set "
+                "`default_to_constraint_checking_alora=False`."
+            )
         return None
 
     def _check_one_adapter_per_capability(self, adapter: "_AdapterCore") -> None:
