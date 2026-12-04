@@ -18,8 +18,9 @@ from mellea.core import (
     Requirement,
     ValidationResult,
 )
+from mellea.stdlib import functional as mfuncs
 from mellea.stdlib.components import Instruction, Message
-from mellea.stdlib.context import ChatContext
+from mellea.stdlib.context import ChatContext, SimpleContext
 from mellea.stdlib.sampling import MultiTurnStrategy, RejectionSamplingStrategy
 from mellea.stdlib.sampling.base import (
     BaseSamplingStrategy,
@@ -765,6 +766,116 @@ async def test_sampling_over_cblock_action_failing_requirement_does_not_raise(
     assert result.success is False
     # Even on the failure path, parsed_repr falls back to the raw model value.
     assert result.result.parsed_repr == "mocked"
+
+
+# --- MultiTurnStrategy requires ChatContext up front (#1841) ---
+
+
+def _counting_backend() -> Mock:
+    """Backend that counts generate_from_context calls and echoes the context."""
+    backend = Mock()
+    backend.calls = 0
+
+    async def mock_generate(*args, **kwargs):
+        backend.calls += 1
+        action = args[0] if args else kwargs["action"]
+        output = ModelOutputThunk("mocked")
+        output._generate_log = GenerateLog()
+        return output, kwargs["ctx"].add(action).add(output)
+
+    backend.generate_from_context = mock_generate
+    return backend
+
+
+_ALWAYS_FAIL = Requirement(
+    "always_fail",
+    validation_fn=lambda _ctx: ValidationResult(result=False, reason="nope"),
+)
+
+
+async def test_multi_turn_simple_context_raises_before_any_generation():
+    backend = _counting_backend()
+    with pytest.raises(TypeError) as exc_info:
+        await mfuncs.aact(
+            Instruction(description="x"),
+            SimpleContext(),
+            backend,
+            requirements=[],
+            strategy=MultiTurnStrategy(loop_budget=3, concurrency_budget=2),
+            return_sampling_results=True,
+        )
+    assert backend.calls == 0
+    message = str(exc_info.value)
+    assert "MultiTurnStrategy" in message
+    assert "SimpleContext" in message
+    assert "MelleaSession(backend, ChatContext())" in message
+    assert "loop_budget=1" in message
+
+
+@pytest.mark.parametrize(
+    "repair", [MultiTurnStrategy.repair, MultiTurnStrategy.stream_repair]
+)
+def test_multi_turn_repair_requires_new_chat_context(repair):
+    with pytest.raises(TypeError, match="SimpleContext"):
+        repair(ChatContext(), SimpleContext(), [], [], [[]])
+
+
+async def test_multi_turn_loop_budget_one_does_not_need_chat_context():
+    backend = _counting_backend()
+    result = await MultiTurnStrategy(loop_budget=1).sample(
+        Instruction(description="x"),
+        context=SimpleContext(),
+        backend=backend,
+        requirements=[_ALWAYS_FAIL],
+    )
+    assert result.success is False
+    assert len(result.sample_generations) == 1
+    assert backend.calls == 1
+
+
+async def test_multi_turn_chat_context_runs_full_repair_loop():
+    backend = _counting_backend()
+    result = await MultiTurnStrategy(loop_budget=3).sample(
+        Instruction(description="x"),
+        context=ChatContext(),
+        backend=backend,
+        requirements=[_ALWAYS_FAIL],
+    )
+    assert len(result.sample_generations) == 3
+    assert backend.calls == 3
+    repair_action = result.sample_actions[1]
+    assert isinstance(repair_action, Message)
+    assert "nope" in repair_action.content
+
+
+async def test_multi_turn_accepts_chat_context_subclass():
+    class MyChatContext(ChatContext):
+        pass
+
+    backend = _counting_backend()
+    result = await MultiTurnStrategy(loop_budget=2).sample(
+        Instruction(description="x"),
+        context=MyChatContext(),
+        backend=backend,
+        requirements=[_ALWAYS_FAIL],
+    )
+    assert backend.calls == 2
+    assert len(result.sample_generations) == 2
+
+
+@pytest.mark.parametrize(
+    "strategy_cls", [RejectionSamplingStrategy, RepairTemplateStrategy]
+)
+async def test_other_strategies_still_accept_simple_context(strategy_cls):
+    backend = _counting_backend()
+    result = await strategy_cls(loop_budget=3).sample(
+        Instruction(description="x"),
+        context=SimpleContext(),
+        backend=backend,
+        requirements=[_ALWAYS_FAIL],
+    )
+    assert len(result.sample_generations) == 3
+    assert backend.calls == 3
 
 
 if __name__ == "__main__":

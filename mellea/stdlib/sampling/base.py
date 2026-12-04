@@ -12,9 +12,10 @@ Sampling strategies control how Mellea handles validation failures during genera
   feedback. Adds failure reasons to the instruction and retries. Best for simple tasks where
   feedback can be incorporated into the instruction.
 
-- **MultiTurnStrategy**: Multi-turn conversational repair (requires ChatContext). Adds validation
-  failure reasons as new user messages in the conversation, allowing iterative improvement through
-  dialogue. Best for complex tasks and agentic workflows.
+- **MultiTurnStrategy**: Multi-turn conversational repair (requires ChatContext; a `TypeError`
+  is raised before non-streaming generation if more than one attempt is allowed and the context
+  is not a ChatContext). Adds validation failure reasons as new user messages in the conversation,
+  allowing iterative improvement through dialogue. Best for complex tasks and agentic workflows.
 """
 
 import abc
@@ -739,8 +740,59 @@ class RepairTemplateStrategy(BaseSamplingStrategy):
         return pa, old_ctx
 
 
+def _require_chat_context(context: Context) -> None:
+    """Validate the context for multi-turn repair."""
+    if not isinstance(context, ChatContext):
+        raise TypeError(
+            "MultiTurnStrategy needs a ChatContext to repair across turns, "
+            f"but got {type(context).__name__}. Use MelleaSession(backend, ChatContext()), "
+            "start_session(ctx=ChatContext()), or loop_budget=1."
+        )
+
+
 class MultiTurnStrategy(BaseSamplingStrategy):
-    """Rejection sampling strategy with (agentic) multi-turn repair."""
+    """Rejection sampling with multi-turn conversational repair.
+
+    When the effective loop budget exceeds one, sampling raises `TypeError`
+    before the first generation unless the context is a `ChatContext`.
+    Streaming checks the context when a failed attempt needs repair.
+    Use `MelleaSession(backend, ChatContext())` or `start_session(ctx=ChatContext())`
+    for conversation history, or use `loop_budget=1` for a single attempt per branch.
+    """
+
+    async def _sample(
+        self,
+        action: Component[S] | CBlock | ModelOutputThunk,
+        context: Context,
+        backend: Backend,
+        requirements: list[Requirement],
+        *,
+        effective_loop_budget: int,
+        validation_ctx: Context | None = None,
+        format: type[BaseModelSubclass] | None = None,
+        model_options: dict | None = None,
+        tool_calls: bool = False,
+        sampling_id: str,
+        show_progress: bool = True,
+        sample_index: int | None = None,
+    ) -> SamplingResult[S]:
+        """Check the context before starting subsample producers."""
+        if effective_loop_budget > 1:
+            _require_chat_context(context)
+        return await super()._sample(
+            action,
+            context,
+            backend,
+            requirements,
+            effective_loop_budget=effective_loop_budget,
+            validation_ctx=validation_ctx,
+            format=format,
+            model_options=model_options,
+            tool_calls=tool_calls,
+            sampling_id=sampling_id,
+            show_progress=show_progress,
+            sample_index=sample_index,
+        )
 
     @staticmethod
     def select_from_failure(
@@ -782,10 +834,11 @@ class MultiTurnStrategy(BaseSamplingStrategy):
 
         Returns:
             The next action component and context to be used for the next generation attempt.
+
+        Raises:
+            TypeError: If `new_ctx` is not a `ChatContext`.
         """
-        assert isinstance(new_ctx, ChatContext), (
-            " Need chat context to run agentic sampling."
-        )
+        _require_chat_context(new_ctx)
 
         # Get failed requirements and their detailed validation reasons
         failed_items = [(req, val) for req, val in past_val[-1] if not val.as_bool()]
@@ -832,10 +885,11 @@ class MultiTurnStrategy(BaseSamplingStrategy):
 
         Returns:
             The next action and context for the next generation attempt.
+
+        Raises:
+            TypeError: If `new_ctx` is not a `ChatContext`.
         """
-        assert isinstance(new_ctx, ChatContext), (
-            " Need chat context to run agentic sampling."
-        )
+        _require_chat_context(new_ctx)
         repair_lines = [
             f"* {pvr.reason}" if pvr.reason else f"* {req.description}"
             for req, pvr in past_stream_val[-1]
