@@ -241,6 +241,22 @@ m = MelleaSession(
 See [Backends and Configuration](../how-to/backends-and-configuration.md) for the
 full `OpenAIBackend` reference.
 
+### Tools with Pydantic-model parameters
+
+The native `OllamaModelBackend` goes through the `ollama` Python client, which rebuilds
+each tool schema into its own model and drops `properties`, `required` and `anyOf`
+from parameter definitions. A tool parameter typed as a Pydantic model, or as
+`Model | None`, can therefore reach the model without its field names. Some models
+cope; others, such as `granite4.1:3b`, may fail argument validation. Mellea logs a
+warning, once per tool, when this applies.
+
+For tools with parameters like these, use the `OpenAIBackend` against Ollama's `/v1`
+endpoint, which sends the schema unchanged. See
+[Ollama's OpenAI-compatible endpoint](#ollamas-openai-compatible-endpoint) for the setup.
+
+Tools whose parameters are plain types (`str`, `int`, `list[str]`, and so on) are not
+affected.
+
 ## Troubleshooting
 
 ### Connection refused on port 11434

@@ -100,6 +100,142 @@ def test_strip_data_uri_prefix_preserves_order():
     assert result == ["first", "second", "third"]
 
 
+# --- tool schema trimmed by the ollama client (#1696) ---
+
+
+def _booking_tools():
+    """Build the tools the trim-warning tests use, keyed by tool name.
+
+    - `book`: a Pydantic-model parameter. The client drops `properties` and `required`.
+    - `book_optional`: a `Model | None` parameter. The client drops `anyOf`.
+    - `add`: plain `int` parameters. Nothing nested, so the client drops nothing
+      (the control case that must not warn).
+    """
+    from pydantic import BaseModel
+
+    from mellea.backends.tools import MelleaTool
+
+    class Booking(BaseModel):
+        guest_name: str
+        nights: int
+
+    # Pydantic-model parameter: the client drops `properties` and `required`.
+    def book(booking: Booking) -> str:
+        """Book a room.
+
+        Args:
+            booking: the booking details
+        """
+        return "ok"
+
+    # `Model | None` parameter: the client drops `anyOf`, which holds the whole definition.
+    def book_optional(backup: Booking | None = None) -> str:
+        """Book a fallback room.
+
+        Args:
+            backup: a fallback booking
+        """
+        return "ok"
+
+    # Control case: plain types carry no `properties`/`required`/`anyOf`, so no warning.
+    # The body never runs; only the schema built from the signature and docstring matters.
+    def add(a: int, b: int) -> int:
+        """Add two numbers.
+
+        Args:
+            a: first
+            b: second
+        """
+        return a + b
+
+    return {
+        t.name: t
+        for t in (
+            MelleaTool.from_callable(book),
+            MelleaTool.from_callable(book_optional),
+            MelleaTool.from_callable(add),
+        )
+    }
+
+
+def _trim_warnings(caplog):
+    """Return the logged messages that are the trim warning, ignoring other log output."""
+    return [r.message for r in caplog.records if "ollama` client drops" in r.message]
+
+
+def test_warns_when_pydantic_model_parameter_is_trimmed(backend, caplog):
+    """A Pydantic-model parameter loses `properties`/`required`; the warning names it."""
+    import logging
+
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+
+    (msg,) = _trim_warnings(caplog)
+    assert "Tool 'book'" in msg
+    assert "`booking` loses ['properties', 'required']" in msg
+    assert "localhost:11434/v1" in msg
+
+
+def test_warns_when_optional_model_parameter_is_trimmed(backend, caplog):
+    """`Model | None` loses its `anyOf` branches."""
+    import logging
+
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed(
+            {"book_optional": tools["book_optional"]}
+        )
+
+    (msg,) = _trim_warnings(caplog)
+    assert "`backup` loses ['anyOf']" in msg
+
+
+def test_no_warning_for_plain_parameters(backend, caplog):
+    """Primitive parameters are untouched by the client, so nothing is logged."""
+    import logging
+
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"add": tools["add"]})
+
+    assert _trim_warnings(caplog) == []
+
+
+def test_trim_warning_is_logged_once_per_tool(backend, caplog):
+    """Repeated calls for the same tool warn once; a different tool still warns."""
+    import logging
+
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+        assert len(_trim_warnings(caplog)) == 1
+        backend._warn_if_tool_schema_is_trimmed(
+            {"book_optional": tools["book_optional"]}
+        )
+
+    assert len(_trim_warnings(caplog)) == 2
+
+
+def test_trim_warning_stops_once_client_keeps_the_keywords(
+    backend, caplog, monkeypatch
+):
+    """If a newer `ollama` client declares the keywords, there is nothing to warn about."""
+    import logging
+
+    prop = ollama.Tool.Function.Parameters.Property
+    keeps_everything = dict.fromkeys(
+        [*prop.model_fields, "properties", "required", "anyOf"]
+    )
+    monkeypatch.setattr(prop, "model_fields", keeps_everything)
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+
+    assert _trim_warnings(caplog) == []
+
+
 # --- _to_ollama_tool_calls ---
 
 
