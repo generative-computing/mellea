@@ -89,7 +89,7 @@ jobs:
         id: markdownlint
         run: |
           set -o pipefail
-          npx --yes markdownlint-cli "docs/docs/**/*.md" --config docs/docs/.markdownlint.json 2>&1 \
+          uv run pre-commit run markdownlint --all-files 2>&1 \
             | tee /tmp/markdownlint.log
         continue-on-error: true
 
