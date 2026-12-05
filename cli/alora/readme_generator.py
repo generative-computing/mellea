@@ -355,6 +355,7 @@ def generate_readme(
     hints: str | None,
     layout: Literal["intrinsic", "flat"] = "intrinsic",
     adapter_type: AdapterTypeName | None = None,
+    response_schema: dict[str, object] | bool | None = None,
 ) -> str:
     """Generate an INTRINSIC_README.md file from the dataset and template.
 
@@ -373,6 +374,8 @@ def generate_readme(
         adapter_type: The adapter's type, if known. The intrinsic sample loads it
             as that type and assumes `"alora"` when `None`; the flat README
             describes it as that type, or makes no claim when `None`.
+        response_schema: Validated output schema from the selected intrinsic
+            variant's `io.yaml`, if available.
 
     Returns:
         The path to the written output file (same as `output_path`).
@@ -397,6 +400,10 @@ def generate_readme(
         env = Environment(loader=FileSystemLoader(template_dir))
         template = env.get_template("README_TEMPLATE.jinja")
 
+        if layout == "intrinsic" and response_schema is not None:
+            schema_json = json.dumps(response_schema, indent=2, allow_nan=False)
+            template_vars["response_schema_json"] = schema_json
+            template_vars["response_schema_literal"] = repr(schema_json)
         readme_content = template.render(**template_vars)
 
         with open(output_path, "w") as f:
