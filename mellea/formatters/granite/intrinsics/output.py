@@ -1537,6 +1537,8 @@ class IntrinsicsResultProcessor(ChatCompletionResultProcessor):
         # Text output: return the content as written, no JSON round-trip.
         # The io.yaml declares `output: {type: text}` and has no transformation
         # rules; the adapter produces free text (a sentence, a rewrite), not JSON.
+        # Its logprobs are kept: unlike a JSON result's, they still match the
+        # content token for token, so a caller can read how sure the adapter was.
         if output_type(self.config) == "text" and not self.rules:
             if not content.strip():
                 raise ValueError(
@@ -1544,10 +1546,7 @@ class IntrinsicsResultProcessor(ChatCompletionResultProcessor):
                     "response); a text output has to say something."
                 )
             updated_message = choice.message.model_copy(update={"content": content})
-            result = choice.model_copy(update={"message": updated_message})
-            if result.logprobs is not None:
-                del result.logprobs
-            return result
+            return choice.model_copy(update={"message": updated_message})
 
         # Parse JSON output twice: Once to verify valid JSON and once to compute offsets
         # Note that we don't currently check schema, as that would require an additional
