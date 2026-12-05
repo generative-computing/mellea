@@ -357,5 +357,23 @@ def test_parse_tools_envelope_list_without_calls_is_empty():
     assert parse_tools(raw) == []
 
 
+def test_to_tool_calls_tool_schema_echo_is_not_a_call():
+    """A model echoing a tool's schema must not run a no-argument tool."""
+    import json
+
+    from mellea.backends.utils import to_tool_calls
+
+    def reset_db() -> None:
+        """Reset the database."""
+
+    tool = MelleaTool.from_callable(reset_db)
+    for schema in (tool.as_json_tool, tool.as_json_tool["function"]):
+        raw = f"I have this tool available: {json.dumps(schema)}"
+        assert to_tool_calls({"reset_db": tool}, raw) is None
+
+    call = json.dumps({"name": "reset_db", "arguments": {}})
+    assert to_tool_calls({"reset_db": tool}, call) is not None
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
