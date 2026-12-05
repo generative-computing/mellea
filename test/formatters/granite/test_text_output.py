@@ -28,6 +28,33 @@ def test_make_config_dict_accepts_output(tmp_path):
     assert make_config_dict(config_dict=_REQUIRED)["output"] is None
 
 
+def test_make_config_dict_rejects_a_mistyped_output():
+    with pytest.raises(ValueError, match="'output' must be"):
+        make_config_dict(config_dict={**_REQUIRED, "output": "text"})
+
+
+def test_make_config_dict_rejects_text_with_a_response_format():
+    with pytest.raises(ValueError, match="response_format"):
+        make_config_dict(
+            config_dict={
+                **_REQUIRED,
+                "output": {"type": "text"},
+                "response_format": '{"type": "object"}',
+            }
+        )
+
+
+def test_make_config_dict_rejects_text_with_transformations():
+    with pytest.raises(ValueError, match="transformations"):
+        make_config_dict(
+            config_dict={
+                **_REQUIRED,
+                "output": {"type": "text"},
+                "transformations": [{"type": "first_token", "labels": ["a", "b"]}],
+            }
+        )
+
+
 @pytest.mark.parametrize(
     ("output", "kind"),
     [({"type": "text"}, "text"), ({"type": "json"}, "json"), (None, "json")],
@@ -159,9 +186,7 @@ def test_io_contract_for_picks_by_name_then_output():
     the generic JSON one otherwise (or with no io.yaml at all)."""
     from mellea.backends.adapters.io_contracts import get_io_contract, io_contract_for
 
-    assert io_contract_for("answerability", _TEXT_CONFIG) is get_io_contract(
-        "answerability"
-    )
+    assert io_contract_for("answerability", None) is get_io_contract("answerability")
     text = io_contract_for("my_text_adapter", _TEXT_CONFIG)
     assert text.parse("hi there") == {"text": "hi there"}
     for config in ({**_REQUIRED, "output": None}, None):
@@ -169,3 +194,10 @@ def test_io_contract_for_picks_by_name_then_output():
         assert generic.parse('{"x": 1}') == {"x": 1}
         with pytest.raises(ValueError):
             generic.parse("hi there")
+
+
+def test_io_contract_for_rejects_a_text_io_yaml_for_a_builtin():
+    from mellea.backends.adapters.io_contracts import io_contract_for
+
+    with pytest.raises(ValueError, match="built-in JSON contract"):
+        io_contract_for("answerability", _TEXT_CONFIG)

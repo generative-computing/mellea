@@ -70,7 +70,9 @@ def make_config_dict(
     Raises:
         ValueError: If both or neither of `config_file` and `config_dict` are
             provided, if a required field is missing, if an unexpected top-level
-            field is encountered, or if a JSON field cannot be parsed.
+            field is encountered, if a JSON field cannot be parsed, if
+            `output` is neither `{type: text}` nor `{type: json}`, or if a text
+            output also has a `response_format` or `transformations`.
     """
     if (config_file is None and config_dict is None) or (
         config_file is not None and config_dict is not None
@@ -104,6 +106,22 @@ def make_config_dict(
         # Optional fields should be None if not present, to simplify downstream code.
         if name not in result_dict:
             result_dict[name] = None
+    output = result_dict["output"]
+    if output is not None and output not in ({"type": "text"}, {"type": "json"}):
+        raise ValueError(
+            f"Configuration field 'output' must be {{type: text}} or {{type: json}}; "
+            f"got {output!r}"
+        )
+    if output == {"type": "text"} and result_dict["response_format"] is not None:
+        raise ValueError(
+            "A text output ('output: {type: text}') cannot also have a "
+            "'response_format': that JSON schema would constrain it to JSON."
+        )
+    if output == {"type": "text"} and result_dict["transformations"]:
+        raise ValueError(
+            "A text output ('output: {type: text}') cannot have 'transformations': "
+            "the rules rewrite JSON output, and a text output is returned as written."
+        )
 
     # Parse fields that contain JSON data.
     for name in YAML_JSON_FIELDS:

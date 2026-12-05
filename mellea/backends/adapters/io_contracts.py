@@ -27,6 +27,7 @@ import json
 import math
 
 from ...core import Component
+from ...formatters.granite.intrinsics.util import output_type
 from ._core import (
     _BUILD_PROMPT_NOT_IMPLEMENTED,
     AdapterSchemaMismatchError,
@@ -561,9 +562,9 @@ def get_io_contract(name: str) -> IOContract:
 def io_contract_for(name: str, config: dict | None) -> IOContract:
     """Return the output contract for an adapter, considering its io.yaml config.
 
-    Like :func:`get_io_contract`, but when the adapter's configuration declares
-    `output: {type: text}`, returns a :class:`_TextContract` that passes raw
-    text through instead of requiring JSON.
+    Like `get_io_contract`, but an adapter whose configuration declares
+    `output: {type: text}` gets a contract that returns its text as written,
+    as `{"text": ...}`, instead of parsing it as JSON.
 
     Args:
         name: Catalog name of the adapter function.
@@ -571,14 +572,20 @@ def io_contract_for(name: str, config: dict | None) -> IOContract:
 
     Returns:
         The contract matching the adapter's declared output type.
+
+    Raises:
+        ValueError: If `name` has a built-in JSON contract and `config`
+            declares a text output.
     """
-    # A built-in contract always wins (it encodes domain-specific validation).
+    text = config is not None and output_type(config) == "text"
+    # A built-in contract (it encodes domain-specific validation) is JSON: a
+    # text io.yaml for it would have the processor and the contract disagree.
     contract = _INTRINSIC_IO_CONTRACTS.get(name)
     if contract is not None:
+        if text:
+            raise ValueError(
+                f"Adapter function '{name}' has a built-in JSON contract; its "
+                "io.yaml cannot declare a text output."
+            )
         return contract
-    # Check the io.yaml's output declaration.
-    if config is not None:
-        output = config.get("output")
-        if isinstance(output, dict) and output.get("type") == "text":
-            return _TextContract()
-    return _DictContract(name, frozenset())
+    return _TextContract() if text else _DictContract(name, frozenset())
