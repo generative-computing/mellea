@@ -183,8 +183,9 @@ Key rules that differ from typical Markdown habits:
   [`docs/CONTRIBUTING_DOCS.md`](docs/CONTRIBUTING_DOCS.md) → Links.
 - **Frontmatter required** — every page needs `title` and `description`; add
   `sidebar_label` if the title is long
-- **markdownlint gate** — run `npx markdownlint-cli2 "docs/docs/**/*.md"` and fix
-  all warnings before committing a doc page
+- **Markdown lint gate** — from the repository root, run
+  `uv run pre-commit run markdownlint --all-files` and fix all reported issues
+  before committing a doc page. This is the same pinned hook that CI runs.
 - **Verified code only** — every code example must be checked against the current
   mellea source; mark forward-looking content with `> **Coming soon:**`
 - **No visible TODOs** — if content is missing, open a GitHub issue instead
