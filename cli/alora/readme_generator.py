@@ -355,7 +355,7 @@ def generate_readme(
     hints: str | None,
     layout: Literal["intrinsic", "flat"] = "intrinsic",
     adapter_type: AdapterTypeName | None = None,
-    response_schema: dict[str, Any] | bool | None = None,
+    response_schema: dict[str, object] | bool | None = None,
 ) -> str:
     """Generate an INTRINSIC_README.md file from the dataset and template.
 

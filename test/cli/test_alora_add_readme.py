@@ -219,17 +219,54 @@ def test_auto_reads_only_the_selected_variants_schema(monkeypatch, adapter_type)
 
 
 @pytest.mark.parametrize(
-    "repo_files",
-    [["adapter_config.json"], ["stembolts/granite-4.1-3b/alora/adapter_config.json"]],
+    ("repo_files", "warns"),
+    [
+        (["adapter_config.json"], False),
+        (["stembolts/granite-4.1-3b/alora/adapter_config.json"], True),
+    ],
 )
-def test_no_io_yaml_warns_on_stderr_and_keeps_generic_readme(monkeypatch, repo_files):
-    """A missing file in a reachable repository does not prevent uploading."""
+def test_no_io_yaml_keeps_generic_readme(monkeypatch, repo_files, warns):
+    """Warn only if the selected layout and variant would have an io.yaml."""
     monkeypatch.setattr("huggingface_hub.HfApi", lambda: _FakeHfApi(repo_files))
 
     result, captured = _invoke_add_readme(monkeypatch, [])
 
     assert result.exit_code == 0, result.output
-    assert "no output schema declared by io.yaml" in result.stderr
+    assert ("io.yaml was not found" in result.stderr) is warns
+    assert captured["response_schema"] is None
+    assert "upload_file" in captured
+
+
+@pytest.mark.parametrize(
+    ("transformations", "schema", "warning"),
+    [
+        (
+            "[{type: first_token}]",
+            "{type: object}",
+            "does not describe the final output",
+        ),
+        ("null", "null", "declares no output schema"),
+    ],
+)
+def test_non_declarable_schema_keeps_generic_readme(
+    monkeypatch, transformations, schema, warning
+):
+    """The generation schema must not validate values transformed after generation."""
+    filename = "stembolts/granite-4.1-3b/alora/io.yaml"
+    monkeypatch.setattr("huggingface_hub.HfApi", lambda: _FakeHfApi([filename]))
+
+    def download(**kwargs):
+        path = Path(kwargs["cache_dir"]) / "io.yaml"
+        path.write_text(
+            f"model: null\ntransformations: {transformations}\nresponse_format: {schema}\n"
+        )
+        return str(path)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    result, captured = _invoke_add_readme(monkeypatch, [])
+
+    assert result.exit_code == 0, result.output
+    assert warning in result.stderr
     assert captured["response_schema"] is None
     assert "upload_file" in captured
 
@@ -457,8 +494,9 @@ def test_not_found_does_not_claim_the_repository_is_missing(monkeypatch):
     assert "Could not find acme/stembolts" in message
     assert "may not exist yet, or your token may not have access" in message
     assert "does not exist yet" not in message
-    assert result.exit_code != 0
-    assert captured == {}
+    assert result.exit_code == 0, result.output
+    assert captured["layout"] == "intrinsic"
+    assert captured["response_schema"] is None
 
 
 def test_unreadable_flat_config_warns_and_reports_no_type(monkeypatch):
@@ -557,8 +595,8 @@ def test_layout_question_is_asked_again_after_an_invalid_answer(monkeypatch):
     assert captured["layout"] == "flat"
 
 
-def test_a_failed_listing_aborts_before_generation_or_writes(monkeypatch):
-    """A network failure is different from an accessible repo with no schema."""
+def test_a_failed_listing_warns_and_asks_to_use_a_generic_readme(monkeypatch):
+    """An unverified layout still offers the existing interactive fallback."""
 
     class FailingApi:
         def model_info(self, **_kwargs):
@@ -568,11 +606,12 @@ def test_a_failed_listing_aborts_before_generation_or_writes(monkeypatch):
 
     result, captured = _invoke_add_readme(monkeypatch, [])
 
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output
     message = _plain(result.output)
-    assert "Could not inspect the layout of acme/stembolts" in message
+    assert "could not inspect the layout of acme/stembolts" in message
     assert "connection reset by peer" in message
-    assert captured == {}
+    assert captured["layout"] == "intrinsic"
+    assert captured["response_schema"] is None
 
 
 def test_unknown_layout_is_refused_when_stdin_is_really_not_a_terminal(monkeypatch):
@@ -591,7 +630,7 @@ def test_unknown_layout_is_refused_when_stdin_is_really_not_a_terminal(monkeypat
 
 
 @pytest.mark.parametrize("interactive", [True, False])
-def test_a_timeout_aborts_before_generation_or_writes(monkeypatch, interactive):
+def test_a_timeout_uses_the_existing_layout_fallback(monkeypatch, interactive):
     """A listing that never answers must not hang: give up and ask.
 
     `list_repo_files` takes no timeout, so a connection that accepts and then
@@ -611,12 +650,18 @@ def test_a_timeout_aborts_before_generation_or_writes(monkeypatch, interactive):
 
     result, captured = _invoke_add_readme(monkeypatch, [], interactive=interactive)
 
-    assert result.exit_code != 0
     message = _plain(result.output)
     assert "timed out after 5 seconds" in message
     # The request itself must carry the limit; otherwise a silent server hangs it.
     assert calls[0]["timeout"] == 5
-    assert captured == {}
+    if interactive:
+        assert result.exit_code == 0, result.output
+        assert captured["layout"] == "intrinsic"
+        assert captured["response_schema"] is None
+    else:
+        assert result.exit_code != 0
+        assert "no terminal to ask" in message
+        assert captured == {}
 
 
 def test_invalid_layout_rejected(monkeypatch):

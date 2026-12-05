@@ -261,8 +261,20 @@ def _read_flat_adapter_type(model_name: str, token: str) -> AdapterTypeName | No
 
 def _read_response_schema(
     model_name: str, token: str, filename: str
-) -> dict | bool | None:
-    """Read and validate the declared JSON Schema for a known adapter variant."""
+) -> dict[str, object] | bool | None:
+    """Return a validated output schema when it also describes the final output.
+
+    Args:
+        model_name: Target Hugging Face repository name.
+        token: Hugging Face authentication token.
+        filename: Repository-relative path to the selected variant's io.yaml.
+
+    Returns:
+        The schema, or None when no schema describes the post-processed output.
+
+    Raises:
+        typer.BadParameter: If the listed file cannot be downloaded or is invalid.
+    """
     import yaml
     from huggingface_hub import hf_hub_download
     from jsonschema.exceptions import SchemaError
@@ -281,7 +293,8 @@ def _read_response_schema(
                 f"Could not download {filename} from {model_name}: {e}"
             ) from e
         try:
-            schema = make_config_dict(config_file=path)["response_format"]
+            config = make_config_dict(config_file=path)
+            schema = config["response_format"]
             if schema is not None:
                 if not isinstance(schema, (dict, bool)):
                     raise ValueError(
@@ -292,12 +305,24 @@ def _read_response_schema(
         except (OSError, ValueError, TypeError, yaml.YAMLError, SchemaError) as e:
             raise typer.BadParameter(f"Invalid {filename} in {model_name}: {e}") from e
 
+    if schema is None:
+        typer.echo(
+            f"Warning: {filename} declares no output schema; generating a generic README.",
+            err=True,
+        )
+    elif config["transformations"] is not None:
+        typer.echo(
+            f"Warning: {filename} declares transformations; the response_format schema "
+            "does not describe the final output. Generating a generic README.",
+            err=True,
+        )
+        return None
     return schema
 
 
 def _inspect_repo(
     model_name: str, token: str, base_model: str
-) -> tuple[RepoLayout, AdapterTypeName | None, dict | bool | None]:
+) -> tuple[RepoLayout, AdapterTypeName | None, dict[str, object] | bool | None]:
     """Inspect a Hub repository for layout, variant, and declared output schema.
 
     For the intrinsic layout, also checks that weights exist where the loader
@@ -319,8 +344,7 @@ def _inspect_repo(
         The schema comes from the same intrinsic variant when available.
 
     Raises:
-        typer.BadParameter: If the repository cannot be inspected or its
-            declared output schema cannot be downloaded or validated.
+        typer.BadParameter: If a listed io.yaml cannot be downloaded or validated.
     """
     # `alora_add_readme`, the only caller, has already imported `huggingface_hub`
     # and raised the friendly missing-extra error if it is absent.
@@ -338,21 +362,23 @@ def _inspect_repo(
         # through `siblings` and does take a timeout.
         info = HfApi().model_info(repo_id=model_name, token=token, timeout=5)
         repo_files = [sibling.rfilename for sibling in info.siblings or []]
-    except RepositoryNotFoundError as e:
+    except RepositoryNotFoundError:
         # Hugging Face also raises this for a private repository the token cannot
         # see, so it does not prove the repository is missing.
-        raise typer.BadParameter(
+        print(
             f"Could not find {model_name} on Hugging Face: it may not exist yet, or "
-            "your token may not have access to it."
-        ) from e
-    except httpx.TimeoutException as e:
-        raise typer.BadParameter(
-            f"Checking {model_name} on Hugging Face timed out after 5 seconds."
-        ) from e
+            "your token may not have access to it. Its adapter layout is unknown."
+        )
+        return "unknown", None, None
+    except httpx.TimeoutException:
+        print(
+            f"Warning: checking {model_name} on Hugging Face timed out after 5 "
+            "seconds. Its adapter layout is unknown."
+        )
+        return "unknown", None, None
     except Exception as e:
-        raise typer.BadParameter(
-            f"Could not inspect the layout of {model_name}: {e}"
-        ) from e
+        print(f"Warning: could not inspect the layout of {model_name}: {e}")
+        return "unknown", None, None
 
     intrinsic_name = model_name.split("/")[-1]
     detected = detect_repo_layout(repo_files, intrinsic_name)
@@ -378,7 +404,7 @@ def _inspect_repo(
             "this base model."
         )
         return detected, None, None
-    selected_type = found[-1]
+    selected_type = "alora" if "alora" in found else found[0]
     if len(found) > 1:
         print(
             f"{model_name} has both lora and alora weights for '{base_model}'; "
@@ -388,12 +414,12 @@ def _inspect_repo(
         selected_type
     ]
     filename = f"{directory}/io.yaml"
-    schema = (
-        _read_response_schema(model_name, token, filename)
-        if filename in repo_files
-        else None
-    )
-    return detected, selected_type, schema
+    if filename not in repo_files:
+        typer.echo(
+            f"Warning: {filename} was not found; generating a generic README.", err=True
+        )
+        return detected, selected_type, None
+    return detected, selected_type, _read_response_schema(model_name, token, filename)
 
 
 def alora_add_readme(
@@ -434,11 +460,11 @@ def alora_add_readme(
     token, before anything is generated or uploaded: a listing of the
     repository's files and either the selected intrinsic variant's `io.yaml`
     or a flat repository's `adapter_config.json`. If no response schema is
-    declared, the README stays generic. If the repository or a listed
-    `io.yaml` cannot be read, or the `io.yaml` is invalid, the command stops
-    before generating or uploading the README. If a reachable repository has
-    no recognizable layout, it asks which layout to use or exits when there
-    is no terminal. Pass an explicit `--layout` to skip all detection requests
+    declared, or the intrinsic declares output transformations, the README
+    stays generic. If a listed `io.yaml` cannot be read or is invalid, the
+    command stops before generating or uploading the README. If the layout
+    cannot be verified, it warns and asks which layout to use or exits when
+    there is no terminal. Pass an explicit `--layout` to skip all detection requests
     and generate a generic README, for example in scripts and CI. Without a
     token, `auto` skips the requests and asks which layout you intend to upload
     instead; a token is only required to upload the README.
@@ -470,9 +496,9 @@ def alora_add_readme(
 
     Raises:
         OSError: If no Hugging Face authentication token is found.
-        typer.BadParameter: If `layout` is invalid, automatic lookup fails,
-            a listed `io.yaml` is invalid, or the layout is unknown and there
-            is no terminal to ask on.
+        typer.BadParameter: If `layout` is invalid, a listed `io.yaml` is
+            unreadable or invalid, or the layout is unknown and there is no
+            terminal to ask on.
         SystemExit: If the user declines to upload the generated README.
     """
     try:
@@ -498,7 +524,7 @@ def alora_add_readme(
     # Only inspecting the repository can tell lora from alora; the generator
     # decides what to document when it could not.
     detected_adapter_type: AdapterTypeName | None = None
-    response_schema: dict | bool | None = None
+    response_schema: dict[str, object] | bool | None = None
     if layout == "auto":
         if token is None:
             print(
@@ -510,12 +536,6 @@ def alora_add_readme(
             detected, detected_adapter_type, response_schema = _inspect_repo(
                 name, token, basemodel
             )
-            if response_schema is None:
-                typer.echo(
-                    "Warning: no output schema declared by io.yaml for the selected "
-                    "adapter; generating a generic README.",
-                    err=True,
-                )
         if detected == "unknown":
             resolved_layout = _ask_adapter_layout(name)
         else:
