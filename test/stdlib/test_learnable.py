@@ -446,6 +446,12 @@ def test_a_literal_output_is_not_implemented_yet():
         pick.io_config()
 
 
+def test_documents_in_the_context_are_rejected():
+    chat = _chat().add(Message("user", "and this?", documents=["It shipped Monday."]))
+    with pytest.raises(ValueError, match="carries documents"):
+        answer.render(_student(), {"chat": chat})
+
+
 def test_adapter_student_serves_the_checkpoints_name_for_the_function():
     backend = _student()
     adapter = _AdapterCore(

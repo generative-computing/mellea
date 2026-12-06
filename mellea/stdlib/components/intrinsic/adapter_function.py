@@ -51,6 +51,7 @@ from ....core.base import AbstractMelleaTool
 from ....helpers.openai_compatible_helpers import (
     build_tool_calls,
     message_to_openai_message,
+    messages_to_docs,
 )
 from .intrinsic import Intrinsic
 
@@ -296,6 +297,10 @@ class AdapterFunction:
                 missing.
             TypeError: If the context argument is not a `Context`, or a
                 structured argument has no JSON form (`plain`).
+            ValueError: If a message in the context carries documents: they
+                would be sent beside the messages, where training does not
+                see them. A tool's output (a search result) carries them
+                instead.
         """
         from ...context import ChatContext
         from ..chat import Message
@@ -308,6 +313,13 @@ class AdapterFunction:
                 raise TypeError(
                     f"{self.name}: its context argument takes a Context, "
                     f"got {type(ctx).__name__}"
+                )
+            messages = [s for s in ctx.as_list() if isinstance(s, Message)]
+            if messages_to_docs(messages):
+                raise ValueError(
+                    f"{self.name}: a message in its context carries documents, "
+                    "which an adapter function's input does not hold. Give them "
+                    "to the model as a tool's output (a search result) instead."
                 )
         else:
             ctx = ChatContext()
