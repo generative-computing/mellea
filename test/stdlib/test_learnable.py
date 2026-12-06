@@ -11,6 +11,7 @@ privileged arguments never reach the request. Serving
 (`fn.policy(adapter_student(backend))`) sends that same call.
 """
 
+import datetime
 import json
 import os
 from typing import Literal
@@ -261,6 +262,18 @@ def test_capture_records_the_request(tmp_path):
     assert summary["calls"] == 1
     (row,) = read_rows(out)
     assert row["request"] == move.render(student, {"chat": _chat()}).to_json()
+
+
+def test_capture_fails_only_the_episode_whose_record_does_not_serialize(tmp_path):
+    out = tmp_path / "rows.jsonl"
+    a_date = datetime.date(2026, 12, 6)  # a privileged value with no JSON form
+    episodes = [
+        ("e0", lambda: plan(_chat(), goal="the exit", secret=a_date)),
+        ("e1", lambda: move(_chat())),
+    ]
+    summary = capture(episodes, out, log=None)
+    assert summary["failed"] == ["e0"] and summary["episodes"] == 1
+    assert [r["episode"] for r in read_rows(out)] == ["e1"]
 
 
 # --- 4. tools reach the row and the served request --------------------------

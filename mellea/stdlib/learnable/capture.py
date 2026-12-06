@@ -232,8 +232,10 @@ def capture(
         `{"episodes", "calls", "kept", "thunks", "failed"}`: what this run
         wrote (`calls`: at every depth; `kept`: calls whose own thunk, the
         first, was kept) and the keys of the episodes that failed (run again to
-        write them). An episode fails if its driver raises, or if a scorer
-        raises or returns a list of the wrong length.
+        write them). An episode fails if its driver raises, if a scorer
+        raises or returns a list of the wrong length, or if a record does
+        not serialize (an argument `plain` has no JSON form for, or a
+        thunk's `meta`).
     """
     k, n = map(int, shard.split("/"))
     mine = list(episodes)[k::n]
@@ -258,17 +260,25 @@ def capture(
                 episode = rec.records
                 if score is not None:
                     _score(episode, score)
+                extra = {"run": meta} if meta else {}
+                lines = [
+                    json.dumps(
+                        {
+                            **row(r),
+                            "episode": key,
+                            "episode_calls": len(episode),
+                            **extra,
+                        }
+                    )
+                    + "\n"
+                    for r in episode
+                ]
             except Exception as e:  # a server went away: the next run writes it
                 summary["failed"].append(key)
                 if log is not None:
                     log(f"episode {key} failed: {type(e).__name__}: {e}")
                 continue
-            extra = {"run": meta} if meta else {}
-            rows = [
-                {**row(r), "episode": key, "episode_calls": len(episode), **extra}
-                for r in episode
-            ]
-            f.writelines(json.dumps(r) + "\n" for r in rows)  # the episode at once
+            f.writelines(lines)  # the episode at once
             f.flush()
             every = list(walk(episode))
             summary["episodes"] += 1
