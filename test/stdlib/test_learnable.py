@@ -165,7 +165,7 @@ def answer(chat: ChatContext, *, question: str) -> str:
 
 
 @learnable
-def move(chat: ChatContext) -> Literal["fire", "forward", "turn"]:
+def move(chat: ChatContext) -> str:
     """His move this tic."""
     # No model call: an RL policy's choice, as hand-built thunks with scores.
     words = ["fire", "forward", "turn"]
@@ -216,7 +216,7 @@ def test_prompt_of_a_teacher_with_no_model_call():
     assert r.thunks[0].context == []  # no backend produced it: no trace
     assert r.request is not None
     assert r.request.messages == answer.render(student, {"chat": _chat()}).messages
-    assert r.request.constraint == {"labels": ["fire", "forward", "turn"]}
+    assert r.request.constraint is None
     assert r.request.tools is None and r.request.tool_choice is None
     (row,) = sft_rows([r.to_json()], move)
     assert row["prompt"] == r.request.messages
@@ -436,22 +436,14 @@ def test_sft_prompt_tokenizes_as_the_served_request():
     assert got == list(trained)
 
 
-def test_a_decision_may_carry_the_tools_it_declares():
-    @learnable(tools=[get_state])
+def test_a_literal_output_is_not_implemented_yet():
+    @learnable
     def pick(chat: ChatContext) -> Literal["a", "b"]:
         """A pick."""
         return demonstration([ComputedModelOutputThunk(ModelOutputThunk("a"))])
 
-    request = {
-        "messages": [{"role": "user", "content": "pick"}],
-        "tools": [STATE["function"]],
-    }
-    IntrinsicsRewriter(config_dict=pick.io_config()).transform(request)
-    undeclared = {**pick.io_config(), "tools": None, "tool_choice": None}
-    with pytest.raises(ValueError, match="do not support tools"):
-        IntrinsicsRewriter(config_dict=undeclared).transform(request)
-    req = pick.render(_student(), {"chat": _chat()})
-    assert req.tools == [STATE] and req.constraint == {"labels": ["a", "b"]}
+    with pytest.raises(TypeError, match="one-token decision"):
+        pick.io_config()
 
 
 def test_adapter_student_serves_the_checkpoints_name_for_the_function():

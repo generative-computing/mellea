@@ -28,8 +28,7 @@ The signature is the call:
   recoverable from the visible arguments, or the student learns to invent it.
 * On a method, `self` is the teacher's state between calls: hidden state,
   which the student has to infer from its context. It is never recorded.
-* The **return annotation is the output**: `str` (or no annotation), a
-  `Literal` of strings (one of them, read from the first token), or a
+* The **return annotation is the output**: `str` (or no annotation), or a
   Pydantic model (JSON matching its schema). `Learnable.io_config` is the
   `io.yaml` a trained adapter of the function declares.
 
@@ -523,8 +522,7 @@ class Learnable(AdapterFunction):
 
         Raises:
             TypeError: If the return annotation does not resolve, or is not
-                text (`str`, or none), a `Literal` of strings, or a Pydantic
-                model.
+                text (`str`, or none) or a Pydantic model.
         """
         return OutputSpec.of(resolve_return(self._fn, self.name), self.name)
 
@@ -587,8 +585,8 @@ class Learnable(AdapterFunction):
             TypeError: If the body or the student returns anything but a
                 `Demonstration` (`demonstration(...)`), a non-empty list of
                 `ComputedModelOutputThunk`, or that list and a list of `Score`.
-            ValueError: If a first output is not one of a `Literal`'s values,
-                or the scores are not one per output.
+            ValueError: If a first output is not JSON matching a Pydantic
+                output's schema, or the scores are not one per output.
         """
         bound = inspect.signature(self._fn).bind(*args, **kwargs)
         bound.apply_defaults()

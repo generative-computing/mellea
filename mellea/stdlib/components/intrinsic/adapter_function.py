@@ -7,9 +7,9 @@ Every Mellea construct reaches a model through one call,
 `Backend.generate_from_context(action, ctx, *, format, model_options,
 tool_calls)`. An adapter is expected to behave like a model, so an *adapter
 function* is one such call, declared: what it reads (a context, and structured
-arguments), which tools it is served with, and what it may output (text, one of
-a set of labels, or JSON). `AdapterFunction.call` turns arguments into that
-call; a backend's `render_request` renders it, and its generate path serves it.
+arguments), which tools it is served with, and what it may output (text or
+JSON). `AdapterFunction.call` turns arguments into that call; a backend's
+`render_request` renders it, and its generate path serves it.
 
 The call, from the declaration:
 
@@ -19,7 +19,7 @@ The call, from the declaration:
 | the function itself | `action`: `Intrinsic(name)`, its `io_config` attached |
 | visible structured arguments | one final user turn, sorted-key JSON, appended to `ctx` |
 | `tools` | `model_options[ModelOption.TOOLS]`, `tool_calls=True` |
-| the output | its `io.yaml`: text, `first_token` labels, or a JSON schema |
+| the output | its `io.yaml`: text, or a JSON schema |
 | (from `tools`) | `tool_choice`: `"none"` (no adapter function returns tool calls yet) |
 
 Privileged arguments are not in the call: only a teacher sees them.
@@ -135,18 +135,14 @@ class Spec:
 class OutputSpec:
     """What an adapter function may output.
 
-    `text`: free text. `labels`: one of a fixed set of strings, read from the
-    first token (the `first_token` transformation shared with probes and the
-    decision helpers). `json`: a JSON object matching `schema`.
+    `text`: free text. `json`: a JSON object matching `schema`.
 
     Args:
         kind: The kind of output.
-        labels: The labels, for `labels`.
         schema: The Pydantic model, for `json`.
     """
 
-    kind: Literal["text", "labels", "json"]
-    labels: tuple[str, ...] = ()
+    kind: Literal["text", "json"]
     schema: type[BaseModel] | None = None
 
     @classmethod
@@ -155,28 +151,30 @@ class OutputSpec:
 
         Args:
             annotation: The return annotation (resolved): `str` (or
-                `inspect.Signature.empty`), a `Literal` of strings, or a
-                Pydantic model.
+                `inspect.Signature.empty`), or a Pydantic model.
             owner: The function's name, for the error.
 
         Returns:
             The output spec.
 
         Raises:
-            TypeError: For any other annotation.
+            TypeError: For any other annotation, a `Literal` included: one
+                of a fixed set of answers would be a one-token decision,
+                which adapter functions do not implement yet.
         """
         if annotation is inspect.Signature.empty or annotation is str:
             return cls("text")
-        args = typing.get_args(annotation)
-        if typing.get_origin(annotation) is Literal and all(
-            isinstance(a, str) for a in args
-        ):
-            return cls("labels", labels=args)
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             return cls("json", schema=annotation)
+        if typing.get_origin(annotation) is Literal:
+            raise TypeError(
+                f"{owner}: returns {annotation!r}; one of a fixed set of answers "
+                "would be a one-token decision, which adapter functions do not "
+                "implement yet. Return text (str) or a Pydantic model."
+            )
         raise TypeError(
             f"{owner}: returns {annotation!r}; an adapter function returns text "
-            f"(str), a Literal of strings, or a Pydantic model."
+            f"(str) or a Pydantic model."
         )
 
     def parse(self, text: str, owner: str = "the function") -> Any:
@@ -187,15 +185,11 @@ class OutputSpec:
             owner: The function's name, for the error.
 
         Returns:
-            The text (`text`, `labels`), or the Pydantic model it holds
-            (`json`).
+            The text (`text`), or the Pydantic model it holds (`json`).
 
         Raises:
-            ValueError: If the text is not one of the labels, or not JSON
-                matching the schema.
+            ValueError: If the text is not JSON matching the schema.
         """
-        if self.kind == "labels" and text not in self.labels:
-            raise ValueError(f"{owner}: {text!r} is not one of {self.labels}")
         if self.kind == "json":
             assert self.schema is not None
             try:
@@ -212,13 +206,6 @@ class OutputSpec:
         Returns:
             The fields.
         """
-        if self.kind == "labels":
-            return {
-                "response_format": None,
-                "transformations": [
-                    {"type": "first_token", "labels": list(self.labels)}
-                ],
-            }
         if self.kind == "json":
             assert self.schema is not None
             return {
