@@ -233,6 +233,8 @@ score = core.check_certainty(context, backend)
 
 For lower-level control (custom adapters, model options), use `mfuncs.act()` with `Intrinsic` directly — see examples in `docs/examples/intrinsics/`.
 
+An adapter whose `io.yaml` declares `output: {type: text}` returns its text as written. When you register one yourself (`add_adapter(..., config=...)`), give it `io_contract_for(name, config)` as its `io_contract`, so `call_intrinsic` returns `{"text": ...}`; discovered Granite Switch adapters get it automatically.
+
 ### Weights binding shapes
 
 `Adapter.weights` normalizes each deployment's activation mechanism behind three

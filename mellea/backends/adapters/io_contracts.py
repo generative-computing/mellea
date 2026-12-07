@@ -27,6 +27,7 @@ import json
 import math
 
 from ...core import Component
+from ...formatters.granite.intrinsics.util import output_type
 from ._core import (
     _BUILD_PROMPT_NOT_IMPLEMENTED,
     AdapterSchemaMismatchError,
@@ -130,6 +131,30 @@ class _GuardianCheckContract(IOContract):
                 frozenset({"score"}),
             )
         return data
+
+
+class _TextContract(IOContract):
+    """Pass-through contract for adapters whose output is free text.
+
+    An adapter whose `io.yaml` declares `output: {type: text}` produces a
+    plain string (a sentence, a rewrite, a line), not JSON.  The result
+    processor returns it as written; this contract wraps it in
+    `{"text": content}` so `call_intrinsic`'s `dict` return type holds.
+    """
+
+    def build_prompt(self, **_kwargs: object) -> "Component":
+        raise NotImplementedError(_BUILD_PROMPT_NOT_IMPLEMENTED)
+
+    def parse(self, raw: str) -> dict[str, object]:
+        """Return the raw text wrapped in a dict.
+
+        Args:
+            raw: The model's output, as a plain string.
+
+        Returns:
+            `{"text": raw}`
+        """
+        return {"text": raw}
 
 
 class _DecisionContract(IOContract):
@@ -532,3 +557,35 @@ def get_io_contract(name: str) -> IOContract:
     # Custom/user-defined adapters outside the catalog have no declared schema;
     # accept any JSON object rather than rejecting on an arbitrary key set.
     return _DictContract(name, frozenset())
+
+
+def io_contract_for(name: str, config: dict | None) -> IOContract:
+    """Return the output contract for an adapter, considering its io.yaml config.
+
+    Like `get_io_contract`, but an adapter whose configuration declares
+    `output: {type: text}` gets a contract that returns its text as written,
+    as `{"text": ...}`, instead of parsing it as JSON.
+
+    Args:
+        name: Catalog name of the adapter function.
+        config: The adapter's parsed io.yaml configuration, or `None`.
+
+    Returns:
+        The contract matching the adapter's declared output type.
+
+    Raises:
+        ValueError: If `name` has a built-in JSON contract and `config`
+            declares a text output.
+    """
+    text = config is not None and output_type(config) == "text"
+    # A built-in contract (it encodes domain-specific validation) is JSON: a
+    # text io.yaml for it would have the processor and the contract disagree.
+    contract = _INTRINSIC_IO_CONTRACTS.get(name)
+    if contract is not None:
+        if text:
+            raise ValueError(
+                f"Adapter function '{name}' has a built-in JSON contract; its "
+                "io.yaml cannot declare a text output."
+            )
+        return contract
+    return _TextContract() if text else _DictContract(name, frozenset())

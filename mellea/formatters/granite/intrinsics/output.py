@@ -28,7 +28,7 @@ from ..base.types import (
 # Local
 from . import _json_util
 from .input import sentence_delimiter
-from .util import make_config_dict
+from .util import make_config_dict, output_type
 
 _logger = logging.getLogger(__name__)
 
@@ -1533,6 +1533,20 @@ class IntrinsicsResultProcessor(ChatCompletionResultProcessor):
                 "The model response has no content to post-process (content is "
                 "None); adapter functions expect a text response."
             )
+
+        # Text output: return the content as written, no JSON round-trip.
+        # The io.yaml declares `output: {type: text}` and has no transformation
+        # rules; the adapter produces free text (a sentence, a rewrite), not JSON.
+        # Its logprobs are kept: unlike a JSON result's, they still match the
+        # content token for token, so a caller can read how sure the adapter was.
+        if output_type(self.config) == "text" and not self.rules:
+            if not content.strip():
+                raise ValueError(
+                    "The text adapter returned no text (an empty or whitespace-only "
+                    "response); a text output has to say something."
+                )
+            updated_message = choice.message.model_copy(update={"content": content})
+            return choice.model_copy(update={"message": updated_message})
 
         # Parse JSON output twice: Once to verify valid JSON and once to compute offsets
         # Note that we don't currently check schema, as that would require an additional

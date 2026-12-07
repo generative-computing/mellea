@@ -22,6 +22,7 @@ import yaml
 from mellea.backends.adapters._core import Adapter, EmbeddedBinding
 from mellea.backends.adapters.adapter import (
     AdapterMixin,
+    _discover_embedded_adapters,
     _embedded_adapter_from_entry,
     _embedded_adapters_from_hub,
     _embedded_adapters_from_model_directory,
@@ -944,3 +945,36 @@ class TestShimsRemoved:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+_TEXT_ADAPTER_INDEX = {
+    "model_info": {"num_adapters": 1, "base_model": "test"},
+    "adapters": [
+        {
+            "adapter_index": 1,
+            "adapter_name": "my_text_adapter",
+            "technology": "lora",
+            "control_token": {"token": "<|my_text_adapter|>", "id": 100353},
+            "io_config": "io_configs/my_text_adapter/io.yaml",
+        }
+    ],
+}
+
+
+def test_discovery_gives_a_text_adapter_the_text_contract(tmp_path):
+    """A text adapter found in a Granite Switch checkpoint (its index, then
+    its io.yaml) is registered with the text contract: its output comes back
+    as {"text": ...}, not parsed as JSON."""
+    (tmp_path / "adapter_index.json").write_text(json.dumps(_TEXT_ADAPTER_INDEX))
+    io_dir = tmp_path / "io_configs" / "my_text_adapter"
+    io_dir.mkdir(parents=True)
+    (io_dir / "io.yaml").write_text(
+        "model: null\nresponse_format: null\ntransformations: null\n"
+        "output:\n  type: text\n"
+    )
+    discovered, skipped = _discover_embedded_adapters(str(tmp_path))
+    assert skipped == {}
+    ((adapter, config),) = discovered
+    assert adapter.identity.name == "my_text_adapter"
+    assert config["output"] == {"type": "text"}
+    assert adapter.io_contract.parse("hi there") == {"text": "hi there"}
