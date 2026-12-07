@@ -721,6 +721,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
             ollama.Tool.Function.Parameters.Property.model_fields
         )
         for name, tool in tools.items():
+            # Keyed by tool name only, on purpose. A later tool with the same name but a
+            # different schema does not warn again. One warning per name is enough in practice.
             warn_key = f"ollama_tool_schema_trimmed:{name}"
             if warn_key in self._warned_about:
                 continue
@@ -734,10 +736,11 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 continue
             self._warned_about.add(warn_key)
             details = "; ".join(f"`{p}` loses {k}" for p, k in trimmed.items())
+            v1_url = f"{(self._base_url or 'http://localhost:11434').rstrip('/')}/v1"
             MelleaLogger.get_logger().warning(
                 f"Tool '{name}': the `ollama` client drops parts of these parameter schemas "
                 f"before the request is sent ({details}), so the model may not see their "
-                "fields. Use `OpenAIBackend(base_url='http://localhost:11434/v1', "
+                f"fields. Use `OpenAIBackend(base_url='{v1_url}', "
                 "api_key='ollama')` for tools with Pydantic-model or `Model | None` "
                 "parameters."
             )

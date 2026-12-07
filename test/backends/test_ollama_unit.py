@@ -236,6 +236,50 @@ def test_trim_warning_stops_once_client_keeps_the_keywords(
     assert _trim_warnings(caplog) == []
 
 
+def test_trim_warning_points_at_the_configured_server(backend, caplog):
+    """The URL in the warning's suggested workaround uses the configured `base_url`."""
+    import logging
+
+    backend._base_url = "http://gpu-box:11434/"
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+
+    (msg,) = _trim_warnings(caplog)
+    assert "base_url='http://gpu-box:11434/v1'" in msg
+    assert "localhost" not in msg
+
+
+async def test_chat_generation_warns_when_tool_schema_is_trimmed(backend, caplog):
+    """`generate_from_chat_context` logs the trim warning for a tool the client trims."""
+    import logging
+    from unittest.mock import PropertyMock
+
+    from mellea.stdlib.components import Message
+
+    tools = _booking_tools()
+    mock_async = MagicMock()
+    mock_async.chat = MagicMock(return_value=MagicMock())
+    with (
+        patch.object(
+            type(backend),
+            "_async_client",
+            new_callable=PropertyMock,
+            return_value=mock_async,
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        await backend.generate_from_chat_context(
+            Message("user", "Book a room for Ada."),
+            SimpleContext(),
+            model_options={ModelOption.TOOLS: [tools["book"]]},
+            tool_calls=True,
+        )
+
+    (msg,) = _trim_warnings(caplog)
+    assert "Tool 'book'" in msg
+
+
 # --- _to_ollama_tool_calls ---
 
 
