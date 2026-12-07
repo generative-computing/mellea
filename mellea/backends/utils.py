@@ -236,6 +236,9 @@ def to_tool_calls(
         # hallucinate parameters when none are required.
         parameters = func.as_json_tool["function"]["parameters"]
         param_map = parameters["properties"]
+        if tool_args == parameters:
+            # The model echoed the schema, not a call.
+            continue
         if len(param_map) == 0:
             tool_args = {}
         elif from_xml:  # only XML values arrive as text
