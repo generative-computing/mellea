@@ -817,7 +817,8 @@ class LiteLLMBackend(FormatterBackend):
             self._base_url if self._explicit_base_url else None
         )
 
-        extra_body: dict[str, Any] = {}
+        # Same precedence as the chat path: construction default < schema < caller.
+        extra_body = ModelOption.merge_extra_body({}, self._default_extra_body)
         if format is not None:
             MelleaLogger.get_logger().warning(
                 "The official OpenAI completion api does not accept response format / structured decoding; "

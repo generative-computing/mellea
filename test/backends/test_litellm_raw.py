@@ -137,3 +137,31 @@ async def test_generate_from_raw_without_base_url_skips_probe() -> None:
     assert mock_complete.call_args.kwargs["extra_body"] == {
         "guided_json": Answer.model_json_schema()
     }
+
+
+async def test_generate_from_raw_applies_construction_extra_body() -> None:
+    backend = LiteLLMBackend(
+        model_id="hosted_vllm/qwen3",
+        base_url="http://localhost:9997",
+        model_options={"extra_body": {"top_k": 3, "min_p": 0.1}},
+    )
+    with (
+        patch("litellm.atext_completion", new_callable=AsyncMock) as mock_complete,
+        patch(
+            "mellea.backends.litellm.is_vllm_server_with_structured_output",
+            return_value=False,
+        ),
+    ):
+        mock_complete.return_value = _mock_response(1)
+        await backend.generate_from_raw(
+            [CBlock("what is 1+1?")],
+            SimpleContext(),
+            format=Answer,
+            model_options={"extra_body": {"top_k": 5}},
+        )
+    # Construction default < schema < per-call caller value, as on the chat path.
+    assert mock_complete.call_args.kwargs["extra_body"] == {
+        "min_p": 0.1,
+        "guided_json": Answer.model_json_schema(),
+        "top_k": 5,
+    }
