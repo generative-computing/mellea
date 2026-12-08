@@ -9,7 +9,10 @@ deterministic variables the README template depends on.
 
 import ast
 import json
+import re
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -225,7 +228,54 @@ def test_generate_readme_renders_an_intrinsic_readme_end_to_end(monkeypatch, tmp
     assert "LocalFileBinding(" in text
     assert "AdapterType.ALORA" in text
     assert "LocalHFBackend('ibm-granite/granite-3.3-2b-instruct')" in text
+    assert "## Output Contract" not in text
     assert session.cleaned_up
+
+
+@pytest.mark.asyncio
+async def test_generated_readme_uses_the_declared_schema(monkeypatch, tmp_path):
+    """Render the schema exactly, and check both generated usage functions offline."""
+    from jsonschema.exceptions import ValidationError
+
+    import mellea.stdlib.functional as mfuncs
+
+    schema = {
+        "type": "object",
+        "properties": {"confidence": {"type": "number", "minimum": 0, "maximum": 1}},
+        "required": ["confidence"],
+        "description": "Value between '0' and \"1\".\n",
+    }
+    text, _ = _generate(monkeypatch, tmp_path, response_schema=schema)
+    doc = re.search(r"```json\n(.*?)\n```", text, re.DOTALL)
+    example = re.search(r"```python\n(.*?)\n```", text, re.DOTALL)
+    assert doc is not None and json.loads(doc[1]) == schema
+    assert example is not None
+    namespace: dict = {"__name__": "readme_example"}
+    exec(example[1], namespace)
+
+    ctx = object()
+    mot = SimpleNamespace(value='{"confidence": 0.75}', avalue=AsyncMock())
+    backend = MagicMock()
+    backend.list_adapters.return_value = []
+    backend.resolve_adapter.side_effect = lambda _: backend.add_adapter.call_args.args[
+        0
+    ]
+    backend.generate_from_context = AsyncMock(return_value=(mot, ctx))
+    monkeypatch.setattr(mfuncs, "act", lambda *_args: (mot, ctx))
+
+    assert namespace["stembolts"]("note", ctx, backend) == ({"confidence": 0.75}, ctx)
+    mot.value = '{"confidence": "high"}'
+    with pytest.raises(ValidationError):
+        namespace["stembolts"]("note", ctx, backend)
+
+    mot.avalue.return_value = '{"confidence": 0.25}'
+    assert await namespace["async_stembolts"]("note", ctx, backend) == (
+        {"confidence": 0.25},
+        ctx,
+    )
+    mot.avalue.return_value = "{}"
+    with pytest.raises(ValidationError):
+        await namespace["async_stembolts"]("note", ctx, backend)
 
 
 def test_generate_readme_cleans_up_the_session_when_generation_fails(
