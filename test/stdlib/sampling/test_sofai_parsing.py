@@ -1,0 +1,135 @@
+# Copyright IBM Corp. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""SOFAI results are parsed against the caller's action, not the repair prompt.
+
+Uses `OllamaModelBackend` with the server checks and chat client mocked, so the
+backend's own parsing path runs without an Ollama server.
+"""
+
+from collections.abc import Iterator
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+
+import ollama
+import pytest
+
+from mellea import generative
+from mellea.backends.ollama import OllamaModelBackend
+from mellea.core import Requirement, ValidationResult
+from mellea.stdlib.context import ChatContext
+from mellea.stdlib.sampling.sofai import SOFAISamplingStrategy
+from mellea.stdlib.session import MelleaSession
+
+
+def _reply(text: str) -> ollama.ChatResponse:
+    return ollama.ChatResponse(
+        model="test",
+        created_at=None,
+        message=ollama.Message(role="assistant", content=text),
+        done=True,
+        prompt_eval_count=1,
+        eval_count=1,
+    )
+
+
+def _backend(model_id: str) -> OllamaModelBackend:
+    with (
+        patch.object(OllamaModelBackend, "_check_ollama_server", return_value=True),
+        patch.object(OllamaModelBackend, "_pull_ollama_model", return_value=True),
+    ):
+        return OllamaModelBackend(model_id=model_id)
+
+
+@pytest.fixture
+def chat_replies() -> Iterator[AsyncMock]:
+    """Patch every Ollama backend's async client; set `side_effect` to the replies."""
+    client = MagicMock()
+    client.chat = AsyncMock()
+    with patch.object(
+        OllamaModelBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=client,
+    ):
+        yield client.chat
+
+
+@generative
+def add(a: int, b: int) -> int: ...
+
+
+def _result_is_four() -> Requirement:
+    return Requirement(
+        "The result must be 4.",
+        validation_fn=lambda ctx: ValidationResult(
+            '"result": 4' in str(ctx.last_output().value)
+        ),
+    )
+
+
+def test_generative_result_after_s1_repair_has_the_declared_type(
+    chat_replies: AsyncMock,
+) -> None:
+    """An S1 attempt that follows a repair message still parses to an `int`."""
+    chat_replies.side_effect = [_reply('{"result": 5}'), _reply('{"result": 4}')]
+    s1, s2 = _backend("s1-model"), _backend("s2-model")
+    m = MelleaSession(s1, ctx=ChatContext())
+
+    out = add(
+        m,
+        a=2,
+        b=2,
+        requirements=[_result_is_four()],
+        strategy=SOFAISamplingStrategy(s1, s2, loop_budget=3),
+    )
+
+    assert out == 4
+    assert type(out) is int
+
+
+def test_generative_result_from_s2_has_the_declared_type(
+    chat_replies: AsyncMock,
+) -> None:
+    """The `best_attempt` S2 prompt is a Message; its result still parses to an `int`."""
+    chat_replies.side_effect = [_reply('{"result": 5}'), _reply('{"result": 4}')]
+    s1, s2 = _backend("s1-model"), _backend("s2-model")
+    m = MelleaSession(s1, ctx=ChatContext())
+
+    out = add(
+        m,
+        a=2,
+        b=2,
+        requirements=[_result_is_four()],
+        strategy=SOFAISamplingStrategy(s1, s2, "best_attempt", loop_budget=1),
+    )
+
+    assert out == 4
+    assert type(out) is int
+
+
+def test_instruct_result_after_repair_parses_to_a_string(
+    chat_replies: AsyncMock,
+) -> None:
+    """`instruct` keeps a `str` `parsed_repr` on a repaired attempt."""
+    chat_replies.side_effect = [_reply("five"), _reply("four")]
+    s1, s2 = _backend("s1-model"), _backend("s2-model")
+    m = MelleaSession(s1, ctx=ChatContext())
+
+    out = m.instruct(
+        "Write the number four as a word.",
+        requirements=[
+            Requirement(
+                "Must say four.",
+                validation_fn=lambda ctx: ValidationResult(
+                    ctx.last_output().value == "four"
+                ),
+            )
+        ],
+        strategy=SOFAISamplingStrategy(s1, s2, loop_budget=3),
+    )
+
+    assert out.parsed_repr == "four"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

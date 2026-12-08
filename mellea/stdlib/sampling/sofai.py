@@ -554,6 +554,7 @@ class SOFAISamplingStrategy(SamplingStrategy):
         model_options: dict | None,
         tool_calls: bool,
         validation_ctx: Context | None = None,
+        original_action: Span | None = None,
     ) -> tuple[
         ComputedModelOutputThunk, Context, list[tuple[Requirement, ValidationResult]]
     ]:
@@ -570,6 +571,9 @@ class SOFAISamplingStrategy(SamplingStrategy):
             tool_calls: Whether to use tool calls.
             validation_ctx: Optional context to validate over. If None, validation runs over
                 the post-generation context.
+            original_action: The action the caller asked to sample. The result is
+                parsed against it, so a repair `Message` sent as `action` does not
+                change the parsed type. Defaults to `action`.
 
         Returns:
             Tuple of (result, result_context, validation_scores).
@@ -585,10 +589,17 @@ class SOFAISamplingStrategy(SamplingStrategy):
         await result.avalue()
         computed_result = ComputedModelOutputThunk(result)
 
-        # Note: Unlike base.py which sets result.parsed_repr = action.parse(result),
-        # we skip this because MOTs are immutable. The parsed_repr was set by the
-        # backend during generation and may differ from what action.parse() returns
-        # (e.g., when action is a repair Message vs the original Instruction).
+        # The backend parsed the output against `action`, which after a repair is a
+        # feedback `Message` (or an S2 prompt), so `parsed_repr` would be a Message
+        # instead of the type the caller's component produces. Re-parse against the
+        # original action, as the base sampling loop does. Only a Component can
+        # parse; CBlock / ModelOutputThunk actions fall back to the raw value.
+        parse_action = original_action if original_action is not None else action
+        computed_result.parsed_repr = (
+            parse_action.parse(computed_result)
+            if isinstance(parse_action, Component)
+            else computed_result.value
+        )
 
         # Prepare and run validation
         reqs_for_validation = self._prepare_requirements_for_validation(
@@ -731,6 +742,7 @@ class SOFAISamplingStrategy(SamplingStrategy):
                     model_options=model_options,
                     tool_calls=tool_calls,
                     validation_ctx=validation_ctx,
+                    original_action=action,
                 )
 
                 # Store attempt
@@ -841,6 +853,7 @@ class SOFAISamplingStrategy(SamplingStrategy):
                 model_options=model_options,
                 tool_calls=tool_calls,
                 validation_ctx=validation_ctx,
+                original_action=action,
             )
 
             # Store S2 attempt
