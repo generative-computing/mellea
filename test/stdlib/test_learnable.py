@@ -466,6 +466,16 @@ def test_documents_in_the_context_are_rejected():
         answer.render(_student(), {"chat": chat})
 
 
+def test_an_empty_text_output_is_rejected():
+    @learnable
+    def say(chat: ChatContext) -> str:
+        """A line."""
+        return demonstration([ComputedModelOutputThunk(ModelOutputThunk(" "))])
+
+    with pytest.raises(ValueError, match="has no text"):
+        say(_chat())
+
+
 def test_a_policy_applies_to_its_own_thread_only():
     def student(visible):
         return [ComputedModelOutputThunk(ModelOutputThunk("turn"))]

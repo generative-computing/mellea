@@ -178,19 +178,26 @@ class OutputSpec:
             f"(str) or a Pydantic model."
         )
 
-    def parse(self, text: str, owner: str = "the function") -> Any:
+    def parse(self, text: str | None, owner: str = "the function") -> Any:
         """The value an output's text stands for.
 
         Args:
-            text: The output's text.
+            text: The output's text (a thunk's `value`).
             owner: The function's name, for the error.
 
         Returns:
             The text (`text`), or the Pydantic model it holds (`json`).
 
         Raises:
-            ValueError: If the text is not JSON matching the schema.
+            ValueError: If there is no text (`None`, or for a text output,
+                empty or whitespace-only: a refusal or a token limit, never
+                an answer to learn), or it is not JSON matching the schema.
         """
+        if text is None or (self.kind == "text" and not text.strip()):
+            raise ValueError(
+                f"{owner}: the output has no text ({text!r}); a text output "
+                "has to say something."
+            )
         if self.kind == "json":
             assert self.schema is not None
             try:
@@ -348,14 +355,18 @@ class AdapterFunction:
             action, ctx, model_options=model_options, tool_calls=self.tool_calls
         )
 
-    def parse(self, text: str) -> Any:
+    def parse(self, text: str | None) -> Any:
         """The value an output's text stands for (`OutputSpec.parse`).
 
         Args:
-            text: An output's text.
+            text: An output's text (a thunk's `value`).
 
         Returns:
             The text, or for a JSON output the Pydantic model it holds.
+
+        Raises:
+            ValueError: If there is no text, or it is not JSON matching a JSON
+                output's schema.
         """
         return self.output.parse(text, self.name)
 

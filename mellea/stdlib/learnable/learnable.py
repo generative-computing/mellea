@@ -603,8 +603,9 @@ class Learnable(AdapterFunction):
             TypeError: If the body or the student returns anything but a
                 `Demonstration` (`demonstration(...)`), a non-empty list of
                 `ComputedModelOutputThunk`, or that list and a list of `Score`.
-            ValueError: If a first output is not JSON matching a Pydantic
-                output's schema, or the scores are not one per output.
+            ValueError: If a first output has no text, or is not JSON
+                matching a Pydantic output's schema, or the scores are not
+                one per output.
         """
         bound = inspect.signature(self._fn).bind(*args, **kwargs)
         bound.apply_defaults()
