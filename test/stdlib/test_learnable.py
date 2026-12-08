@@ -14,6 +14,7 @@ privileged arguments never reach the request. Serving
 import datetime
 import json
 import os
+import threading
 from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -463,6 +464,19 @@ def test_documents_in_the_context_are_rejected():
     chat = _chat().add(Message("user", "and this?", documents=["It shipped Monday."]))
     with pytest.raises(ValueError, match="carries documents"):
         answer.render(_student(), {"chat": chat})
+
+
+def test_a_policy_applies_to_its_own_thread_only():
+    def student(visible):
+        return [ComputedModelOutputThunk(ModelOutputThunk("turn"))]
+
+    elsewhere = []
+    with move.policy(student):
+        other = threading.Thread(target=lambda: elsewhere.append(move(_chat())))
+        other.start()
+        other.join()
+        assert move(_chat()) == "turn"
+    assert elsewhere == ["fire"]  # the body: no policy in that thread
 
 
 def test_adapter_student_serves_the_checkpoints_name_for_the_function():

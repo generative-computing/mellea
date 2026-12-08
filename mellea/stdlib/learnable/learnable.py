@@ -428,6 +428,14 @@ class _Installed:
     by: str  # its name in records (`Policy.by`)
 
 
+_policies: contextvars.ContextVar[dict[Learnable, _Installed] | None] = (
+    contextvars.ContextVar("mellea_learnable_policies", default=None)
+)
+"""The policies installed (`Learnable.policy`) in the current thread or task, by
+function. Each block sets a new dict, never the one it found, so a context that
+copied the old one (an asyncio task created earlier) does not see the change."""
+
+
 class Learnable(AdapterFunction):
     """A function marked `@learnable`: an `AdapterFunction` whose teacher is its body.
 
@@ -454,8 +462,12 @@ class Learnable(AdapterFunction):
         self._fn = fn
         self._privileged = tuple(privileged)
         self._method = False
-        self._installed: _Installed | None = None
         functools.update_wrapper(self, fn)
+
+    @property
+    def _installed(self) -> _Installed | None:
+        """The policy installed for this function in the current thread or task."""
+        return (_policies.get() or {}).get(self)
 
     def __set_name__(self, owner: type, name: str) -> None:
         """Defined in a class body: a method, its first parameter `self`."""
@@ -541,6 +553,10 @@ class Learnable(AdapterFunction):
         output is returned and recorded in `Record.policy`. A teacher with
         memory between calls (`self`) steps on every call either way.
 
+        The block applies to the current thread or asyncio task, and to tasks
+        it creates; not to other threads (a thread pool's workers enter their
+        own block), as for `Recorder`.
+
         Args:
             student: Given a call's visible arguments (a dict from parameter
                 name to value, privileged keys excluded), returns what a body
@@ -557,22 +573,24 @@ class Learnable(AdapterFunction):
             Nothing: calls made inside the block answer with `student`.
 
         Raises:
-            RuntimeError: If this function already has a policy installed.
+            RuntimeError: If this function already has a policy installed in
+                the current thread or task.
         """
         if student is None:
             yield
             return
-        if self._installed is not None:
+        current = _policies.get() or {}
+        if self in current:
             raise RuntimeError(f"{self.name}: a policy is already installed")
         bind = getattr(student, "bind", None)
         if callable(bind):  # a student of the function itself (adapter_student)
             student = bind(self)
         by = name or getattr(student, "__name__", None) or type(student).__name__
-        self._installed = _Installed(student, label, by)
+        token = _policies.set({**current, self: _Installed(student, label, by)})
         try:
             yield
         finally:
-            self._installed = None
+            _policies.reset(token)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Run the call's policy (and teacher), recorded inside a `Recorder`.
