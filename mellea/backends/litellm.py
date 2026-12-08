@@ -799,6 +799,11 @@ class LiteLLMBackend(FormatterBackend):
         prompts = [self.formatter.print(action) for action in actions]
 
         user_api_base_raw = model_specific_options.pop("api_base", None)
+        user_extra_body = model_specific_options.pop("extra_body", None)
+        if user_extra_body is not None:
+            extra_body = ModelOption.merge_extra_body(extra_body, user_extra_body)
+        if extra_body:
+            model_specific_options["extra_body"] = extra_body
 
         completion_response = await litellm.atext_completion(
             model=self._model_id,
