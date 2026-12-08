@@ -87,7 +87,9 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
+
+from pydantic import ValidationError
 
 from ...core import (
     Backend,
@@ -676,15 +678,25 @@ class Learnable(AdapterFunction):
         """The body's outputs, checked; fires `adapter_function_invocation_complete`.
 
         The teacher is an implementation of the adapter function, so its
-        calls are reported as the adapter's are (`binding_type="teacher"`).
+        calls are reported as the adapter's are (`binding_type="teacher"`),
+        an output that is not JSON matching the schema as `"schema_error"`.
         """
         from ...backends.adapters.adapter import _fire_invocation_complete
 
         error: BaseException | None = None
+        outcome: Literal["success", "schema_error", "error"] = "success"
         try:
-            return self._outputs(self._fn(*bound.args, **bound.kwargs))
+            returned = self._fn(*bound.args, **bound.kwargs)
+            try:
+                return self._outputs(returned)
+            except ValueError as e:
+                if isinstance(e.__cause__, ValidationError):  # `parse`'s
+                    outcome = "schema_error"
+                raise
         except BaseException as e:
             error = e
+            if outcome == "success":
+                outcome = "error"
             raise
         finally:
             _fire_invocation_complete(
@@ -692,7 +704,7 @@ class Learnable(AdapterFunction):
                 revision=None,
                 binding_type="teacher",
                 adapter_type="teacher",
-                outcome="success" if error is None else "error",
+                outcome=outcome,
                 error=error,
             )
 

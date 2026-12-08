@@ -493,6 +493,22 @@ def test_an_empty_text_output_is_rejected():
         say(_chat())
 
 
+def test_a_teacher_output_off_its_schema_is_reported_as_a_schema_error():
+    class Order(BaseModel):
+        where: str
+
+    @learnable
+    def order(chat: ChatContext) -> Order:
+        """Where to go."""
+        return demonstration([ComputedModelOutputThunk(ModelOutputThunk("the BFG"))])
+
+    fire = "mellea.backends.adapters.adapter._fire_invocation_complete"
+    with patch(fire) as fired, pytest.raises(ValueError, match="is not a Order"):
+        order(_chat())
+    assert fired.call_args.kwargs["outcome"] == "schema_error"
+    assert fired.call_args.kwargs["binding_type"] == "teacher"
+
+
 def test_a_context_argument_annotated_as_a_union_is_rejected():
     @learnable
     def say(chat: ChatContext | None) -> str:
