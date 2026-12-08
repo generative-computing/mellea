@@ -450,6 +450,23 @@ def test_sft_prompt_tokenizes_as_the_served_request():
     assert got == list(trained)
 
 
+def test_hf_renders_the_io_yaml_tools_for_a_call_that_passes_none():
+    pytest.importorskip("torch", reason="LocalHFBackend needs mellea[hf]")
+    from mellea.backends.huggingface import LocalHFBackend
+    from mellea.formatters import TemplateFormatter
+
+    # No model is loaded: rendering an adapter call needs only these.
+    backend = LocalHFBackend.__new__(LocalHFBackend)
+    backend.formatter = TemplateFormatter(model_id="ibm-granite/granite-4.1-3b")
+    backend.model_options = {}
+    backend.to_mellea_model_opts_map = {}
+    backend.from_mellea_model_opts_map = {}
+    backend._provider = "huggingface"
+    action = Intrinsic(answer.name, io_config=answer.io_config())
+    request = backend.render_request(action, _chat(), tool_calls=True)
+    assert request.tools == [STATE] and request.adapter == answer.name
+
+
 def test_a_literal_output_is_not_implemented_yet():
     @learnable
     def pick(chat: ChatContext) -> Literal["a", "b"]:
