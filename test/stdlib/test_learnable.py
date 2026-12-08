@@ -467,6 +467,25 @@ def test_hf_renders_the_io_yaml_tools_for_a_call_that_passes_none():
     assert request.tools == [STATE] and request.adapter == answer.name
 
 
+def test_adapter_student_serves_a_pydantic_output():
+    class Order(BaseModel):
+        where: str
+
+    @learnable
+    def order(chat: ChatContext) -> Order:
+        """Where to go."""
+        return demonstration(
+            [ComputedModelOutputThunk(ModelOutputThunk('{"where": "the BFG"}'))]
+        )
+
+    mock, create = _mocked('{"where": "the BFG"}')
+    with mock, order.policy(adapter_student(_serving_backend(order))):
+        assert order(_chat()) == Order(where="the BFG")  # the served JSON, parsed
+    assert create.call_args.kwargs["extra_body"]["structured_outputs"]["json"] == (
+        Order.model_json_schema()
+    )
+
+
 def test_a_literal_output_is_not_implemented_yet():
     @learnable
     def pick(chat: ChatContext) -> Literal["a", "b"]:
