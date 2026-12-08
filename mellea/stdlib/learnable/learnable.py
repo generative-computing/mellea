@@ -82,6 +82,7 @@ import hashlib
 import inspect
 import json
 import types
+import typing
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -419,6 +420,18 @@ class Recorder:
         self._token = None
 
 
+def _is_context(annotation: Any) -> bool:
+    """Whether an annotation is a `Context` class (the context argument's)."""
+    return isinstance(annotation, type) and issubclass(annotation, Context)
+
+
+def _names_context(annotation: Any) -> bool:
+    """Whether a `Context` class appears in an annotation, at any depth."""
+    return _is_context(annotation) or any(
+        _names_context(a) for a in typing.get_args(annotation)
+    )
+
+
 @dataclass(frozen=True)
 class _Installed:
     """A policy installed on a learnable function (`Learnable.policy`)."""
@@ -487,8 +500,11 @@ class Learnable(AdapterFunction):
 
         Raises:
             TypeError: If a privileged parameter does not exist, if there is
-                more than one context argument, or if the context argument is
-                privileged.
+                more than one context argument, if the context argument is
+                privileged, or if a visible parameter's annotation names a
+                `Context` without being one (`ChatContext | None`): that
+                argument would otherwise be sent as JSON, not as the
+                conversation.
         """
         params = list(resolve_signature_annotations(self._fn).parameters.values())
         owner = params.pop(0).name if self._method else None
@@ -496,11 +512,18 @@ class Learnable(AdapterFunction):
         unknown = [n for n in self._privileged if n not in names]
         if unknown:
             raise TypeError(f"{self.name}: no parameter {unknown} to make privileged")
-        contexts = [
-            p.name
-            for p in params
-            if isinstance(p.annotation, type) and issubclass(p.annotation, Context)
-        ]
+        contexts = [p.name for p in params if _is_context(p.annotation)]
+        for p in params:  # a visible one: a privileged one is never sent
+            if p.name in self._privileged or _is_context(p.annotation):
+                continue
+            if _names_context(p.annotation):
+                raise TypeError(
+                    f"{self.name}: parameter {p.name!r} is annotated "
+                    f"{p.annotation!r}; annotate the context argument as a "
+                    "Context class itself (e.g. ChatContext), not a union or "
+                    "a wrapper, or it is sent as JSON instead of as the "
+                    "conversation. With no conversation, pass ChatContext()."
+                )
         if len(contexts) > 1:
             raise TypeError(f"{self.name}: more than one context argument {contexts}")
         context = contexts[0] if contexts else None

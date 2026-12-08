@@ -476,6 +476,16 @@ def test_an_empty_text_output_is_rejected():
         say(_chat())
 
 
+def test_a_context_argument_annotated_as_a_union_is_rejected():
+    @learnable
+    def say(chat: ChatContext | None) -> str:
+        """A line."""
+        return demonstration([ComputedModelOutputThunk(ModelOutputThunk("hi"))])
+
+    with pytest.raises(TypeError, match="Context class itself"):
+        say.spec
+
+
 def test_a_policy_applies_to_its_own_thread_only():
     def student(visible):
         return [ComputedModelOutputThunk(ModelOutputThunk("turn"))]
