@@ -48,6 +48,7 @@ hf = [
     "transformers>5.5.0,<6.0.0", # 5.5.0 broke granite 4.0
     "trl==0.19.1",
     "huggingface-hub>=0.33.4",
+    "jsonschema>=4.22",
 ]
 
 

@@ -257,7 +257,7 @@ class Backend(abc.ABC):
             actions: list of actions to generate responses for. Each action is separate.
             ctx: context passed to generation. Currently not used in generate_from_raw
             format: A response format to used for structured outputs / constrained decoding. Note: some backends do not support this parameter. They will log warnings and continue to generate.
-            model_options: Any model options to upsert into the defaults for this call.
+            model_options: Any model options to upsert into the defaults for this call. Set `ModelOption.MAX_NEW_TOKENS` here: without it, some completion endpoints stop early (vLLM's default is 16 tokens), which truncates `format` output.
             tool_calls: Always set to false unless supported by backend.
 
         Returns:
