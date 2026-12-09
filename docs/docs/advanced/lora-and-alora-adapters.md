@@ -94,6 +94,63 @@ The default invocation prompt is `<|start_of_role|>check_requirement<|end_of_rol
 Provide `--promptfile` only if your adapter needs a different prompt format. The file
 must contain `{"invocation_prompt": "..."}`.
 
+## How training maps to `io.yaml`
+
+Whatever you train with has to be reproduced at inference time, because an aLoRA only
+activates once its invocation token sequence appears in the prompt (see
+[aLoRA activation is not guaranteed by loading](#alora-activation-is-not-guaranteed-by-loading)).
+The `io.yaml` you pass to `m alora upload --intrinsic --io-yaml` is how a custom adapter
+describes that to Mellea:
+
+| Training-time choice | `io.yaml` counterpart |
+| -------------------- | --------------------- |
+| Shape of the `label` (for example, a JSON document) | `response_format`: a JSON Schema for the same shape. |
+| Invocation prompt | `instruction`: when present, the rewriter appends it as a final user message. It must produce the invocation token sequence the adapter was trained with. |
+| Generation settings (for example, a longer answer than a score) | `parameters`, such as `max_completion_tokens`. |
+| Base model the adapter was trained on | `model`: a model name, or `null` to use whatever the request carries. |
+| Where the invocation prompt must appear | `invocation_text` (optional): a marker string. When set, the rewriter checks that it occurs exactly once across the final messages and raises otherwise, which catches a duplicated or missing invocation prompt before generation. |
+
+`m alora train` only learns from the `item` and `label` fields of your training data, so
+the rows above are the `io.yaml` keys that correspond to a training choice. `io.yaml` has
+other keys, such as `transformations` (post-processing of the output), `system_prompt`,
+`sentence_boundaries` and `docs_as_message` (input formatting). They shape how requests
+and responses are handled, not what the adapter learned, and they only need to agree with
+training if you trained on an input layout that uses them. `model`, `response_format`
+and `transformations` must be present in every `io.yaml`; set `transformations: null` if
+you do not post-process the output.
+
+The invocation prompt you trained with reaches the model at inference time only through
+`instruction`. Mellea does not add it for you, and neither does the chat template. If
+`instruction` is omitted, nothing is appended and the invocation sequence is absent from
+the prompt, so the aLoRA never activates. On `LocalHFBackend`, Mellea raises
+`AloraActivationError` rather than silently running the base model; other deployments
+are not covered by that check (see the section linked above).
+
+Activation needs the invocation sequence to appear, so `instruction` must contain it. The
+adapter was also trained on a specific prompt layout, so `instruction` should reproduce
+that layout. The default invocation prompt of `m alora train`,
+`<|start_of_role|>check_requirement<|end_of_role|>`, and the `<|end_of_text|>` below are
+Granite chat-template special tokens. An adapter trained with `--promptfile`, or a
+published one, has its own invocation text, so use the one yours was trained with.
+
+For the default training layout, where each row is turned into the item text, then
+`Requirement: <|end_of_text|>`, then the invocation prompt:
+
+```yaml
+instruction: |-
+  {item}
+  Requirement: <|end_of_text|>
+  <|start_of_role|>check_requirement<|end_of_role|>
+```
+
+`{item}` is a placeholder that Mellea fills from the keyword arguments passed to the
+`Intrinsic` (`intrinsic_kwargs`).
+
+The [published `requirement-check` aLoRA](https://huggingface.co/ibm-granite/granitelib-core-r1.0/blob/main/requirement-check/granite-4.1-3b/alora/io.yaml)
+follows the same rule with a different, plain-text invocation sequence: its
+`instruction` begins `<requirements> {requirement}`, followed by the task description
+it was trained with.
+
 ## Upload to Hugging Face
 
 ```bash
