@@ -24,6 +24,18 @@ tags:
 {% for sample in samples %}
 - {{ sample.output }}
 {% endfor %}
+{% if intrinsic_layout and response_schema_json %}
+## Output Contract
+
+The selected `{{ adapter_type }}` variant declares this JSON Schema in `io.yaml`:
+
+```json
+{{ response_schema_json }}
+```
+
+The usage functions below return validated JSON objects. If the schema allows
+a non-object response, the value is returned under the `output` key.
+{% endif %}
 
 ## How to Use
 
@@ -41,16 +53,28 @@ component that can be used with any compatible backend.
 > `--intrinsic`) pushes weights to the repo root instead, and this code will
 > fail with `ValueError: Intrinsic '{{ intrinsic_name }}' ... not found`.
 
-Make sure you have Mellea installed (`uv pip install mellea`), then use the code below to
+Make sure you have Mellea installed (`uv pip install 'mellea[hf]'`), then use the code below to
 integrate this intrinsic into your application.
 
 ```python
+{% if response_schema_json %}
+import json
+
+from jsonschema.validators import validator_for
+from referencing import Registry
+
+{% endif %}
 import mellea.stdlib.functional as mfuncs
 from mellea.core import Context
 from mellea.backends import Backend
 from mellea.stdlib.components.simple import SimpleComponent
 from mellea.backends.adapters import AdapterMixin
-from mellea.backends.adapters import Adapter, Identity, LocalFileBinding, get_io_contract
+from mellea.backends.adapters import Adapter, Identity, LocalFileBinding
+{% if response_schema_json %}
+from mellea.backends.adapters import IOContract
+{% else %}
+from mellea.backends.adapters import get_io_contract
+{% endif %}
 from mellea.backends.adapters.catalog import AdapterType
 from mellea.stdlib.components.intrinsic import Intrinsic
 
@@ -58,6 +82,20 @@ from mellea.stdlib.components.intrinsic import Intrinsic
 _INTRINSIC_MODEL_ID = "{{ userid }}/{{ intrinsic_name }}"
 _INTRINSIC_ADAPTER_NAME = "{{ intrinsic_name }}"
 _INTRINSIC_QUALIFIED_NAME = f"{_INTRINSIC_ADAPTER_NAME}_{AdapterType.{{ adapter_type | upper }}.value}"
+{% if response_schema_json %}
+_RESPONSE_SCHEMA = json.loads({{ response_schema_literal }})
+
+
+class _OutputContract(IOContract):
+    def build_prompt(self, **kwargs):
+        raise NotImplementedError("The intrinsic rewriter builds the prompt from io.yaml.")
+
+    def parse(self, raw):
+        value = json.loads(raw)
+        # Do not fetch remote references from a model-supplied schema.
+        validator_for(_RESPONSE_SCHEMA)(_RESPONSE_SCHEMA, registry=Registry()).validate(value)
+        return value if isinstance(value, dict) else {"output": value}
+{% endif %}
 
 
 def _{{ intrinsic_name }}_adapter() -> Adapter:
@@ -66,7 +104,11 @@ def _{{ intrinsic_name }}_adapter() -> Adapter:
     dedicated shim class."""
     return Adapter(
         identity=Identity(name=_INTRINSIC_ADAPTER_NAME, adapter_type="{{ adapter_type }}"),
+{% if response_schema_json %}
+        io_contract=_OutputContract(),
+{% else %}
         io_contract=get_io_contract(_INTRINSIC_ADAPTER_NAME),
+{% endif %}
         weights=LocalFileBinding(
             name=_INTRINSIC_ADAPTER_NAME,
             adapter_type=AdapterType.{{ adapter_type | upper }},
@@ -100,7 +142,11 @@ async def async_{{ intrinsic_name }}({{ arglist }}, ctx: Context, backend: Backe
         backend.add_adapter(_{{ intrinsic_name }}_adapter())
     action = {{ intrinsic_name_camelcase }}Intrinsic({{ arglist_without_type_annotations }})
     mot, ctx = await backend.generate_from_context(action, ctx)
+{% if response_schema_json %}
+    return backend.resolve_adapter(_INTRINSIC_ADAPTER_NAME).io_contract.parse(await mot.avalue()), ctx
+{% else %}
     return mot, ctx
+{% endif %}
 
 
 def {{ intrinsic_name }}({{ arglist }}, ctx: Context, backend: Backend | AdapterMixin):
@@ -108,14 +154,25 @@ def {{ intrinsic_name }}({{ arglist }}, ctx: Context, backend: Backend | Adapter
     if _INTRINSIC_QUALIFIED_NAME not in backend.list_adapters():
         backend.add_adapter(_{{ intrinsic_name }}_adapter())
     action = {{ intrinsic_name_camelcase }}Intrinsic({{ arglist_without_type_annotations }})
+{% if response_schema_json %}
+    mot, ctx = mfuncs.act(action, ctx, backend)
+    if mot.value is None:
+        raise ValueError("Adapter returned no text.")
+    return backend.resolve_adapter(_INTRINSIC_ADAPTER_NAME).io_contract.parse(mot.value), ctx
+{% else %}
     return mfuncs.act(action, ctx, backend)
+{% endif %}
 
 if __name__ == "__main__":
     from mellea.backends.huggingface import LocalHFBackend
     from mellea.stdlib.context import ChatContext
     backend = LocalHFBackend({{ base_model_literal }})
     result, ctx = {{ intrinsic_name }}({{ example_call_kwargs }}, ctx=ChatContext(), backend=backend)
+{% if response_schema_json %}
+    print(result)
+{% else %}
     print(result.value)
+{% endif %}
 ```
 {% else %}
 This repository uses the **flat** adapter layout: the trained weights are stored

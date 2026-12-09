@@ -167,6 +167,7 @@ def test_warns_when_pydantic_model_parameter_is_trimmed(backend, caplog):
     """A Pydantic-model parameter loses `properties`/`required`; the warning names it."""
     import logging
 
+    backend._client = ollama.Client("http://localhost:11434")
     tools = _booking_tools()
     with caplog.at_level(logging.WARNING):
         backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
@@ -234,6 +235,72 @@ def test_trim_warning_stops_once_client_keeps_the_keywords(
         backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
 
     assert _trim_warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("base_url", "env_host", "expected"),
+    [
+        (None, None, "http://127.0.0.1:11434/v1"),
+        (None, "http://gpu-box:11434", "http://gpu-box:11434/v1"),
+        ("gpu-box:11434", None, "http://gpu-box:11434/v1"),
+        ("example.com", None, "http://example.com:11434/v1"),
+        (":56789", None, "http://127.0.0.1:56789/v1"),
+        ("example.com/path", None, "http://example.com:11434/path/v1"),
+        ("http://example.com:11434", None, "http://example.com:11434/v1"),
+        ("http://example.com:11434/", None, "http://example.com:11434/v1"),
+        ("[::1]:11434", None, "http://[::1]:11434/v1"),
+        ("https://gpu-box:11434", None, "https://gpu-box:11434/v1"),
+    ],
+)
+def test_trim_warning_points_at_the_host_the_client_resolved(
+    backend, caplog, monkeypatch, base_url, env_host, expected
+):
+    """The suggested URL is the one the `ollama` client resolved, not the raw `base_url`."""
+    import logging
+
+    if env_host is None:
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    else:
+        monkeypatch.setenv("OLLAMA_HOST", env_host)
+    # Constructing the real backend would hit the server check; building the client
+    # does not connect, so swap in a client resolved from the same inputs.
+    backend._client = ollama.Client(base_url)
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+
+    (msg,) = _trim_warnings(caplog)
+    assert f"base_url='{expected}'" in msg
+
+
+async def test_chat_generation_warns_when_tool_schema_is_trimmed(backend, caplog):
+    """`generate_from_chat_context` logs the trim warning for a tool the client trims."""
+    import logging
+    from unittest.mock import PropertyMock
+
+    from mellea.stdlib.components import Message
+
+    tools = _booking_tools()
+    mock_async = MagicMock()
+    mock_async.chat = MagicMock(return_value=MagicMock())
+    with (
+        patch.object(
+            type(backend),
+            "_async_client",
+            new_callable=PropertyMock,
+            return_value=mock_async,
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        await backend.generate_from_chat_context(
+            Message("user", "Book a room for Ada."),
+            SimpleContext(),
+            model_options={ModelOption.TOOLS: [tools["book"]]},
+            tool_calls=True,
+        )
+
+    (msg,) = _trim_warnings(caplog)
+    assert "Tool 'book'" in msg
 
 
 # --- _to_ollama_tool_calls ---

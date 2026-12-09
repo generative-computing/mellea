@@ -790,6 +790,12 @@ class LiteLLMBackend(FormatterBackend):
         # We don't do anything fancy for model_opts with generate from raw; litellm has too many potential options depending on provider.
         model_opts = self._simplify_and_merge(model_options)
         model_specific_options = self._make_backend_specific_and_remove(model_opts)
+        # The text completion API takes `max_tokens`; `max_completion_tokens` is
+        # chat-only and fails or is dropped here, depending on the provider.
+        if "max_completion_tokens" in model_specific_options:
+            model_specific_options["max_tokens"] = model_specific_options.pop(
+                "max_completion_tokens"
+            )
 
         if self._has_potential_event_loop_errors():
             MelleaLogger.get_logger().warning(

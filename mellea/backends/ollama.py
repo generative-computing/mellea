@@ -721,6 +721,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
             ollama.Tool.Function.Parameters.Property.model_fields
         )
         for name, tool in tools.items():
+            # Keyed by tool name only, on purpose. A later tool with the same name but a
+            # different schema does not warn again. One warning per name is enough in practice.
             warn_key = f"ollama_tool_schema_trimmed:{name}"
             if warn_key in self._warned_about:
                 continue
@@ -734,10 +736,20 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 continue
             self._warned_about.add(warn_key)
             details = "; ".join(f"`{p}` loses {k}" for p, k in trimmed.items())
+            # The client has already resolved `base_url`/`OLLAMA_HOST` into a full URL;
+            # httpx keeps a trailing slash when the URL has a path, hence the rstrip.
+            # `_client` is private to `ollama.Client`; fall back to the configured URL if it goes away.
+            inner = getattr(self._client, "_client", None)
+            base_url = (
+                getattr(inner, "base_url", None)
+                or self._base_url
+                or "http://127.0.0.1:11434"
+            )
+            v1_url = f"{str(base_url).rstrip('/')}/v1"
             MelleaLogger.get_logger().warning(
                 f"Tool '{name}': the `ollama` client drops parts of these parameter schemas "
                 f"before the request is sent ({details}), so the model may not see their "
-                "fields. Use `OpenAIBackend(base_url='http://localhost:11434/v1', "
+                f"fields. Use `OpenAIBackend(base_url='{v1_url}', "
                 "api_key='ollama')` for tools with Pydantic-model or `Model | None` "
                 "parameters."
             )
