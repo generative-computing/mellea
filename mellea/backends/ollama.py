@@ -738,7 +738,14 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
             details = "; ".join(f"`{p}` loses {k}" for p, k in trimmed.items())
             # The client has already resolved `base_url`/`OLLAMA_HOST` into a full URL;
             # httpx keeps a trailing slash when the URL has a path, hence the rstrip.
-            v1_url = f"{str(self._client._client.base_url).rstrip('/')}/v1"
+            # `_client` is private to `ollama.Client`; fall back to the configured URL if it goes away.
+            inner = getattr(self._client, "_client", None)
+            base_url = (
+                getattr(inner, "base_url", None)
+                or self._base_url
+                or "http://127.0.0.1:11434"
+            )
+            v1_url = f"{str(base_url).rstrip('/')}/v1"
             MelleaLogger.get_logger().warning(
                 f"Tool '{name}': the `ollama` client drops parts of these parameter schemas "
                 f"before the request is sent ({details}), so the model may not see their "
