@@ -43,6 +43,7 @@ from ..helpers import (
     extract_model_tool_requests,
     get_current_event_loop,
     has_user_content,
+    is_vllm_server_with_structured_output,
     message_to_openai_message,
     prefetch_audio_urls,
     send_to_queue,
@@ -121,6 +122,8 @@ class LiteLLMBackend(FormatterBackend):
         self._base_url = (
             base_url if base_url is not None else "http://localhost:11434/v1"
         )
+        # Per-api_base cache of the vLLM version probe for raw structured output.
+        self._raw_structured_outputs: dict[str, bool] = {}
 
         # A mapping of common options for this backend mapped to their Mellea ModelOptions equivalent.
         # These are usually values that must be extracted before hand or that are common among backend providers.
@@ -744,6 +747,26 @@ class LiteLLMBackend(FormatterBackend):
             MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
         return tools
 
+    async def _raw_uses_structured_outputs(self, api_base: str | None) -> bool:
+        """Return whether `api_base` is a vLLM server that reads `structured_outputs`.
+
+        Probes the server's `/version` endpoint once per `api_base` and caches the
+        result. Without an explicit `api_base` there is no server to probe.
+
+        Args:
+            api_base: The endpoint the raw completion request will be sent to.
+
+        Returns:
+            True for vLLM >= 0.12, False otherwise.
+        """
+        if api_base is None:
+            return False
+        if api_base not in self._raw_structured_outputs:
+            self._raw_structured_outputs[api_base] = await asyncio.to_thread(
+                is_vllm_server_with_structured_output, api_base, {}
+            )
+        return self._raw_structured_outputs[api_base]
+
     async def _generate_from_raw(
         self,
         actions: Sequence[Component[C] | CBlock],
@@ -763,7 +786,8 @@ class LiteLLMBackend(FormatterBackend):
             actions (Sequence[Component[C] | CBlock]): Actions to generate completions for.
             ctx (Context): The current generation context.
             format (type[BaseModelSubclass] | None): Optional Pydantic model for
-                structured output; passed as `guided_json` in the request body.
+                structured output; sent as `structured_outputs` to vLLM >= 0.12
+                and as `guided_json` otherwise.
             model_options (dict | None): Per-call model options.
             tool_calls (bool): Ignored; tool calling is not supported on this endpoint.
 
@@ -773,15 +797,6 @@ class LiteLLMBackend(FormatterBackend):
                 `usage` is the whole-batch token-usage dict or `None`.
         """
         await self.do_generate_walks(list(actions))
-        extra_body = {}
-        if format is not None:
-            MelleaLogger.get_logger().warning(
-                "The official OpenAI completion api does not accept response format / structured decoding; "
-                "it will be passed as an extra arg."
-            )
-
-            # Some versions (like vllm's version) of the OpenAI API support structured decoding for completions requests.
-            extra_body["guided_json"] = format.model_json_schema()  # type: ignore
         if tool_calls:
             MelleaLogger.get_logger().warning(
                 "The completion endpoint does not support tool calling."
@@ -804,13 +819,34 @@ class LiteLLMBackend(FormatterBackend):
 
         prompts = [self.formatter.print(action) for action in actions]
 
-        user_api_base_raw = model_specific_options.pop("api_base", None)
+        api_base = model_specific_options.pop("api_base", None) or (
+            self._base_url if self._explicit_base_url else None
+        )
+
+        # Same precedence as the chat path: construction default < schema < caller.
+        extra_body = ModelOption.merge_extra_body({}, self._default_extra_body)
+        if format is not None:
+            MelleaLogger.get_logger().warning(
+                "The official OpenAI completion api does not accept response format / structured decoding; "
+                "it will be passed as an extra arg."
+            )
+            # vLLM >= 0.12 reads `structured_outputs`; older vLLM reads `guided_json`.
+            schema = format.model_json_schema()  # type: ignore
+            if await self._raw_uses_structured_outputs(api_base):
+                extra_body["structured_outputs"] = {"json": schema}
+            else:
+                extra_body["guided_json"] = schema
+
+        user_extra_body = model_specific_options.pop("extra_body", None)
+        if user_extra_body is not None:
+            extra_body = ModelOption.merge_extra_body(extra_body, user_extra_body)
+        if extra_body:
+            model_specific_options["extra_body"] = extra_body
 
         completion_response = await litellm.atext_completion(
             model=self._model_id,
             prompt=prompts,
-            api_base=user_api_base_raw
-            or (self._base_url if self._explicit_base_url else None),
+            api_base=api_base,
             **model_specific_options,
         )
 
