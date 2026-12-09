@@ -38,7 +38,7 @@ def _make_mcp_tool(name: str, description: str = "", schema: dict | None = None)
     return SimpleNamespace(
         name=name,
         description=description,
-        inputSchema=schema or {"type": "object", "properties": {}},
+        input_schema=schema or {"type": "object", "properties": {}},
     )
 
 
@@ -61,7 +61,7 @@ def _mock_open_session(session):
 
 
 def _call_result(*blocks, is_error=False):
-    return CallToolResult(content=list(blocks), isError=is_error)
+    return CallToolResult(content=list(blocks), is_error=is_error)
 
 
 class TestAsMelleaTool:
@@ -203,7 +203,7 @@ class TestSyncWrapper:
     @pytest.mark.asyncio
     async def test_image_content_returns_binary_descriptor(self, connection):
         call_result = _call_result(
-            ImageContent(type="image", data="abc123", mimeType="image/png")
+            ImageContent(type="image", data="abc123", mime_type="image/png")
         )
         session = _make_session(_make_mcp_tool("my_tool"))
         session.call_tool = AsyncMock(return_value=call_result)
@@ -220,7 +220,7 @@ class TestSyncWrapper:
     @pytest.mark.asyncio
     async def test_blob_resource_returns_binary_descriptor(self, connection):
         resource = BlobResourceContents(
-            uri="file://data.pdf", blob="abc123", mimeType="application/pdf"
+            uri="file://data.pdf", blob="abc123", mime_type="application/pdf"
         )
         call_result = _call_result(EmbeddedResource(type="resource", resource=resource))
         session = _make_session(_make_mcp_tool("my_tool"))
@@ -238,7 +238,7 @@ class TestSyncWrapper:
     @pytest.mark.asyncio
     async def test_audio_content_returns_binary_descriptor(self, connection):
         call_result = _call_result(
-            AudioContent(type="audio", data="abc123", mimeType="audio/mpeg")
+            AudioContent(type="audio", data="abc123", mime_type="audio/mpeg")
         )
         session = _make_session(_make_mcp_tool("my_tool"))
         session.call_tool = AsyncMock(return_value=call_result)
@@ -359,7 +359,7 @@ class TestDiscoverMcpTools:
 
     @pytest.mark.asyncio
     async def test_none_input_schema_becomes_empty_dict(self, connection):
-        tool = SimpleNamespace(name="x", description="", inputSchema=None)
+        tool = SimpleNamespace(name="x", description="", input_schema=None)
         session = AsyncMock()
         session.list_tools = AsyncMock(return_value=SimpleNamespace(tools=[tool]))
         with _mock_open_session(session):
