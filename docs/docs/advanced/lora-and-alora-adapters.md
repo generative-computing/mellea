@@ -126,15 +126,18 @@ the prompt, so the aLoRA never activates. On `LocalHFBackend`, Mellea raises
 `AloraActivationError` rather than silently running the base model; other deployments
 are not covered by that check (see the section linked above).
 
-Activation needs the invocation sequence to appear, so `instruction` must contain it. The
-adapter was also trained on a specific prompt layout, so `instruction` should reproduce
-that layout. The default invocation prompt of `m alora train`,
+Activation needs the invocation sequence to appear, so `instruction` must contain it.
+`instruction` cannot reproduce the training prompt exactly, though: `m alora train`
+trains on raw text with the label directly after the invocation prompt, while the
+rewriter sends `instruction` as a user message, so the chat template wraps it in a user
+turn and adds the assistant header after it. Keep the text around the invocation prompt
+as close to training as you can. The default invocation prompt of `m alora train`,
 `<|start_of_role|>check_requirement<|end_of_role|>`, and the `<|end_of_text|>` below are
 Granite chat-template special tokens. An adapter trained with `--promptfile`, or a
 published one, has its own invocation text, so use the one yours was trained with.
 
-For the default training layout, where each row is turned into the item text, then
-`Requirement: <|end_of_text|>`, then the invocation prompt:
+Training rows are the item text, then `Requirement: <|end_of_text|>`, then the
+invocation prompt. An `instruction` that stays close to that:
 
 ```yaml
 instruction: |-
@@ -143,8 +146,10 @@ instruction: |-
   <|start_of_role|>check_requirement<|end_of_role|>
 ```
 
-`{item}` is a placeholder that Mellea fills from the keyword arguments passed to the
-`Intrinsic` (`intrinsic_kwargs`).
+`{item}` is a placeholder that Mellea fills from the `Intrinsic`'s `intrinsic_kwargs`,
+for example `Intrinsic("my-adapter", intrinsic_kwargs={"item": text})`. Without an
+`item` keyword argument the rewriter raises `ValueError`. If the same text is also the
+last message in the context, it appears in the prompt twice.
 
 The [published `requirement-check` aLoRA](https://huggingface.co/ibm-granite/granitelib-core-r1.0/blob/main/requirement-check/granite-4.1-3b/alora/io.yaml)
 follows the same rule with a different, plain-text invocation sequence: its
