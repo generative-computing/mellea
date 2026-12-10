@@ -129,16 +129,17 @@ class TestHeaderTriggeredAdapter:
 
 _TEMPLATE_BODY = """{%- set adapter_map = ENTRY_MAP -%}
 {%- set e = adapter_map.get(adapter_name) if adapter_name is defined else none -%}
-{%- set ns = namespace(body='') -%}
+{%- set ns = namespace(body='', placed=false) -%}
 {%- if e and e.type == 'lora' -%}{%- set ns.body = e.token -%}{%- endif -%}
 {%- for m in messages -%}
 {%- set content = m.content -%}
 {%- if e and e.type == 'alora' and e.get('invocation_site') != 'role_header' and loop.last -%}
 {%- set parts = content.rsplit(e.invocation_text, 1) -%}
-{%- if parts | length > 1 -%}{%- set content = parts[0] ~ e.token ~ e.invocation_text[e.invocation_drop_chars:] ~ parts[1] -%}{%- endif -%}
+{%- if parts | length > 1 -%}{%- set content = parts[0] ~ e.token ~ e.invocation_text[e.invocation_drop_chars:] ~ parts[1] -%}{%- set ns.placed = true -%}{%- endif -%}
 {%- endif -%}
 {%- set ns.body = ns.body ~ '<|start_of_role|>' ~ m.role ~ '<|end_of_role|>' ~ content ~ '<|end_of_text|>' -%}
 {%- endfor -%}
+{%- if e and e.type == 'alora' and e.get('invocation_site') != 'role_header' and not ns.placed -%}{%- set ns.body = ns.body ~ e.token -%}{%- endif -%}
 {%- if add_generation_prompt -%}
 {%- set ns.body = ns.body ~ '<|start_of_role|>assistant<|end_of_role|>' -%}
 {%- if e and e.type == 'sr' -%}{%- set ns.body = ns.body ~ e.token -%}{%- endif -%}
@@ -150,7 +151,9 @@ _TEMPLATE_BODY = """{%- set adapter_map = ENTRY_MAP -%}
 {{- ns.body -}}"""
 """A synthetic chat template that places an adapter's control token the way Granite
 Switch's does: a LoRA at the start, an aLoRA at its invocation text (inside the last
-turn, or at a role header), a Shadow Residual after the generation prompt."""
+turn, or at a role header; when the text is missing the token lands at the very end
+of the conversation, as in the real template), a Shadow Residual after the generation
+prompt."""
 
 _USER_HEADER = "<|start_of_role|>user<|end_of_role|>"
 _ASSISTANT_HEADER = "<|start_of_role|>assistant<|end_of_role|>"
@@ -184,7 +187,7 @@ _ACTIVATIONS = {
     "start": (
         dict(_HEADER_SPEC, activation="start"),
         _LORA,
-        [None, _alora("### OTHER"), _LORA.replace("decision", "x")],
+        [None, _LORA.replace("decision", "x")],
     ),
     "user_header": (
         _HEADER_SPEC,
@@ -192,7 +195,6 @@ _ACTIVATIONS = {
         [
             None,
             _alora("<|start_of_role|>tool<|end_of_role|>", site="role_header", drop=17),
-            _alora(_USER_HEADER, drop=17),
             _alora(_USER_HEADER, site="role_header", drop=17).replace("decision", "x"),
         ],
     ),
@@ -248,36 +250,114 @@ class TestActivationIsProbed:
             _discover_embedded_adapters(str(tmp_path))
         assert any("not inside" in w for w in _warnings(caplog))
 
-    @pytest.mark.parametrize(
-        "template",
-        [
-            "{%- set adapter_map = { -%} {% if %}",
-            "{{ messages[0].nope.deeper }}",
-            "{{ raise_exception('unsupported') }}",
-        ],
-    )
-    def test_unrenderable_template_falls_back_to_the_entry_and_says_so(
-        self, tmp_path, caplog, template
-    ):
-        _model_dir(tmp_path, specs={"decision": _HEADER_SPEC}, template=template)
-        with caplog.at_level(logging.WARNING):
-            _discover_embedded_adapters(str(tmp_path))
-        text = " ".join(_warnings(caplog))
-        assert "adapter_map" in text or "Could not parse" in text
-
-    def test_unrenderable_template_with_a_good_entry_still_warns_once_about_rendering(
-        self, tmp_path, caplog
-    ):
-        template = (
-            "{%- set adapter_map = {'decision': "
-            + _alora(_USER_HEADER, site="role_header", drop=17)
-            + "} -%}{{ raise_exception('unsupported') }}"
+    def test_wrong_marker_that_lands_last_is_caught(self, tmp_path, caplog):
+        # With the wrong text the real template appends the token at the very end
+        # of the conversation: one token, but outside the question turn.
+        _model_dir(
+            tmp_path,
+            specs={"decision": _REFERENCE["specs"]["marker"]},
+            template=_template(_alora("### OTHER")),
         )
-        _model_dir(tmp_path, specs={"decision": _HEADER_SPEC}, template=template)
         with caplog.at_level(logging.WARNING):
             _discover_embedded_adapters(str(tmp_path))
-        warned = _warnings(caplog)
+        assert any("not inside" in w for w in _warnings(caplog))
+
+    def test_templates_using_break_and_generation_render(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            specs={"decision": _HEADER_SPEC},
+            template=(
+                "{% for i in range(3) %}{% if i == 1 %}{% break %}{% endif %}"
+                "{% endfor %}{% generation %}{% endgeneration %}"
+                + _template(_ACTIVATIONS["user_header"][1])
+            ),
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert _warnings(caplog) == []
+
+    def test_hostile_template_is_bounded(self, tmp_path, caplog, monkeypatch):
+        from mellea.backends.adapters import adapter as adapter_module
+
+        monkeypatch.setattr(adapter_module, "_TEMPLATE_PROBE_TIMEOUT_S", 1.0)
+        _model_dir(
+            tmp_path,
+            specs={"decision": _HEADER_SPEC},
+            template="{% for a in range(100000) %}{% for b in range(100000) %}"
+            "{% endfor %}{% endfor %}",
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert any("longer than 1 seconds" in w for w in _warnings(caplog))
+
+    def test_oversized_render_is_refused(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            specs={"decision": _HEADER_SPEC},
+            template="{% for a in range(100000) %}{{ 'x' * 1000 }}{% endfor %}",
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert any("exceeds" in w for w in _warnings(caplog))
+
+
+_FALLBACK_ENTRY = "{'decision': %s}"
+
+
+class TestUnrenderableTemplateFallback:
+    """When the template cannot be rendered, its adapter_map entry is judged."""
+
+    @staticmethod
+    def _template(entry: str | None) -> str:
+        entry_map = "{}" if entry is None else _FALLBACK_ENTRY % entry
+        return (
+            "{%- set adapter_map = " + entry_map + " -%}"
+            "{{ raise_exception('unsupported') }}"
+        )
+
+    def _warn(self, tmp_path, caplog, spec, entry) -> list[str]:
+        _model_dir(tmp_path, specs={"decision": spec}, template=self._template(entry))
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        return _warnings(caplog)
+
+    def test_good_entry_warns_only_that_it_could_not_render(self, tmp_path, caplog):
+        warned = self._warn(
+            tmp_path, caplog, _HEADER_SPEC, _alora(_USER_HEADER, site="role_header")
+        )
         assert len(warned) == 1 and "Could not render" in warned[0]
+
+    def test_missing_entry_is_reported(self, tmp_path, caplog):
+        warned = self._warn(tmp_path, caplog, _HEADER_SPEC, None)
+        assert any("has no 'decision' entry" in w for w in warned)
+
+    def test_token_differing_from_the_index_is_reported(self, tmp_path, caplog):
+        warned = self._warn(
+            tmp_path, caplog, _HEADER_SPEC, _LORA.replace("decision", "x")
+        )
+        assert any("names control token" in w for w in warned)
+
+    def test_marker_differing_from_the_spec_is_reported(self, tmp_path, caplog):
+        warned = self._warn(
+            tmp_path, caplog, _REFERENCE["specs"]["marker"], _alora("### OTHER")
+        )
+        assert any("spec's marker" in w for w in warned)
+
+    def test_matching_marker_is_not_reported(self, tmp_path, caplog):
+        warned = self._warn(
+            tmp_path, caplog, _REFERENCE["specs"]["marker"], _alora("### SYNTH")
+        )
+        assert len(warned) == 1 and "Could not render" in warned[0]
+
+    def test_unparsable_template_is_reported(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            specs={"decision": _HEADER_SPEC},
+            template="{%- set adapter_map = { -%} {% if %}",
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert any("Could not parse" in w for w in _warnings(caplog))
 
 
 class TestMarkerSpec:
