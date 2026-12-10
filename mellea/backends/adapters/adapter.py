@@ -262,12 +262,24 @@ def _validate_merged_decider_config(config: dict) -> str | None:
     return None
 
 
+_ROLE_HEADER_INVOCATION_TEXT = "<|start_of_role|>user<|end_of_role|>"
+"""Invocation text of a decision adapter the chat template activates from the user
+turn header (a `decision_specs` entry with `activation: generation` and no marker)."""
+
+_ROLE_HEADER_SITE = "role_header"
+"""`invocation_site` of that adapter's `adapter_map` entry in the chat template."""
+
+_CARRIED_FALLBACK_LOGGED: set[tuple[str, str]] = set()
+"""`(source, revision)` pairs whose fall back to the carried decider config is logged."""
+
+
 def _check_decision_template_invocation(
     source: str,
     *,
     revision: str = "main",
     cache_dir: str | None = None,
     merged_invocation_text: str | None,
+    required_site: str | None = None,
 ) -> None:
     """Log a WARNING when the checkpoint's chat template disagrees with the merged config.
 
@@ -283,8 +295,12 @@ def _check_decision_template_invocation(
         source: Local model directory or Hub repo ID, as passed to discovery.
         revision: Git revision (only used for Hub lookups).
         cache_dir: Cache directory (only used for Hub lookups).
-        merged_invocation_text: The `invocation_text` from the merged decider
-            config, or None when the merged config does not carry one.
+        merged_invocation_text: The `invocation_text` the template must declare
+            for the decision adapter: the merged config's marker, or for a
+            header-triggered adapter the user role header. None skips the check.
+        required_site: The `invocation_site` the template's entry must declare
+            (`"role_header"` for a header-triggered adapter), or None when the
+            site is not part of the check.
     """
     logger = MelleaLogger.get_logger()
     if merged_invocation_text is None:
@@ -370,6 +386,18 @@ def _check_decision_template_invocation(
                 sorted(adapter_map),
             )
             return
+
+        template_site = decision_entry.get("invocation_site")
+        if required_site is not None and template_site != required_site:
+            logger.warning(
+                "The checkpoint's chat template does not activate the decision "
+                "adapter from the %r (its invocation_site is %r). Every "
+                "decision call will silently run on the base model. Pin the "
+                "checkpoint and mellea to the same revision, or report the "
+                "mismatch.",
+                required_site,
+                template_site,
+            )
 
         template_invocation = decision_entry.get("invocation_text")
         if template_invocation != merged_invocation_text:
@@ -596,7 +624,7 @@ def _apply_decision_spec(config: dict, spec: DecisionSpec) -> dict:
 
 def _checkpoint_decision_spec(
     source: str, *, revision: str, cache_dir: str | None
-) -> DecisionSpec | None:
+) -> tuple[DecisionSpec | None, str | None]:
     """Read the decision adapter's `decision_specs` entry from a checkpoint's config.json.
 
     Args:
@@ -605,9 +633,9 @@ def _checkpoint_decision_spec(
         cache_dir: Cache directory (only used for Hub lookups).
 
     Returns:
-        The validated spec, or `None` when the checkpoint has no `config.json` or
-        no `decision_specs` entry for the decision capability (an older
-        checkpoint, which keeps the carried decider config).
+        `(spec, None)`, or `(None, reason)` when the checkpoint has no
+        `config.json` or no `decision_specs` entry for the decision capability
+        (an older checkpoint, which keeps the carried decider config).
 
     Raises:
         ValueError: When the entry is present but not a valid spec.
@@ -615,7 +643,7 @@ def _checkpoint_decision_spec(
     if pathlib.Path(source).is_dir():
         path = pathlib.Path(source) / "config.json"
         if not path.is_file():
-            return None
+            return None, "the checkpoint has no config.json"
     else:
         import huggingface_hub
         from huggingface_hub.errors import EntryNotFoundError
@@ -630,14 +658,19 @@ def _checkpoint_decision_spec(
                 )
             )
         except EntryNotFoundError:
-            return None
+            return None, "the checkpoint has no config.json"
     with open(path, encoding="utf-8") as f:
         checkpoint_config = json.load(f)
     specs = checkpoint_config.get("decision_specs") or {}
+    if not specs:
+        return None, "its config.json has no decision_specs"
     if DECISION_CAPABILITY not in specs:
-        return None
+        return None, (
+            f"its config.json has no decision_specs entry for "
+            f"{DECISION_CAPABILITY!r} (it has {sorted(specs)})"
+        )
     try:
-        return DecisionSpec.model_validate(specs[DECISION_CAPABILITY])
+        return DecisionSpec.model_validate(specs[DECISION_CAPABILITY]), None
     except ValueError as e:
         raise ValueError(
             f"decision_specs[{DECISION_CAPABILITY!r}] in the config.json of "
@@ -1100,9 +1133,12 @@ def _discover_embedded_adapters(
 
     A checkpoint whose `config.json` carries `decision_specs` for the decision
     capability replaces the carried config: the prompt is built from the spec
-    (see `_apply_decision_spec`), and a spec with no invocation marker (an
-    adapter the chat template activates from the role header) has no marker to
-    check, so no template warning applies.
+    (see `_apply_decision_spec`). A spec with no invocation marker (an adapter
+    the chat template activates from the role header) has no marker text in the
+    prompt, so there is nothing to count; instead the template's `adapter_map`
+    entry must declare the role-header site, invocation text and control token,
+    and a WARNING is logged when it does not. A checkpoint without a spec logs
+    once, at INFO, that the carried config is used and why.
 
     The raw parsed `io.yaml` config is returned alongside each adapter because
     a composed `Adapter` has no field for it and it cannot be cheaply
@@ -1130,16 +1166,30 @@ def _discover_embedded_adapters(
     results: list[tuple[_AdapterCore, dict]] = []
     skip_reasons: dict[str, str] = {}
     merged_invocation_text: str | None = None
+    required_site: str | None = None
     decision_spec: DecisionSpec | None = None
     if any(a.identity.name == DECISION_CAPABILITY for a, _ in discovered):
-        decision_spec = _checkpoint_decision_spec(
+        decision_spec, fallback_reason = _checkpoint_decision_spec(
             source, revision=revision, cache_dir=cache_dir
         )
+        if decision_spec is None and (source, revision) not in _CARRIED_FALLBACK_LOGGED:
+            _CARRIED_FALLBACK_LOGGED.add((source, revision))
+            MelleaLogger.get_logger().info(
+                "Using mellea's carried decider config for the decision adapter "
+                "of %r: %s.",
+                source,
+                fallback_reason,
+            )
     for adapter, config in discovered:
         if adapter.identity.name == DECISION_CAPABILITY and decision_spec is not None:
             results.append((adapter, _apply_decision_spec(config, decision_spec)))
-            marker = decision_spec.invocation_marker
-            merged_invocation_text = marker or None
+            if decision_spec.invocation_marker:
+                merged_invocation_text = decision_spec.invocation_marker
+            elif decision_spec.activation == "generation":
+                # No marker text: the chat template must activate the adapter
+                # from the user role header, or every call reads the base model.
+                merged_invocation_text = _ROLE_HEADER_INVOCATION_TEXT
+                required_site = _ROLE_HEADER_SITE
             continue
         if adapter.identity.name == DECISION_CAPABILITY:
             # No decision_specs: the published `decision:` block, if any, is
@@ -1163,6 +1213,7 @@ def _discover_embedded_adapters(
             revision=revision,
             cache_dir=cache_dir,
             merged_invocation_text=merged_invocation_text,
+            required_site=required_site,
         )
     return results, skip_reasons
 
