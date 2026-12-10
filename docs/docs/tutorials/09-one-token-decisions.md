@@ -258,9 +258,11 @@ at 20 or more (20 is the default). If set lower, the server returns an HTTP 400 
 the decision call asks for 20 logprobs.
 
 **Invocation marker in your text.** The adapter activates at the
-string `### DECISION` in the prompt. If that string appears in your
-state, question, or option descriptions, the call raises
-`AloraActivationError`. Reword the offending text.
+string `### DECISION` in the prompt (a checkpoint may declare another
+marker, or none when the chat template activates the adapter from the turn
+header). If the marker appears in your state, question, or option
+descriptions, the call raises `AloraActivationError`. Reword the offending
+text.
 
 ## Summary
 

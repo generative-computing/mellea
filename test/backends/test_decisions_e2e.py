@@ -472,7 +472,11 @@ class TestReadoutMechanics:
     def test_finish_reason_is_length(self, backend):
         """`max_completion_tokens: 1` ends the completion at the answer token."""
         raw = decisions._decide_raw(
-            _REFERENCE_STATE, backend, "Is this urgent?", ["No / false", "Yes / true"]
+            _REFERENCE_STATE,
+            backend,
+            "Is this urgent?",
+            [("no", "No / false", None), ("yes", "Yes / true", None)],
+            "noul",
         )
         response = raw.thunk.raw.response
         finish_reasons = [c["finish_reason"] for c in response["choices"]]
