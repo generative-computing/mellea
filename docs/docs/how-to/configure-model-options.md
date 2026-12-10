@@ -210,7 +210,10 @@ enough budget to finish. The limit is detected however it is set:
 model's `generation_config`, or transformers' built-in default when
 neither is set. This differs from `ModelOption.THINKING: False`, which
 suppresses the split entirely and leaves the full output in
-`result.value`.
+`result.value` — unless the template has no thinking variable to receive it
+and the model reasons in a `<think>` block anyway (e.g. DeepSeek-R1-Distill,
+Phi-4-mini-reasoning), in which case the reasoning is still split and a
+warning is logged.
 
 ```python
 import mellea

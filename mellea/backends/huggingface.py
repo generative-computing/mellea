@@ -2639,19 +2639,17 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         # valid JSON, so no <think> tags can appear and the split is both unnecessary and
         # dangerous.
         #
-        # Known limitation, deliberately not addressed here: this gate can under-split
-        # for a model that ignores an explicit ModelOption.THINKING=False, or that always
-        # emits <think> blocks without declaring any of _CHAT_TEMPLATE_THINKING_VARS in its
-        # template. The resulting raw tags leak into mot.value and get replayed as ordinary
-        # `content` on the next turn — visible in the answer, and still read by requirement
-        # checks/judges, but not silently dropped anywhere. The alternative — splitting
-        # unconditionally — trades this for a worse failure: an over-split misfiles real
-        # answer text into mot.thinking, which gets attached as `reasoning_content` at
-        # replay time and is silently dropped from every subsequent prompt once a newer
-        # user turn exists, per Granite's own recency-based truncation (see the NOTE in
-        # mellea/backends/utils.py). Under-split stays diagnosable; over-split is invisible
-        # once replayed. Kept on the more conservative side deliberately; detecting
-        # always-thinking models without a declared var is tracked in #1800.
+        # Without a thinking var, split only when a `<think>` block is open: at the end of
+        # the prompt (e.g. DeepSeek-R1-Distill; per call, as some templates skip it after a
+        # tool output) or at the very start of the output (e.g. Phi-4-mini-reasoning). This
+        # overrides THINKING=False, which such a template cannot receive.
+        #
+        # Known limitation, kept deliberately: a model that ignores THINKING=False on a
+        # template declaring a thinking var is under-split. Its raw tags stay in mot.value,
+        # visible and read by requirement checks/judges, and replay as `content`. Splitting
+        # regardless of the flag would risk the worse over-split: answer text in
+        # mot.thinking replays as `reasoning_content`, which Granite's recency truncation
+        # silently drops once a newer user turn exists.
         thinking_allowlist: frozenset[str] = getattr(
             self, "_chat_template_allowlist", frozenset()
         )
@@ -2660,26 +2658,44 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             if mot._call.model_options
             else None
         )
-        if (
-            _format is None
-            and not mot.generation.streaming
-            and resolved_thinking is not False
-            and thinking_allowlist.intersection(_CHAT_TEMPLATE_THINKING_VARS)
-        ):
-            tokenizer = getattr(self, "_tokenizer", None)
+        tokenizer = getattr(self, "_tokenizer", None)
+        # Only a genuine length-stop can mean an in-flight reasoning block was cut off.
+        truncated = mot.generation.finish_reasons == ["length"]
+        # Lazy and memoized: the prompt-open check decodes the whole prompt, so it runs
+        # at most once, and only when a split could actually use it.
+        prompt_opens_think = functools.cache(
+            lambda: _prompt_opens_think(tokenizer, input_ids)
+        )
+        split_allowed = False
+        if _format is None and not mot.generation.streaming:
+            if thinking_allowlist.intersection(_CHAT_TEMPLATE_THINKING_VARS):
+                split_allowed = resolved_thinking is not False
+            elif (_THINK_CLOSE_TAG in raw_value or truncated) and (
+                raw_value.lstrip().startswith(_THINK_OPEN_TAG) or prompt_opens_think()
+            ):
+                split_allowed = True
+                if resolved_thinking is False:
+                    warn_key = "thinking_false_ignored_by_template"
+                    # getattr: test doubles built via `__new__` skip
+                    # `FormatterBackend.__init__`, which sets `_warned_about`.
+                    warned_about: set[str] = getattr(self, "_warned_about", set())
+                    if warn_key not in warned_about:
+                        warned_about.add(warn_key)
+                        MelleaLogger.get_logger().warning(
+                            "ModelOption.THINKING=False had no effect on %s: its chat "
+                            "template declares no thinking variable and a <think> "
+                            "block was open anyway, so its reasoning is split into "
+                            "`thinking`.",
+                            self._model_id,
+                        )
+        if split_allowed:
             native = _native_parse_thinking(tokenizer, hf_output, input_ids)
-            # Only a genuine length-stop can mean an in-flight reasoning block was cut off.
-            truncated = mot.generation.finish_reasons == ["length"]
-            # Lazy: the prompt-open check decodes the whole prompt, so defer it
-            # to the splitter.
             thinking, answer = (
                 native
                 if native is not None
                 else _split_think_tags(
                     raw_value,
-                    prompt_opens_think=lambda: _prompt_opens_think(
-                        tokenizer, input_ids
-                    ),
+                    prompt_opens_think=prompt_opens_think,
                     truncated=truncated,
                 )
             )
