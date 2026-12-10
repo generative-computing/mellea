@@ -23,7 +23,6 @@ _TEMPLATE_VARS = {
     # Deliberately not granite-4.1-3b, the model the sample used to hardcode.
     "base_model": "ibm-granite/granite-3.3-2b-instruct",
     "base_model_literal": repr("ibm-granite/granite-3.3-2b-instruct"),
-    "adapter_name": "Stembolts",
     "high_level_description": "Detects defective stembolts from inspection notes.",
     "dataset_description": "JSONL rows of inspection notes and defect labels.",
     "samples": [{"input": "note text", "output": "defective"}],
@@ -77,6 +76,21 @@ def test_readme_template_renders_and_python_sample_compiles():
     code = _extract_python_sample(content)
     compile(code, "<generated-readme>", "exec")
     assert "LocalFileBinding" in content
+
+
+@pytest.mark.unit
+def test_readme_template_title_uses_the_intrinsic_name():
+    """The title renders from `intrinsic_name`, with no separate fallback.
+
+    Regression guard: the title used to read a distinct `adapter_name`
+    variable, so dropping it from the generator silently produced READMEs
+    headed by `#  Intrinsic Adapter` (empty name, double space).
+    """
+    content = _render_template()
+
+    # Newline-anchored so the empty-variable regression ("#  Intrinsic
+    # Adapter", double space) cannot match.
+    assert "# stembolts Intrinsic Adapter\n" in content
 
 
 def test_readme_template_flat_layout_documents_peft_not_intrinsic_loading():

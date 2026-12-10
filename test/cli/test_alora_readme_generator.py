@@ -198,7 +198,25 @@ def test_naming_fields_are_pinned_from_the_repository_name(tmp_path):
     assert result["userid"] == "peft-internal-testing"
     assert result["intrinsic_name"] == "opt-350m-lora"
     assert result["intrinsic_name_camelcase"] == "Opt350mLora"
-    assert result["adapter_name"] == "opt-350m-lora"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["stembolts", "acme/sub/model", "acme/", "/stembolts"])
+def test_names_without_a_namespace_and_repository_part_fail_fast(tmp_path, name):
+    """`--name` must split into exactly two non-empty parts.
+
+    Before the guard, a slashless name reached `name.split("/")[1]` only
+    after the rejection-sampling loop, so it wasted the full LLM budget and
+    then crashed with an opaque `IndexError`; a multi-slash name made the
+    title and the code sample disagree on which part is the adapter.
+    """
+    session = _FakeSession()
+
+    with pytest.raises(ValueError, match="Hugging Face repository id"):
+        _template_vars(tmp_path, "note", session=session, name=name)
+
+    # The guard runs before the LLM generation, so the session is never used.
+    assert session.description == ""
 
 
 def _generate(monkeypatch, tmp_path, **kwargs):

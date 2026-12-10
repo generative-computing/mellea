@@ -181,7 +181,23 @@ def make_readme_jinja_dict(
 
     Returns:
         Dict of Jinja2 template variables for rendering the `INTRINSIC_README.md`.
+
+    Raises:
+        ValueError: If `name` is not a `namespace/repository` id with exactly
+            one slash and both parts non-empty — the template variables are
+            derived from those parts.
     """
+    # The naming template variables are split out of `name`, and the README
+    # embeds the repository id, so a name without exactly one slash cannot
+    # produce a usable README. Fail before the LLM generation runs.
+    name_parts = name.split("/")
+    if len(name_parts) != 2 or not all(name_parts):
+        raise ValueError(
+            "--name must be a Hugging Face repository id like "
+            f"'acme/carbchecker-alora', got '{name}'"
+        )
+    userid, intrinsic_name = name_parts
+
     # Load first 5 lines of the dataset.
     samples = []
     with open(dataset_path) as f:
@@ -263,18 +279,13 @@ Generate appropriate values for each field:
         format=ReadmeDescriptionVars,
         strategy=RejectionSamplingStrategy(loop_budget=10),
     )
-    intrinsic_name = name.split("/")[1]
     vars_dict: dict[str, Any] = {
         **ReadmeDescriptionVars.model_validate_json(str(result)).model_dump(),
         # The naming fields come straight from --name; the LLM never sees them.
-        "userid": name.split("/")[0],
+        "userid": userid,
         "intrinsic_name": intrinsic_name,
         "intrinsic_name_camelcase": _to_camelcase(intrinsic_name),
     }
-
-    # Use model name from the --name arg (strip username/ prefix)
-    model_name = name.split("/")[-1] if "/" in name else name
-    vars_dict["adapter_name"] = model_name
 
     # Add formatted samples for template rendering
     formatted_samples = []
