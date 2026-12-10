@@ -293,6 +293,8 @@ def _escape_special_tokens(text: str, marker: str = "") -> str:
         character by a word joiner.
     """
     text = _SPECIAL_TOKEN.sub(lambda m: "<" + _TOKEN_BREAK + m.group(0)[1:], text)
+    if len(marker) == 1:
+        raise ValueError(f"invocation marker {marker!r} is too short to escape")
     # Repeated until none is left: a self-overlapping marker survives one pass.
     while marker and marker in text:
         text = text.replace(marker, marker[0] + _TOKEN_BREAK + marker[1:])
