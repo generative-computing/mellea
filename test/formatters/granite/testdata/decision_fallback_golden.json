@@ -1,0 +1,120 @@
+{
+ "decide_plain": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a decision engine. Read the state, then answer the question by replying with exactly one option label from the list. Do not explain."
+    },
+    {
+     "role": "user",
+     "content": "State:\nPayouts failed twice."
+    },
+    {
+     "role": "user",
+     "content": "### DECISION\nQuestion:\nIs it urgent?\n\nOptions:\nA: No / false\nB: Yes / true\n\nReply with exactly one option label."
+    }
+   ],
+   "top_logprobs": 20
+  }
+ ],
+ "decide_described": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a decision engine. Read the state, then answer the question by replying with exactly one option label from the list. Do not explain."
+    },
+    {
+     "role": "user",
+     "content": "State:\n{\"ticket\": 7, \"text\": \"Payouts failed\"}"
+    },
+    {
+     "role": "user",
+     "content": "### DECISION\nQuestion:\nIs it urgent?\n\nOptions:\nA: Can wait\nB: Needs action today\n\nReply with exactly one option label."
+    }
+   ],
+   "top_logprobs": 20
+  }
+ ],
+ "decide_empty_state": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a decision engine. Read the state, then answer the question by replying with exactly one option label from the list. Do not explain."
+    },
+    {
+     "role": "user",
+     "content": "State:\n(empty)"
+    },
+    {
+     "role": "user",
+     "content": "### DECISION\nQuestion:\nIs it urgent?\n\nOptions:\nA: No / false\nB: Yes / true\n\nReply with exactly one option label."
+    }
+   ],
+   "top_logprobs": 20
+  }
+ ],
+ "choose_three": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a decision engine. Read the state, then answer the question by replying with exactly one option label from the list. Do not explain."
+    },
+    {
+     "role": "user",
+     "content": "State:\nPayouts failed twice."
+    },
+    {
+     "role": "user",
+     "content": "### DECISION\nQuestion:\nWhich team handles this?\n\nOptions:\nA: Payout failures\nB: Login problems\nC: other\n\nReply with exactly one option label."
+    }
+   ],
+   "top_logprobs": 20
+  }
+ ],
+ "score_levels": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a decision engine. Read the state, then answer the question by replying with exactly one option label from the list. Do not explain."
+    },
+    {
+     "role": "user",
+     "content": "State:\n[\"a\", \"b\"]"
+    },
+    {
+     "role": "user",
+     "content": "### DECISION\nQuestion:\nHow urgent is it?\n\nOptions:\nA: can wait\nB: this week\nC: today\n\nReply with exactly one option label."
+    }
+   ],
+   "top_logprobs": 20
+  }
+ ],
+ "choose_chat_state": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a decision engine. Read the state, then answer the question by replying with exactly one option label from the list. Do not explain."
+    },
+    {
+     "role": "user",
+     "content": "My payouts failed."
+    },
+    {
+     "role": "assistant",
+     "content": "Sorry to hear that."
+    },
+    {
+     "role": "user",
+     "content": "### DECISION\nQuestion:\nWhich team handles this?\n\nOptions:\nA: Payout failures\nB: Login problems\n\nReply with exactly one option label."
+    }
+   ],
+   "top_logprobs": 20
+  }
+ ]
+}

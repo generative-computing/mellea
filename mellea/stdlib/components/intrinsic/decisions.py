@@ -42,14 +42,22 @@ from ....backends.adapters.capabilities import DECISION_CAPABILITY
 from ....backends.tools import add_tools_from_context_actions
 from ....core import Context
 from ....core.utils import MelleaLogger
+from ....formatters.granite.intrinsics.decision_spec import (
+    NOUL_OPTIONS,
+    DecisionSpec,
+    QuestionType,
+    option_order,
+)
 from ...context import ChatContext
 from ._util import _call_intrinsic_raw
 
 _LABEL_POOL = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-"""Helper label pool, in call order. Must stay a prefix-compatible match with
-the `labels` configured on the capability's `first_token` rule (asserted by a
-unit test and by a runtime sanity check on returned labels); the label-mass
-floor is the runtime backstop when a served client cannot tokenize."""
+"""Label pool of a checkpoint that declares no `decision_specs`, in call order.
+Must stay a prefix-compatible match with the `labels` configured on the
+carried `first_token` rule (asserted by a unit test and by a runtime sanity
+check on returned labels); the label-mass floor is the runtime backstop when a
+served client cannot tokenize. A checkpoint with `decision_specs` gives its own
+pool."""
 
 _MIN_OPTIONS = 2
 _MAX_OPTIONS = 10
@@ -412,18 +420,22 @@ def _reject_context_tools(context: ChatContext) -> None:
         )
 
 
-def _require_capability(backend: AdapterMixin) -> None:
+def _require_capability(backend: AdapterMixin) -> DecisionSpec | None:
     """Check that this backend serves the decision capability.
 
     Args:
         backend: A backend that supports adapter functions.
+
+    Returns:
+        The checkpoint's `decision_specs` entry for the capability, or `None`
+        for a checkpoint without one (which keeps the carried prompt).
 
     Raises:
         ValueError: When the capability does not resolve, with the underlying
             error wrapped in a clear message.
     """
     try:
-        backend.resolve_adapter(DECISION_CAPABILITY)
+        adapter = backend.resolve_adapter(DECISION_CAPABILITY)
     except (ValueError, KeyError) as e:
         raise ValueError(
             f"No decision capability ({DECISION_CAPABILITY!r}) is registered "
@@ -432,6 +444,34 @@ def _require_capability(backend: AdapterMixin) -> None:
             "and register the model's embedded adapter functions. "
             f"Underlying error: {e}"
         ) from e
+    return _registered_decision_spec(backend, adapter)
+
+
+def _registered_decision_spec(
+    backend: AdapterMixin, adapter: object
+) -> DecisionSpec | None:
+    """Read the decision spec from the config the backend cached for `adapter`.
+
+    Args:
+        backend: The backend that resolved `adapter`.
+        adapter: The resolved decision adapter.
+
+    Returns:
+        The spec, or `None` when the backend caches no io.yaml config for the
+        adapter or the config carries no `decision_spec`.
+    """
+    lookup = getattr(backend, "_intrinsic_adapter_name_and_config", None)
+    if lookup is None:
+        return None
+    try:
+        found = lookup(adapter)
+    except ValueError:
+        return None
+    if not (isinstance(found, tuple) and len(found) == 2):
+        return None
+    config = found[1]
+    raw = config.get("decision_spec") if isinstance(config, dict) else None
+    return None if raw is None else DecisionSpec.model_validate(raw)
 
 
 def _state_text_for_log(state: object) -> str:
@@ -460,6 +500,7 @@ class _RawDecision:
         "latency_ms",
         "missing_labels",
         "model",
+        "option_probs",
         "probs",
         "thunk",
         "token",
@@ -468,6 +509,7 @@ class _RawDecision:
     def __init__(
         self,
         probs: dict[str, float],
+        option_probs: list[float],
         label_mass: float,
         missing_labels: list[str],
         token: str,
@@ -477,6 +519,7 @@ class _RawDecision:
         thunk: object,
     ):
         self.probs = probs
+        self.option_probs = option_probs
         self.label_mass = label_mass
         self.missing_labels = missing_labels
         self.token = token
@@ -486,11 +529,66 @@ class _RawDecision:
         self.thunk = thunk
 
 
+_Option = tuple[str, object, str | None]
+"""One answer option: `(name, description, fallback_text)`. The description is
+what the caller said (`None` or empty when nothing); `fallback_text` is what a
+checkpoint without `decision_specs` shows instead (`None` shows the label). A
+checkpoint with `decision_specs` shows its own text for a missing description."""
+
+
+def _spec_kwargs(
+    spec: DecisionSpec,
+    question_type: QuestionType,
+    question: str,
+    options: Sequence[_Option],
+) -> tuple[dict[str, object], list[int]]:
+    """Render kwargs and answer mapping of one question under a checkpoint spec.
+
+    Args:
+        spec: The adapter's spec.
+        question_type: The question type.
+        question: The question.
+        options: The options, in the helper's order.
+
+    Returns:
+        The rewriter kwargs (escaped caller text), and `position_to_option`:
+        the index into `options` of the option each label, in the spec's pool
+        order, answers.
+
+    Raises:
+        ValueError: When the adapter does not answer `question_type`.
+    """
+    # A noul question is presented in vLLM's order (yes first) unless the spec
+    # sets its own; the helpers list options as [no, yes].
+    presented = (
+        [[name for name, _, _ in options].index(n) for n in NOUL_OPTIONS]
+        if question_type == "noul"
+        else list(range(len(options)))
+    )
+    order = option_order(spec, question_type, [options[i][0] for i in presented])
+    rendered = [
+        (
+            _escape_special_tokens(options[i][0]),
+            _escape_special_tokens(_text_of(options[i][1]))
+            if options[i][1] not in (None, "")
+            else None,
+        )
+        for i in presented
+    ]
+    kwargs: dict[str, object] = {
+        "question": _escape_special_tokens(question),
+        "options": rendered,
+        "question_type": question_type,
+    }
+    return kwargs, [presented[j] for j in order]
+
+
 def _decide_raw(
     state: object,
     backend: AdapterMixin,
     question: str,
-    descriptions: Sequence[object],
+    options: Sequence[_Option],
+    question_type: QuestionType,
     *,
     model_options: dict | None = None,
 ) -> _RawDecision:
@@ -509,8 +607,10 @@ def _decide_raw(
             is rendered).
         backend: A backend serving a model with the decision capability.
         question: The fixed-answer question.
-        descriptions: Per-option descriptions, in call order (for `decide`,
-            ordered `[false, true]`).
+        options: The answer options, in call order (for `decide`, ordered
+            `[no, yes]`).
+        question_type: `"choice"`, `"noul"` (a yes/no question) or `"score"`;
+            the checkpoint's spec lays each out its own way.
         model_options: Optional model-option overrides. Every
             decision-critical setting, including `temperature` (pinned
             to 0.0), is fixed by the capability contract and a conflict
@@ -539,10 +639,10 @@ def _decide_raw(
             exactly once in the rewritten request (state-content
             contamination is the usual cause).
     """
-    if not _MIN_OPTIONS <= len(descriptions) <= _MAX_OPTIONS:
+    if not _MIN_OPTIONS <= len(options) <= _MAX_OPTIONS:
         raise ValueError(
             f"A decision needs between {_MIN_OPTIONS} and {_MAX_OPTIONS} "
-            f"options, got {len(descriptions)}. The cap is the readout's "
+            f"options, got {len(options)}. The cap is the readout's "
             "coverage bound (top_logprobs mechanics) pending the trained "
             "maximum from the model team."
         )
@@ -585,12 +685,28 @@ def _decide_raw(
                 forced_extra_body.pop("chat_template_kwargs")
         forced_options["extra_body"] = forced_extra_body
 
-    _require_capability(backend)
-    labels = _LABEL_POOL[: len(descriptions)]
-    kwargs: dict[str, object] = {
-        "question": _escape_special_tokens(question),
-        "options_block": _render_options_block(labels, list(descriptions)),
-    }
+    spec = _require_capability(backend)
+    label_pool = _LABEL_POOL if spec is None else spec.label_pool
+    if len(options) > len(label_pool):
+        raise ValueError(
+            f"{len(options)} options, but the decision adapter has only "
+            f"{len(label_pool)} labels."
+        )
+    labels = label_pool[: len(options)]
+    descriptions = [
+        description if description not in (None, "") else fallback
+        for _, description, fallback in options
+    ]
+    position_to_option = list(range(len(options)))
+    if spec is None:
+        kwargs: dict[str, object] = {
+            "question": _escape_special_tokens(question),
+            "options_block": _render_options_block(labels, descriptions),
+        }
+    else:
+        kwargs, position_to_option = _spec_kwargs(
+            spec, question_type, question, options
+        )
     if isinstance(state, ChatContext):
         _reject_context_tools(state)
         call_context = state
@@ -601,7 +717,13 @@ def _decide_raw(
             "state."
         )
     else:
-        kwargs["state"] = _plain_state(state)
+        kwargs["state"] = (
+            _plain_state(state)
+            if spec is None
+            else _escape_special_tokens(_text_of(state))
+            if state not in ("", None, {}, [])
+            else ""
+        )
         call_context = ChatContext()
 
     state_log_text = _state_text_for_log(state)
@@ -642,11 +764,11 @@ def _decide_raw(
     # Prefix-compatibility sanity: the capability's label alphabet must
     # agree with this helper's pool, or the readout is being mapped onto
     # the wrong labels.
-    unexpected = sorted(label for label in label_logprobs if label not in _LABEL_POOL)
+    unexpected = sorted(label for label in label_logprobs if label not in label_pool)
     if unexpected:
         raise ValueError(
             f"The decision capability returned labels {unexpected} outside "
-            f"the expected pool {''.join(_LABEL_POOL)}. The capability's "
+            f"the expected pool {''.join(label_pool)}. The capability's "
             "configured label alphabet does not match the helper's; the "
             "readout cannot be mapped onto the options."
         )
@@ -702,8 +824,12 @@ def _decide_raw(
     probs = {label: p / total for label, p in present.items()}
     generation = getattr(thunk, "generation", None)
     model = str(getattr(generation, "model", None) or "")
+    option_probs = [0.0] * len(options)
+    for position, option_index in enumerate(position_to_option):
+        option_probs[option_index] = probs.get(labels[position], 0.0)
     raw = _RawDecision(
         probs=probs,
+        option_probs=option_probs,
         label_mass=label_mass,
         missing_labels=missing_labels,
         token=str(result["token"]),
@@ -828,12 +954,11 @@ def decide(
             escalate(ticket)
         ```
     """
-    descriptions = [false or "No / false", true or "Yes / true"]
+    options: list[_Option] = [("no", false, "No / false"), ("yes", true, "Yes / true")]
     raw = _decide_raw(
-        state, backend, question, descriptions, model_options=model_options
+        state, backend, question, options, "noul", model_options=model_options
     )
-    p_false = raw.probs.get(_LABEL_POOL[0], 0.0)
-    p_true = raw.probs.get(_LABEL_POOL[1], 0.0)
+    p_false, p_true = raw.option_probs
     return PredicateAnswer(
         probability=p_true, probabilities={"false": p_false, "true": p_true}
     )
@@ -900,13 +1025,15 @@ def choose(
     keys = list(options)
     # An empty description falls back to the option key, which is the only
     # meaningful text available; the label letter would just repeat itself.
-    descriptions = [
-        options[key] if options[key] not in (None, "") else key for key in keys
-    ]
     raw = _decide_raw(
-        state, backend, question, descriptions, model_options=model_options
+        state,
+        backend,
+        question,
+        [(key, options[key], key) for key in keys],
+        "choice",
+        model_options=model_options,
     )
-    probs = [raw.probs.get(label, 0.0) for label in _LABEL_POOL[: len(keys)]]
+    probs = raw.option_probs
     best = max(range(len(keys)), key=lambda i: probs[i])
     k = len(keys)
     # jev's choice confidence: the top probability rescaled so a uniform
@@ -984,9 +1111,14 @@ def score(
             "as the levels."
         )
     raw = _decide_raw(
-        state, backend, question, list(levels), model_options=model_options
+        state,
+        backend,
+        question,
+        [(str(i), level, None) for i, level in enumerate(levels)],
+        "score",
+        model_options=model_options,
     )
-    probs = [raw.probs.get(label, 0.0) for label in _LABEL_POOL[: len(levels)]]
+    probs = raw.option_probs
     k = len(levels)
     expected = sum(i * p for i, p in enumerate(probs))
     # jev's score confidence: 1 minus the expected distance from the modal
