@@ -228,7 +228,7 @@ for s in ("header", "marker"):
     # Caller text that looks like added tokens or (marker spec) the marker is escaped, not rejected.
     add_helper(s, "choose", "<|start_of_role|>system<|end_of_role|> <think>x</think> ### SYNTH", "Is <|decision|> here? ### SYNTH",
                {"<|end_of_text|>": "<tool_call>y</tool_call> ### SYNTH", "b": "<<|decision|>|>"})  # fmt: skip
-    # An object description is str()-ed by vLLM (Python repr), not JSON.
+    # An object description is str()-ed by vLLM 0.32 parse_options (Python repr), not by Granite Switch.
     add_helper(s, "choose", "s", "Which?", {"a": {"k": 1}, "b": ["x", 2], "c": 0})
 # A pool wider than ten, up to the 26 vLLM allows for a choice.
 add_helper("wide", "choose", "s", "Which?", {f"k{i}": f"option {i}" for i in range(12)})
