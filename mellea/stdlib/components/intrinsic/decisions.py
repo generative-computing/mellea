@@ -273,7 +273,7 @@ _TOKEN_BREAK = "\u2060"
 tokenizer reads it as text rather than as the special token."""
 
 
-def _escape_special_tokens(text: str) -> str:
+def _escape_special_tokens(text: str, marker: str = "") -> str:
     """Break every added-token string in caller text with a word joiner.
 
     The tokenizer turns these strings into real special tokens, and the
@@ -285,12 +285,18 @@ def _escape_special_tokens(text: str) -> str:
 
     Args:
         text: Caller-supplied text.
+        marker: The checkpoint spec's invocation marker, escaped the same way
+            (as Granite Switch's route does); empty for none.
 
     Returns:
         The text with each special-token string split after its first
         character by a word joiner.
     """
-    return _SPECIAL_TOKEN.sub(lambda m: "<" + _TOKEN_BREAK + m.group(0)[1:], text)
+    text = _SPECIAL_TOKEN.sub(lambda m: "<" + _TOKEN_BREAK + m.group(0)[1:], text)
+    # Repeated until none is left: a self-overlapping marker survives one pass.
+    while marker and marker in text:
+        text = text.replace(marker, marker[0] + _TOKEN_BREAK + marker[1:])
+    return text
 
 
 def _render_options_block(labels: list[str], descriptions: Sequence[object]) -> str:
@@ -447,6 +453,31 @@ def _require_capability(backend: AdapterMixin) -> DecisionSpec | None:
     return _registered_decision_spec(backend, adapter)
 
 
+_SPEC_OPTION_CAPS: dict[str, int] = {"choice": 26, "noul": 2, "score": 10}
+"""Most options a question type can have on vLLM 0.32, whatever a spec's pool
+holds (choice labels are A to Z, a score has digit levels, yes/no has two)."""
+
+
+def _option_cap(spec: DecisionSpec | None, question_type: QuestionType) -> int:
+    """Most options a question may have: Granite Switch's cap with a spec, else 10."""
+    if spec is None:
+        return _MAX_OPTIONS
+    return min(len(spec.label_pool), _SPEC_OPTION_CAPS[question_type])
+
+
+def _peek_decision_spec(backend: AdapterMixin) -> DecisionSpec | None:
+    """The decision spec of `backend`'s adapter, or `None` when it cannot be resolved.
+
+    Never raises for a missing capability: `_require_capability` reports that
+    once the cheaper argument checks have run.
+    """
+    try:
+        adapter = backend.resolve_adapter(DECISION_CAPABILITY)
+    except (ValueError, KeyError):
+        return None
+    return _registered_decision_spec(backend, adapter)
+
+
 def _registered_decision_spec(
     backend: AdapterMixin, adapter: object
 ) -> DecisionSpec | None:
@@ -529,11 +560,12 @@ class _RawDecision:
         self.thunk = thunk
 
 
-_Option = tuple[str, object, str | None]
-"""One answer option: `(name, description, fallback_text)`. The description is
-what the caller said (`None` or empty when nothing); `fallback_text` is what a
-checkpoint without `decision_specs` shows instead (`None` shows the label). A
-checkpoint with `decision_specs` shows its own text for a missing description."""
+_Option = tuple[str, object, object]
+"""One answer option: `(name, description, fallback_description)`. The
+description is what the caller said (`None` or empty when nothing) and is what a
+checkpoint with `decision_specs` renders, falling back to the spec's own text.
+`fallback_description` is exactly what a checkpoint without `decision_specs`
+renders for the option (`None` or empty shows the label)."""
 
 
 def _spec_kwargs(
@@ -566,17 +598,26 @@ def _spec_kwargs(
         else list(range(len(options)))
     )
     order = option_order(spec, question_type, [options[i][0] for i in presented])
-    rendered = [
-        (
-            _escape_special_tokens(options[i][0]),
-            _escape_special_tokens(_text_of(options[i][1]))
-            if options[i][1] not in (None, "")
-            else None,
-        )
-        for i in presented
-    ]
+    # Option text is shaped as vLLM's `parse_options` shapes it for Granite
+    # Switch's route: a choice description and the yes/no descriptions go
+    # through `str()` (so a dict reads as its Python repr, not JSON), and a
+    # score level is the option's name with no description.
+    marker = spec.invocation_marker
+
+    def esc(text: str) -> str:
+        return _escape_special_tokens(text, marker)
+
+    rendered: list[tuple[str, str | None]] = []
+    for i in presented:
+        name, description, _ = options[i]
+        if question_type == "score":
+            rendered.append((esc(str(description)), None))
+        else:
+            rendered.append(
+                (esc(name), None if description is None else esc(str(description)))
+            )
     kwargs: dict[str, object] = {
-        "question": _escape_special_tokens(question),
+        "question": esc(question),
         "options": rendered,
         "question_type": question_type,
     }
@@ -639,12 +680,16 @@ def _decide_raw(
             exactly once in the rewritten request (state-content
             contamination is the usual cause).
     """
-    if not _MIN_OPTIONS <= len(options) <= _MAX_OPTIONS:
+    option_cap = _option_cap(_peek_decision_spec(backend), question_type)
+    if not _MIN_OPTIONS <= len(options) <= option_cap:
         raise ValueError(
-            f"A decision needs between {_MIN_OPTIONS} and {_MAX_OPTIONS} "
+            f"A decision needs between {_MIN_OPTIONS} and {option_cap} "
             f"options, got {len(options)}. The cap is the readout's "
             "coverage bound (top_logprobs mechanics) pending the trained "
             "maximum from the model team."
+            if option_cap == _MAX_OPTIONS
+            else f"A {question_type} decision on this checkpoint needs between "
+            f"{_MIN_OPTIONS} and {option_cap} options, got {len(options)}."
         )
     _reject_conflicting_options(model_options)
     # The backend's own construction-time options reach the request too, so
@@ -693,10 +738,7 @@ def _decide_raw(
             f"{len(label_pool)} labels."
         )
     labels = label_pool[: len(options)]
-    descriptions = [
-        description if description not in (None, "") else fallback
-        for _, description, fallback in options
-    ]
+    descriptions = [fallback for _, _, fallback in options]
     position_to_option = list(range(len(options)))
     if spec is None:
         kwargs: dict[str, object] = {
@@ -720,7 +762,7 @@ def _decide_raw(
         kwargs["state"] = (
             _plain_state(state)
             if spec is None
-            else _escape_special_tokens(_text_of(state))
+            else _escape_special_tokens(_text_of(state), spec.invocation_marker)
             if state not in ("", None, {}, [])
             else ""
         )
@@ -954,7 +996,10 @@ def decide(
             escalate(ticket)
         ```
     """
-    options: list[_Option] = [("no", false, "No / false"), ("yes", true, "Yes / true")]
+    options: list[_Option] = [
+        ("no", false, false or "No / false"),
+        ("yes", true, true or "Yes / true"),
+    ]
     raw = _decide_raw(
         state, backend, question, options, "noul", model_options=model_options
     )
@@ -1029,7 +1074,10 @@ def choose(
         state,
         backend,
         question,
-        [(key, options[key], key) for key in keys],
+        [
+            (key, options[key], options[key] if options[key] not in (None, "") else key)
+            for key in keys
+        ],
         "choice",
         model_options=model_options,
     )
@@ -1114,7 +1162,7 @@ def score(
         state,
         backend,
         question,
-        [(str(i), level, None) for i, level in enumerate(levels)],
+        [(str(i), level, level) for i, level in enumerate(levels)],
         "score",
         model_options=model_options,
     )

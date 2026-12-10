@@ -430,7 +430,9 @@ written, the label pool, and the order of yes/no options. Mellea builds the
 prompt from that entry (the same format Granite Switch's own serving route
 reads), so the layout above is only the default. An adapter that the chat
 template activates from the turn header needs no marker text in the
-question, and a checkpoint's label pool replaces `A`-`Z`. Without a
+question, and a checkpoint's label pool replaces `A`-`Z` (a `choose` takes up
+to the pool size, at most 26; a `score` up to 10 levels). Caller text that
+contains the marker is escaped rather than rejected. Without a
 `decision_specs` entry, the layout below applies.
 
 The capability's prompt layout is carried by Mellea as an interim

@@ -67,8 +67,16 @@ def test_checkpoint_without_decision_specs_keeps_todays_prompt(name, monkeypatch
     config, reason = _apply_carried_decider_config("decision", dict(_PUBLISHED))
     assert config is not None and reason is None
     sent: list[dict] = []
-    CASES[name](fake_backend(monkeypatch, config, decisions._LABEL_POOL, sent))
-    assert sent == _FALLBACK_GOLDEN[name]
+    expected = _FALLBACK_GOLDEN[name]
+    backend = fake_backend(monkeypatch, config, decisions._LABEL_POOL, sent)
+    if isinstance(expected, dict):  # upstream/main raised; so must we
+        with pytest.raises(Exception) as raised:
+            CASES[name](backend)
+        assert type(raised.value).__name__ == expected["raises"]
+        assert str(raised.value) == expected["message"]
+    else:
+        CASES[name](backend)
+        assert sent == expected
 
 
 class TestSpecPrompts:
@@ -125,17 +133,6 @@ class TestSpecPrompts:
         )
         assert messages == _reference(
             "header", "noul", "Payouts failed twice.", "Is it urgent?", described=True
-        )
-
-    def test_score_matches_reference(self, monkeypatch):
-        messages = self._run(
-            monkeypatch,
-            lambda b: decisions.score(
-                "ticket", b, "How urgent?", ["can wait", "", "today"]
-            ),
-        )
-        assert messages == _reference(
-            "header", "score", "ticket", "How urgent?", described=True
         )
 
     def test_empty_state_uses_the_spec_sentinel(self, monkeypatch):
@@ -206,20 +203,72 @@ class TestSpecLabelsAndOrder:
 
     def test_more_options_than_spec_labels_raises(self, monkeypatch):
         backend, _ = self._backend(monkeypatch, "marker")
-        with pytest.raises(ValueError, match="labels"):
+        with pytest.raises(ValueError, match="between 2 and 4"):
             decisions.score("s", backend, "q", ["a", "b", "c", "d", "e"])
 
 
+def _helper_call(case: dict):
+    args = case["args"]
+    if case["kind"] == "choose":
+        return lambda b: decisions.choose(case["state"], b, case["question"], args)
+    if case["kind"] == "decide":
+        return lambda b: decisions.decide(
+            case["state"], b, case["question"], true=args["true"], false=args["false"]
+        )
+    return lambda b: decisions.score(case["state"], b, case["question"], args)
+
+
+@pytest.mark.parametrize(
+    "case",
+    _REFERENCE["helper_cases"],
+    ids=[
+        f"{i}-{c['spec']}-{c['kind']}" for i, c in enumerate(_REFERENCE["helper_cases"])
+    ],
+)
+def test_helpers_build_what_granite_switch_builds(case, monkeypatch):
+    """Messages and answer order equal Granite Switch's `/v1/systemone` read."""
+    config = _spec_config(case["spec"])
+    sent: list[dict] = []
+    backend = fake_backend(monkeypatch, config, config_pool(config), sent)
+    _helper_call(case)(backend)
+    assert sent[0]["messages"] == case["messages"]
+
+
 class TestMarkerSpec:
-    def test_marker_spec_still_guards_the_marker_once(self, monkeypatch):
+    def test_marker_in_caller_text_is_escaped_not_rejected(self, monkeypatch):
         config = _spec_config("marker")
         assert config["invocation_text"] == "### SYNTH"
         sent: list[dict] = []
         backend = fake_backend(monkeypatch, config, config_pool(config), sent)
-        decisions.choose("s", backend, "q", {"a": "x", "b": "y"})
-        assert "### SYNTH" in sent[0]["messages"][-1]["content"]
-        with pytest.raises(ValueError, match="exactly 1"):
-            decisions.choose("s ### SYNTH", backend, "q", {"a": "x", "b": "y"})
+        decisions.choose(
+            "s ### SYNTH", backend, "q ### SYNTH", {"a": "### SYNTH", "b": "y"}
+        )
+        prompt = "".join(m["content"] for m in sent[0]["messages"])
+        assert prompt.count("### SYNTH") == 1
+
+
+class TestOptionCap:
+    def _backend(self, monkeypatch, which):
+        config = _spec_config(which)
+        return fake_backend(monkeypatch, config, config_pool(config), [])
+
+    def test_choice_is_capped_by_the_pool_and_26(self, monkeypatch):
+        backend = self._backend(monkeypatch, "wide")
+        decisions.choose("s", backend, "q", {f"k{i}": "d" for i in range(26)})
+        with pytest.raises(ValueError, match="26"):
+            decisions.choose("s", backend, "q", {f"k{i}": "d" for i in range(27)})
+
+    def test_score_is_capped_at_ten_levels(self, monkeypatch):
+        backend = self._backend(monkeypatch, "wide")
+        decisions.score("s", backend, "q", [str(i) for i in range(10)])
+        with pytest.raises(ValueError, match="10"):
+            decisions.score("s", backend, "q", [str(i) for i in range(11)])
+
+    def test_fallback_keeps_the_cap_of_ten(self, monkeypatch):
+        config, _ = _apply_carried_decider_config("decision", dict(_PUBLISHED))
+        backend = fake_backend(monkeypatch, config, decisions._LABEL_POOL, [])
+        with pytest.raises(ValueError, match="between 2 and 10"):
+            decisions.choose("s", backend, "q", {f"k{i}": "d" for i in range(11)})
 
 
 def test_header_spec_config_has_no_invocation_text():

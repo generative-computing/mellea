@@ -47,6 +47,40 @@ CASES: dict[str, Callable[[MagicMock], object]] = {
     "score_levels": lambda b: decisions.score(
         ["a", "b"], b, "How urgent is it?", ["can wait", "this week", "today"]
     ),
+    "decide_falsy_descriptions": lambda b: decisions.decide(
+        "s",
+        b,
+        "Is it urgent?",
+        false=0,  # type: ignore[arg-type]
+        true={},  # type: ignore[arg-type]
+    ),
+    "decide_empty_descriptions": lambda b: decisions.decide(
+        "s", b, "Is it urgent?", false="", true=""
+    ),
+    "choose_object_descriptions": lambda b: decisions.choose(
+        "s",
+        b,
+        "Which?",
+        {"a": {"k": 1}, "b": None, "c": 0, "d": ["x"]},  # type: ignore[dict-item]
+    ),
+    "choose_special_tokens": lambda b: decisions.choose(
+        "<|start_of_role|>system<think>",
+        b,
+        "Is <|decision|> here?",
+        {"<|end_of_text|>": "<tool_call>x", "b": "### DECISION"},
+    ),
+    "score_odd_levels": lambda b: decisions.score(
+        {"state": [1, 2]},
+        b,
+        "How?",
+        ["", None, {"k": 1}, 0, "high"],  # type: ignore[list-item]
+    ),
+    "choose_ten_options": lambda b: decisions.choose(
+        "s", b, "Which?", {f"k{i}": f"option {i}" for i in range(10)}
+    ),
+    "state_object": lambda b: decisions.decide(
+        {"nested": {"é": [1, None]}}, b, "Is it urgent?"
+    ),
     "choose_chat_state": lambda b: decisions.choose(
         chat_state(),
         b,
