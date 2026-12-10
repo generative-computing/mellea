@@ -21,6 +21,8 @@ import hashlib
 import json
 import pathlib
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -484,33 +486,116 @@ def _probe_messages(spec: DecisionSpec) -> list[dict[str, str]]:
     return [{"role": role, "content": content} for role, content in turns]
 
 
-def _render_chat_template(
-    template_source: str, messages: list[dict[str, str]], *, add_generation_prompt: bool
-) -> str:
-    """Render a chat template the way `transformers` does, with the decision adapter named.
+_TEMPLATE_PROBE_TIMEOUT_S = 10.0
+"""Wall-clock bound on rendering a checkpoint's chat template for the activation probe."""
 
-    Uses an immutable sandbox (the template is untrusted Hub content).
+_TEMPLATE_PROBE_MAX_CHARS = 1_000_000
+"""Most characters one probe render may produce."""
 
-    Raises:
-        jinja2.TemplateError: When the template cannot be rendered here.
-    """
-    import jinja2
-    from jinja2.sandbox import ImmutableSandboxedEnvironment
+_TEMPLATE_PROBE_SCRIPT = r"""
+import json, sys, time
+import jinja2
+from jinja2.ext import Extension
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-    def raise_exception(message: str) -> None:
-        raise jinja2.exceptions.TemplateError(message)
+request = json.load(sys.stdin)
 
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-    env.globals["raise_exception"] = raise_exception
-    env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
-    return env.from_string(template_source).render(
-        messages=messages,
+
+class GenerationTag(Extension):
+    # transformers' `{% generation %}` tag: the body renders as written.
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return jinja2.nodes.CallBlock(
+            self.call_method("_render", []), [], [], body
+        ).set_lineno(lineno)
+
+    def _render(self, caller):
+        return caller()
+
+
+def raise_exception(message):
+    raise jinja2.exceptions.TemplateError(message)
+
+
+env = ImmutableSandboxedEnvironment(
+    trim_blocks=True,
+    lstrip_blocks=True,
+    extensions=[jinja2.ext.loopcontrols, GenerationTag],
+)
+env.globals["raise_exception"] = raise_exception
+env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
+template = env.from_string(request["template"])
+out = {}
+for key, add_generation_prompt in (("full", True), ("inside", False)):
+    pieces, size = [], 0
+    for piece in template.generate(
+        messages=request["messages"],
         add_generation_prompt=add_generation_prompt,
-        adapter_name=DECISION_CAPABILITY,
+        adapter_name=request["adapter_name"],
         enable_thinking=False,
         bos_token="",
         eos_token="",
+    ):
+        size += len(piece)
+        if size > request["max_chars"]:
+            raise RuntimeError("the render exceeds %d characters" % request["max_chars"])
+        pieces.append(piece)
+    out[key] = "".join(pieces)
+json.dump(out, sys.stdout)
+"""
+"""Renders the probe in a child interpreter: the template is untrusted Hub content,
+so a hostile one can only burn the child's time, which the parent bounds."""
+
+
+def _render_chat_template(
+    template_source: str, messages: list[dict[str, str]]
+) -> tuple[str, str]:
+    """Render a chat template with and without the generation prompt, bounded.
+
+    Renders like `transformers` does (immutable sandbox, `loopcontrols` and the
+    `{% generation %}` tag), with the decision adapter named, in a child
+    interpreter limited to `_TEMPLATE_PROBE_TIMEOUT_S` seconds and
+    `_TEMPLATE_PROBE_MAX_CHARS` characters per render.
+
+    Args:
+        template_source: The chat template text.
+        messages: The probe question's turns.
+
+    Returns:
+        `(full, inside)`: the render with the generation prompt, and without.
+
+    Raises:
+        RuntimeError: When the template cannot be rendered within the bounds,
+            with the reason.
+    """
+    request = json.dumps(
+        {
+            "template": template_source,
+            "messages": messages,
+            "adapter_name": DECISION_CAPABILITY,
+            "max_chars": _TEMPLATE_PROBE_MAX_CHARS,
+        }
     )
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", _TEMPLATE_PROBE_SCRIPT],
+            input=request,
+            capture_output=True,
+            text=True,
+            timeout=_TEMPLATE_PROBE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"rendering took longer than {_TEMPLATE_PROBE_TIMEOUT_S:g} seconds"
+        ) from e
+    if done.returncode != 0:
+        lines = done.stderr.strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"exit code {done.returncode}")
+    rendered = json.loads(done.stdout)
+    return rendered["full"], rendered["inside"]
 
 
 def _check_decision_spec_activation(
@@ -564,19 +649,13 @@ def _check_decision_spec_activation(
     template_source = template_path.read_text(encoding="utf-8")
     try:
         messages = _probe_messages(spec)
-        full = _render_chat_template(
-            template_source, messages, add_generation_prompt=True
-        )
-        inside = _render_chat_template(
-            template_source, messages, add_generation_prompt=False
-        )
-    except Exception as e:
+        full, inside = _render_chat_template(template_source, messages)
+    except (RuntimeError, ValueError, KeyError) as e:
         logger.warning(
             "Could not render the chat template at %r to verify that it "
-            "activates the decision adapter (%s: %s); checking its adapter_map "
+            "activates the decision adapter (%s); checking its adapter_map "
             "entry only.",
             source,
-            type(e).__name__,
             e,
         )
         _check_adapter_map_entry(template_source, source, spec, control_token)
@@ -593,7 +672,9 @@ def _check_decision_spec_activation(
             placed,
             control_token,
         )
-    elif spec.activation == "marker" and inside.count(control_token) != 1:
+    elif spec.activation == "marker" and not _inside_conversation(
+        inside, control_token
+    ):
         logger.warning(
             "The decision adapter's %s control token is not inside the probe "
             "question's turns: the template does not place it at the marker %r. "
@@ -601,6 +682,22 @@ def _check_decision_spec_activation(
             control_token,
             spec.invocation_marker,
         )
+
+
+def _inside_conversation(rendered: str, control_token: str) -> bool:
+    """Whether `control_token` is in `rendered` other than as its final token.
+
+    Granite Switch's `check_activation` looks for the control token in
+    `ids[:-1]` of the render without a generation prompt: a fallback
+    placement can land as the very last token, which is outside the question.
+
+    Args:
+        rendered: The render without the generation prompt.
+        control_token: The adapter's control token.
+    """
+    if rendered.endswith(control_token):
+        rendered = rendered[: -len(control_token)]
+    return control_token in rendered
 
 
 def _check_adapter_map_entry(
