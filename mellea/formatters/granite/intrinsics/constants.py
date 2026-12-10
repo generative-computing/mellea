@@ -18,13 +18,15 @@ YAML_OPTIONAL_FIELDS = [
     "state_template",
     "system_prompt",
     "invocation_text",
+    "decision_spec",
 ]
 """Fields that may be present in every intrinsic's YAML configuration file. If
 not present, the parsed config dictionary will contain a null value in their place.
 
 `system_prompt`, `state_template`, and `invocation_text` carry the trained
 prompt layout of one-token decision capabilities (see the `first_token`
-transformation rule in `output.py`). `provenance` is free-form metadata about
+transformation rule in `output.py`); `decision_spec` carries a checkpoint's
+resolved `decision_specs` entry instead (see `decision_spec.py`). `provenance` is free-form metadata about
 where a configuration came from; it is never sent to the model."""
 
 YAML_JSON_FIELDS = ["response_format"]
