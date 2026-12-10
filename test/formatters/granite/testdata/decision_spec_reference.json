@@ -1,0 +1,454 @@
+{
+ "reference": "granite-switch 54bc2cdbb859a121c0a38f400d3a464d3cb85833 decision_spec.render_question",
+ "specs": {
+  "header": {
+   "activation": "generation",
+   "invocation_marker": "",
+   "system_prompt": null,
+   "messages": [
+    {
+     "role": "user",
+     "content": "State:\n{state}"
+    },
+    {
+     "role": "user",
+     "content": "Question:\n{instructions}\n\nOptions:\n{options}\n\nReply with exactly one option label."
+    }
+   ],
+   "option_line": "{label}: {text}",
+   "option_separator": "\n",
+   "empty_state": "(empty)",
+   "labels": "letters",
+   "request_instructions": "reject",
+   "question_types": {
+    "choice": {
+     "order": null,
+     "fallback_text": {}
+    },
+    "noul": {
+     "order": [
+      "no",
+      "yes"
+     ],
+     "fallback_text": {
+      "no": "No / false",
+      "yes": "Yes / true"
+     }
+    },
+    "score": {
+     "order": null,
+     "fallback_text": {}
+    }
+   }
+  },
+  "marker": {
+   "activation": "marker",
+   "invocation_marker": "### SYNTH",
+   "system_prompt": "You answer with one option label.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Context: {state}"
+    },
+    {
+     "role": "assistant",
+     "content": "Noted."
+    },
+    {
+     "role": "user",
+     "content": "{marker}\nAsk: {instructions}\n{options}"
+    }
+   ],
+   "option_line": "({label}) {text}",
+   "option_separator": " | ",
+   "empty_state": "nothing",
+   "labels": [
+    "1",
+    "2",
+    "3",
+    "4"
+   ],
+   "request_instructions": "reject",
+   "question_types": {
+    "choice": {
+     "order": null,
+     "fallback_text": {}
+    },
+    "noul": {
+     "order": null,
+     "fallback_text": {
+      "yes": "affirmative"
+     }
+    },
+    "score": {
+     "order": null,
+     "fallback_text": {
+      "0": "low"
+     }
+    }
+   }
+  }
+ },
+ "cases": [
+  {
+   "spec": "header",
+   "qtype": "choice",
+   "state": "Payouts failed twice.",
+   "instructions": "Which team?",
+   "options": [
+    [
+     "payments",
+     "Payout failures"
+    ],
+    [
+     "account",
+     null
+    ],
+    [
+     "other",
+     "Anything else"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "State:\nPayouts failed twice."
+    },
+    {
+     "role": "user",
+     "content": "Question:\nWhich team?\n\nOptions:\nA: Payout failures\nB: account\nC: Anything else\n\nReply with exactly one option label."
+    }
+   ],
+   "order": [
+    0,
+    1,
+    2
+   ]
+  },
+  {
+   "spec": "header",
+   "qtype": "choice",
+   "state": "",
+   "instructions": "Which team?",
+   "options": [
+    [
+     "a",
+     "x"
+    ],
+    [
+     "b",
+     "y"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "State:\n(empty)"
+    },
+    {
+     "role": "user",
+     "content": "Question:\nWhich team?\n\nOptions:\nA: x\nB: y\n\nReply with exactly one option label."
+    }
+   ],
+   "order": [
+    0,
+    1
+   ]
+  },
+  {
+   "spec": "header",
+   "qtype": "noul",
+   "state": "Payouts failed twice.",
+   "instructions": "Is it urgent?",
+   "options": [
+    [
+     "yes",
+     null
+    ],
+    [
+     "no",
+     null
+    ]
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "State:\nPayouts failed twice."
+    },
+    {
+     "role": "user",
+     "content": "Question:\nIs it urgent?\n\nOptions:\nA: No / false\nB: Yes / true\n\nReply with exactly one option label."
+    }
+   ],
+   "order": [
+    1,
+    0
+   ]
+  },
+  {
+   "spec": "header",
+   "qtype": "noul",
+   "state": "Payouts failed twice.",
+   "instructions": "Is it urgent?",
+   "options": [
+    [
+     "yes",
+     "Act today"
+    ],
+    [
+     "no",
+     "Can wait"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "State:\nPayouts failed twice."
+    },
+    {
+     "role": "user",
+     "content": "Question:\nIs it urgent?\n\nOptions:\nA: Can wait\nB: Act today\n\nReply with exactly one option label."
+    }
+   ],
+   "order": [
+    1,
+    0
+   ]
+  },
+  {
+   "spec": "header",
+   "qtype": "score",
+   "state": "ticket",
+   "instructions": "How urgent?",
+   "options": [
+    [
+     "0",
+     "can wait"
+    ],
+    [
+     "1",
+     null
+    ],
+    [
+     "2",
+     "today"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "State:\nticket"
+    },
+    {
+     "role": "user",
+     "content": "Question:\nHow urgent?\n\nOptions:\nA: can wait\nB: 1\nC: today\n\nReply with exactly one option label."
+    }
+   ],
+   "order": [
+    0,
+    1,
+    2
+   ]
+  },
+  {
+   "spec": "marker",
+   "qtype": "choice",
+   "state": "Payouts failed twice.",
+   "instructions": "Which team?",
+   "options": [
+    [
+     "payments",
+     "Payout failures"
+    ],
+    [
+     "account",
+     null
+    ],
+    [
+     "other",
+     "Anything else"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You answer with one option label."
+    },
+    {
+     "role": "user",
+     "content": "Context: Payouts failed twice."
+    },
+    {
+     "role": "assistant",
+     "content": "Noted."
+    },
+    {
+     "role": "user",
+     "content": "### SYNTH\nAsk: Which team?\n(1) Payout failures | (2) account | (3) Anything else"
+    }
+   ],
+   "order": [
+    0,
+    1,
+    2
+   ]
+  },
+  {
+   "spec": "marker",
+   "qtype": "choice",
+   "state": "",
+   "instructions": "Which team?",
+   "options": [
+    [
+     "a",
+     "x"
+    ],
+    [
+     "b",
+     "y"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You answer with one option label."
+    },
+    {
+     "role": "user",
+     "content": "Context: nothing"
+    },
+    {
+     "role": "assistant",
+     "content": "Noted."
+    },
+    {
+     "role": "user",
+     "content": "### SYNTH\nAsk: Which team?\n(1) x | (2) y"
+    }
+   ],
+   "order": [
+    0,
+    1
+   ]
+  },
+  {
+   "spec": "marker",
+   "qtype": "noul",
+   "state": "Payouts failed twice.",
+   "instructions": "Is it urgent?",
+   "options": [
+    [
+     "yes",
+     null
+    ],
+    [
+     "no",
+     null
+    ]
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You answer with one option label."
+    },
+    {
+     "role": "user",
+     "content": "Context: Payouts failed twice."
+    },
+    {
+     "role": "assistant",
+     "content": "Noted."
+    },
+    {
+     "role": "user",
+     "content": "### SYNTH\nAsk: Is it urgent?\n(1) affirmative | (2) no"
+    }
+   ],
+   "order": [
+    0,
+    1
+   ]
+  },
+  {
+   "spec": "marker",
+   "qtype": "noul",
+   "state": "Payouts failed twice.",
+   "instructions": "Is it urgent?",
+   "options": [
+    [
+     "yes",
+     "Act today"
+    ],
+    [
+     "no",
+     "Can wait"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You answer with one option label."
+    },
+    {
+     "role": "user",
+     "content": "Context: Payouts failed twice."
+    },
+    {
+     "role": "assistant",
+     "content": "Noted."
+    },
+    {
+     "role": "user",
+     "content": "### SYNTH\nAsk: Is it urgent?\n(1) Act today | (2) Can wait"
+    }
+   ],
+   "order": [
+    0,
+    1
+   ]
+  },
+  {
+   "spec": "marker",
+   "qtype": "score",
+   "state": "ticket",
+   "instructions": "How urgent?",
+   "options": [
+    [
+     "0",
+     "can wait"
+    ],
+    [
+     "1",
+     null
+    ],
+    [
+     "2",
+     "today"
+    ]
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You answer with one option label."
+    },
+    {
+     "role": "user",
+     "content": "Context: ticket"
+    },
+    {
+     "role": "assistant",
+     "content": "Noted."
+    },
+    {
+     "role": "user",
+     "content": "### SYNTH\nAsk: How urgent?\n(1) can wait | (2) 1 | (3) today"
+    }
+   ],
+   "order": [
+    0,
+    1,
+    2
+   ]
+  }
+ ]
+}
