@@ -32,6 +32,7 @@ from ...core import (
     BaseModelSubclass,
     CBlock,
     Component,
+    ComponentParseError,
     ComputedModelOutputThunk,
     Context,
     MelleaLogger,
@@ -49,6 +50,45 @@ from ...stdlib import functional as mfuncs
 from ...telemetry.context import with_context
 from ..components import Instruction, Message
 from ..context import ChatContext
+
+
+def finalize_parsed_repr(
+    result: ComputedModelOutputThunk, action: Component[S] | CBlock | ModelOutputThunk
+) -> None:
+    """Set `result.parsed_repr` by parsing it against the caller's `action`.
+
+    Sampling strategies may generate from a different component than the caller's
+    action (a repair `Message`, an S2 prompt), and the backend parses the output
+    against the component it generated from. Strategies call this so the parsed
+    type is always the one the caller's action produces.
+
+    Only a Component knows how to `.parse()` a result. A CBlock has no parse
+    semantics, and a ModelOutputThunk does not retain its originating Component —
+    only the already-parsed *value* (see ModelOutputThunk.avalue in core/base.py,
+    which stores `parsed_repr = value` for CBlock/MOT actions). So there is no
+    Component to re-parse against, even for a MOT[Component]; fall back to the raw
+    value (mirrors how backends handle non-Component actions).
+
+    If the output cannot be parsed against `action` (e.g. a model answered a
+    `@generative` call in prose), `parsed_repr` falls back to the raw value and a
+    warning is logged, so the strategy can still validate the attempt and return
+    it instead of aborting the whole sampling call.
+
+    Args:
+        result: The computed output to set `parsed_repr` on.
+        action: The action the caller asked to sample.
+    """
+    if not isinstance(action, Component):
+        result.parsed_repr = result.value  # type: ignore[assignment]
+        return
+    try:
+        result.parsed_repr = action.parse(result)
+    except ComponentParseError as e:
+        MelleaLogger.get_logger().warning(
+            f"Could not parse the sampled output against {type(action).__name__}; "
+            f"keeping the raw value. {e}"
+        )
+        result.parsed_repr = result.value  # type: ignore[assignment]
 
 
 @dataclass
@@ -476,20 +516,7 @@ class BaseSamplingStrategy(SamplingStrategy):
                 # Sampling strategies may use different components from the original
                 # action. This might cause discrepancies in the expected parsed_repr
                 # type / value. Explicitly overwrite that here.
-                # TODO: See if there's a more elegant way for this so that each sampling
-                # strategy doesn't have to re-implement it.
-                # Only a Component knows how to `.parse()` a result. A CBlock has no
-                # parse semantics, and a ModelOutputThunk does not retain its
-                # originating Component — only the already-parsed *value* (see
-                # ModelOutputThunk.avalue in core/base.py, which stores
-                # `parsed_repr = value` for CBlock/MOT actions). So there is no
-                # Component to re-parse against, even for a MOT[Component]; fall back
-                # to the raw value (mirrors how backends handle non-Component actions).
-                result.parsed_repr = (
-                    action.parse(result)
-                    if isinstance(action, Component)
-                    else result.value  # type: ignore[assignment]
-                )
+                finalize_parsed_repr(result, action)
 
                 # validation pass; validate over the caller's validation context if they
                 # supplied one, otherwise over this attempt's post-generation context.

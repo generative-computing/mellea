@@ -15,7 +15,7 @@ import pytest
 
 from mellea import generative
 from mellea.backends.ollama import OllamaModelBackend
-from mellea.core import Requirement, ValidationResult
+from mellea.core import CBlock, Requirement, ValidationResult
 from mellea.stdlib.context import ChatContext
 from mellea.stdlib.sampling.sofai import SOFAISamplingStrategy
 from mellea.stdlib.session import MelleaSession
@@ -128,6 +128,54 @@ def test_instruct_result_after_repair_parses_to_a_string(
         strategy=SOFAISamplingStrategy(s1, s2, loop_budget=3),
     )
 
+    assert out.parsed_repr == "four"
+
+
+def test_unparseable_s2_output_is_returned_with_its_raw_value(
+    chat_replies: AsyncMock,
+) -> None:
+    """A repaired or S2 reply that does not parse against the caller's component
+    does not abort the call: SOFAI still returns the S2 attempt, as before."""
+    chat_replies.side_effect = [
+        _reply('{"result": 5}'),
+        _reply("I think the answer is four."),
+    ]
+    s1, s2 = _backend("s1-model"), _backend("s2-model")
+    m = MelleaSession(s1, ctx=ChatContext())
+
+    out = add(
+        m,
+        a=2,
+        b=2,
+        requirements=[_result_is_four()],
+        strategy=SOFAISamplingStrategy(s1, s2, "best_attempt", loop_budget=1),
+    )
+
+    assert out == "I think the answer is four."
+
+
+def test_cblock_action_keeps_the_raw_value_after_repair(
+    chat_replies: AsyncMock,
+) -> None:
+    """A CBlock action has no parser, so a repaired attempt keeps the raw value."""
+    chat_replies.side_effect = [_reply("five"), _reply("four")]
+    s1, s2 = _backend("s1-model"), _backend("s2-model")
+    m = MelleaSession(s1, ctx=ChatContext())
+
+    out = m.act(
+        CBlock("Write the number four as a word."),
+        requirements=[
+            Requirement(
+                "Must say four.",
+                validation_fn=lambda ctx: ValidationResult(
+                    ctx.last_output().value == "four"
+                ),
+            )
+        ],
+        strategy=SOFAISamplingStrategy(s1, s2, loop_budget=3),
+    )
+
+    assert out.value == "four"
     assert out.parsed_repr == "four"
 
 

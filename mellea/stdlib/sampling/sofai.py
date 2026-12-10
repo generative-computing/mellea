@@ -41,6 +41,7 @@ from ...core import (
 from ...stdlib import functional as mfuncs
 from ..components import Message
 from ..context import ChatContext
+from .base import finalize_parsed_repr
 
 # Generic reasons the "simple" judge feedback strategy emits (single source
 # of truth for both the generator in _validate_with_judge_backend and this
@@ -553,8 +554,10 @@ class SOFAISamplingStrategy(SamplingStrategy):
         format: type[BaseModelSubclass] | None,
         model_options: dict | None,
         tool_calls: bool,
+        *,
+        original_action: Component[S] | CBlock | ModelOutputThunk,
+        action_is_original: bool,
         validation_ctx: Context | None = None,
-        original_action: Span | None = None,
     ) -> tuple[
         ComputedModelOutputThunk, Context, list[tuple[Requirement, ValidationResult]]
     ]:
@@ -569,11 +572,15 @@ class SOFAISamplingStrategy(SamplingStrategy):
             format: Output format for structured outputs.
             model_options: Model options for generation.
             tool_calls: Whether to use tool calls.
+            original_action: The action the caller asked to sample. The result is
+                parsed against it, so a repair `Message` or S2 prompt sent as
+                `action` does not change the parsed type. Required, so that a new
+                caller cannot fall back to parsing against `action` by omission.
+            action_is_original: Whether `action` is a copy of `original_action`. The
+                backend has then already parsed the result against an identical
+                component, so the re-parse is skipped.
             validation_ctx: Optional context to validate over. If None, validation runs over
                 the post-generation context.
-            original_action: The action the caller asked to sample. The result is
-                parsed against it, so a repair `Message` sent as `action` does not
-                change the parsed type. Defaults to `action`.
 
         Returns:
             Tuple of (result, result_context, validation_scores).
@@ -592,14 +599,9 @@ class SOFAISamplingStrategy(SamplingStrategy):
         # The backend parsed the output against `action`, which after a repair is a
         # feedback `Message` (or an S2 prompt), so `parsed_repr` would be a Message
         # instead of the type the caller's component produces. Re-parse against the
-        # original action, as the base sampling loop does. Only a Component can
-        # parse; CBlock / ModelOutputThunk actions fall back to the raw value.
-        parse_action = original_action if original_action is not None else action
-        computed_result.parsed_repr = (
-            parse_action.parse(computed_result)
-            if isinstance(parse_action, Component)
-            else computed_result.value
-        )
+        # original action, as the base sampling loop does.
+        if not action_is_original:
+            finalize_parsed_repr(computed_result, original_action)
 
         # Prepare and run validation
         reqs_for_validation = self._prepare_requirements_for_validation(
@@ -705,6 +707,7 @@ class SOFAISamplingStrategy(SamplingStrategy):
             )
             loop_count = 0
             next_action = deepcopy(action)
+            next_action_is_original = True
             next_context: Context = context
 
             show_progress = (
@@ -743,6 +746,7 @@ class SOFAISamplingStrategy(SamplingStrategy):
                     tool_calls=tool_calls,
                     validation_ctx=validation_ctx,
                     original_action=action,
+                    action_is_original=next_action_is_original,
                 )
 
                 # Store attempt
@@ -802,6 +806,7 @@ class SOFAISamplingStrategy(SamplingStrategy):
                     failed_action = next_action
                     failed_result = result
                     failed_validations = constraint_scores
+                    next_action_is_original = False
                     next_action, next_context = self.repair(
                         next_context,
                         result_ctx,
@@ -854,6 +859,9 @@ class SOFAISamplingStrategy(SamplingStrategy):
                 tool_calls=tool_calls,
                 validation_ctx=validation_ctx,
                 original_action=action,
+                # fresh_start / continue_chat send a copy of the original action;
+                # best_attempt sends a new prompt Message.
+                action_is_original=self.s2_solver_mode != "best_attempt",
             )
 
             # Store S2 attempt
