@@ -127,6 +127,50 @@ class TestHeaderTriggeredAdapter:
         assert config["decision_spec"]["messages"][0]["content"] == "State:\n{state}"
 
 
+_BROKEN_HEADER_TEMPLATES = {
+    "no_template": None,
+    "no_decision_entry": "{%- set adapter_map = {'other': {'token': '<|other|>'}} -%}",
+    "marker_style_entry": _MARKER_TEMPLATE,
+    "unparsable": "{%- set adapter_map = { -%} {% if %}",
+    "no_adapter_map": "{%- set something_else = 1 -%}",
+    "wrong_site": _HEADER_TEMPLATE.replace(
+        "'invocation_site': 'role_header'", "'invocation_site': 'assistant_header'"
+    ),
+    "no_site": _HEADER_TEMPLATE.replace(", 'invocation_site': 'role_header'", ""),
+    "wrong_invocation_text": _HEADER_TEMPLATE.replace(
+        "<|start_of_role|>user<|end_of_role|>",
+        "<|start_of_role|>assistant<|end_of_role|>",
+    ),
+    "wrong_token": _HEADER_TEMPLATE.replace("<|decision|>", "<|other|>"),
+}
+
+
+class TestHeaderTemplateIsVerified:
+    """An empty marker only skips the check when the template is a real header trigger."""
+
+    @pytest.mark.parametrize("broken", sorted(_BROKEN_HEADER_TEMPLATES))
+    def test_broken_template_still_warns(self, tmp_path, caplog, broken):
+        _model_dir(
+            tmp_path,
+            specs={"decision": _REFERENCE["specs"]["header"]},
+            template=_BROKEN_HEADER_TEMPLATES[broken],
+        )
+        with caplog.at_level(logging.WARNING):
+            discovered, skipped = _discover_embedded_adapters(str(tmp_path))
+        assert len(discovered) == 1 and skipped == {}
+        assert _warnings(caplog), f"no warning for {broken}"
+
+    def test_correct_header_template_is_silent(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            specs={"decision": _REFERENCE["specs"]["header"]},
+            template=_HEADER_TEMPLATE,
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert _warnings(caplog) == []
+
+
 class TestMarkerSpec:
     def test_matching_template_no_warning(self, tmp_path, caplog):
         _model_dir(
@@ -148,6 +192,32 @@ class TestMarkerSpec:
         with caplog.at_level(logging.WARNING):
             _discover_embedded_adapters(str(tmp_path))
         assert any("silently run on the base model" in w for w in _warnings(caplog))
+
+
+class TestFallbackIsLogged:
+    """Using the carried config is never silent."""
+
+    @pytest.mark.parametrize(
+        ("specs", "has_config", "expect"),
+        [
+            (None, False, "no config.json"),
+            (None, True, "no decision_specs"),
+            ({"other": {}}, True, "no decision_specs entry"),
+        ],
+    )
+    def test_reason_is_logged_once(self, tmp_path, caplog, specs, has_config, expect):
+        _model_dir(tmp_path, specs=specs, template=_MARKER_TEMPLATE)
+        if not has_config:
+            (tmp_path / "config.json").unlink()
+        with caplog.at_level(logging.INFO, logger="mellea"):
+            _discover_embedded_adapters(str(tmp_path))
+            _discover_embedded_adapters(str(tmp_path))
+        logged = [
+            r.getMessage()
+            for r in caplog.records
+            if "carried decider" in r.getMessage()
+        ]
+        assert len(logged) == 1 and expect in logged[0]
 
 
 class TestFallback:
