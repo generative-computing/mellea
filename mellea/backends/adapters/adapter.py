@@ -19,13 +19,14 @@ import contextlib
 import copy
 import hashlib
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, Literal, TypeAlias, TypeVar, cast
 
 import yaml
@@ -550,6 +551,25 @@ json.dump(out, sys.stdout)
 so a hostile one can only burn the child's time, which the parent bounds."""
 
 
+def _probe_environment(
+    *, windows: bool = sys.platform == "win32", environ: Mapping[str, str] = os.environ
+) -> dict[str, str]:
+    """Environment for the template probe's child: nothing inherited but what Python needs.
+
+    The template is untrusted Hub content, so the child sees no secrets.
+
+    Args:
+        windows: Whether the child runs on Windows, which needs `SYSTEMROOT` to start.
+        environ: The environment to take it from.
+
+    Returns:
+        The child's environment, empty on other platforms.
+    """
+    if windows and "SYSTEMROOT" in environ:
+        return {"SYSTEMROOT": environ["SYSTEMROOT"]}
+    return {}
+
+
 def _render_chat_template(
     template_source: str, messages: list[dict[str, str]]
 ) -> tuple[str, str]:
@@ -569,8 +589,14 @@ def _render_chat_template(
 
     Raises:
         RuntimeError: When the template cannot be rendered within the bounds,
+            when the child interpreter cannot be started (including a frozen
+            application, whose `sys.executable` would relaunch the application),
             with the reason.
     """
+    if getattr(sys, "frozen", False):
+        raise RuntimeError(
+            "this is a frozen application, whose interpreter cannot run the probe"
+        )
     request = json.dumps(
         {
             "template": template_source,
@@ -586,7 +612,12 @@ def _render_chat_template(
             capture_output=True,
             text=True,
             timeout=_TEMPLATE_PROBE_TIMEOUT_S,
+            env=_probe_environment(),
         )
+    except (OSError, TypeError, ValueError) as e:
+        raise RuntimeError(
+            f"the probe interpreter {sys.executable!r} could not be started ({e})"
+        ) from e
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
             f"rendering took longer than {_TEMPLATE_PROBE_TIMEOUT_S:g} seconds"
