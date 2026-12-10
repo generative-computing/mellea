@@ -1,0 +1,166 @@
+# Copyright IBM Corp. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Discovery of a decision adapter whose checkpoint carries `decision_specs`.
+
+Checkpoints here are synthetic: a model directory with an adapter index, an
+io.yaml, a `config.json` and a chat template.
+"""
+
+import json
+import logging
+import pathlib
+
+import pytest
+import yaml
+
+from mellea.backends.adapters.adapter import (
+    _apply_carried_decider_config,
+    _discover_embedded_adapters,
+)
+from mellea.formatters.granite.base.types import ChatCompletion
+from mellea.formatters.granite.intrinsics.input import IntrinsicsRewriter
+
+_REFERENCE = json.loads(
+    (
+        pathlib.Path(__file__).parents[2]
+        / "formatters"
+        / "granite"
+        / "testdata"
+        / "decision_spec_reference.json"
+    ).read_text()
+)
+
+_PUBLISHED = {
+    "name": "decision",
+    "model": None,
+    "response_format": None,
+    "transformations": None,
+    "instruction": None,
+    "parameters": {"max_completion_tokens": 1, "temperature": 0.0},
+    "sentence_boundaries": None,
+}
+
+_INDEX = {
+    "model_info": {"num_adapters": 1, "base_model": "test"},
+    "adapters": [
+        {
+            "adapter_index": 1,
+            "adapter_name": "decision",
+            "technology": "alora",
+            "control_token": {"token": "<|decision|>", "id": 100353},
+            "io_config": "io_configs/decision/io.yaml",
+        }
+    ],
+}
+
+_HEADER_TEMPLATE = """{%- set adapter_map = {
+    'decision': {'token': '<|decision|>', 'type': 'alora', 'invocation_text': '<|start_of_role|>user<|end_of_role|>', 'invocation_drop_chars': 17, 'invocation_site': 'role_header'}
+} -%}"""
+
+_MARKER_TEMPLATE = """{%- set adapter_map = {
+    'decision': {'token': '<|decision|>', 'type': 'alora', 'invocation_text': '### SYNTH', 'invocation_drop_chars': 3}
+} -%}"""
+
+
+def _model_dir(
+    path: pathlib.Path,
+    *,
+    specs: dict | None,
+    template: str | None,
+    published_decision_block: bool = False,
+) -> pathlib.Path:
+    (path / "adapter_index.json").write_text(json.dumps(_INDEX))
+    io_dir = path / "io_configs" / "decision"
+    io_dir.mkdir(parents=True)
+    io: dict[str, object] = dict(_PUBLISHED)
+    if published_decision_block:
+        io["decision"] = {"messages": [{"role": "user", "content": "{options}"}]}
+    (io_dir / "io.yaml").write_text(yaml.dump(io))
+    config: dict = {"model_type": "synthetic"}
+    if specs is not None:
+        config["decision_adapter"] = "decision"
+        config["decision_specs"] = specs
+    (path / "config.json").write_text(json.dumps(config))
+    if template is not None:
+        (path / "chat_template.jinja").write_text(template)
+    return path
+
+
+def _warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+class TestHeaderTriggeredAdapter:
+    @pytest.fixture
+    def model_dir(self, tmp_path):
+        return _model_dir(
+            tmp_path,
+            specs={"decision": _REFERENCE["specs"]["header"]},
+            template=_HEADER_TEMPLATE,
+            published_decision_block=True,
+        )
+
+    def test_registers_without_warning(self, model_dir, caplog):
+        with caplog.at_level(logging.WARNING):
+            discovered, skipped = _discover_embedded_adapters(str(model_dir))
+        assert skipped == {}
+        assert len(discovered) == 1
+        assert _warnings(caplog) == []
+
+    def test_no_marker_is_required_of_the_prompt(self, model_dir):
+        ((_, config),) = _discover_embedded_adapters(str(model_dir))[0]
+        assert config["invocation_text"] is None
+        rewriter = IntrinsicsRewriter(config_dict=config)
+        out = rewriter.transform(
+            ChatCompletion(messages=[]),
+            state="s",
+            question="q",
+            options=[("yes", None), ("no", None)],
+            question_type="noul",
+        )
+        assert [m.role for m in out.messages] == ["user", "user"]
+
+    def test_published_decision_block_does_not_break_loading(self, model_dir):
+        ((_, config),) = _discover_embedded_adapters(str(model_dir))[0]
+        assert "decision" not in config
+        assert config["decision_spec"]["messages"][0]["content"] == "State:\n{state}"
+
+
+class TestMarkerSpec:
+    def test_matching_template_no_warning(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            specs={"decision": _REFERENCE["specs"]["marker"]},
+            template=_MARKER_TEMPLATE,
+        )
+        with caplog.at_level(logging.WARNING):
+            discovered, _ = _discover_embedded_adapters(str(tmp_path))
+        assert discovered[0][1]["invocation_text"] == "### SYNTH"
+        assert _warnings(caplog) == []
+
+    def test_mismatching_template_still_warns(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            specs={"decision": _REFERENCE["specs"]["marker"]},
+            template=_HEADER_TEMPLATE,
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert any("silently run on the base model" in w for w in _warnings(caplog))
+
+
+class TestFallback:
+    @pytest.mark.parametrize("specs", [None, {}, {"other": {}}])
+    def test_without_a_decision_spec_the_carried_config_applies(self, tmp_path, specs):
+        _model_dir(tmp_path, specs=specs, template=_MARKER_TEMPLATE)
+        discovered, skipped = _discover_embedded_adapters(str(tmp_path))
+        expected, _ = _apply_carried_decider_config("decision", dict(_PUBLISHED))
+        assert skipped == {}
+        assert discovered[0][1] == expected
+
+    def test_an_invalid_spec_fails_loudly(self, tmp_path):
+        bad = dict(_REFERENCE["specs"]["header"], option_line="{label}")
+        _model_dir(tmp_path, specs={"decision": bad}, template=_HEADER_TEMPLATE)
+        with pytest.raises(ValueError, match="decision_specs"):
+            _discover_embedded_adapters(str(tmp_path))

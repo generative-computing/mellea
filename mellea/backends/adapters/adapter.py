@@ -18,6 +18,7 @@ import abc
 import contextlib
 import copy
 import hashlib
+import json
 import pathlib
 import shutil
 import tempfile
@@ -30,6 +31,7 @@ import yaml
 from ...core import Backend, MelleaLogger
 from ...formatters.granite import intrinsics as intrinsics
 from ...formatters.granite.intrinsics import AdapterNotFoundError
+from ...formatters.granite.intrinsics.decision_spec import DecisionSpec
 from ...formatters.granite.intrinsics.util import make_config_dict
 from ...helpers.event_loop_helper import _run_async_in_thread
 from ...plugins.manager import has_plugins, invoke_hook
@@ -408,6 +410,64 @@ def _check_decision_template_invocation(
         )
 
 
+def _merge_decider_parameters(
+    name: str, config: dict
+) -> tuple[dict | None, str | None]:
+    """Merge the carried request parameters under a decision config's published ones.
+
+    Published values win per key, `extra_body` included (merged per key too).
+
+    Args:
+        name (str): Adapter function name, for the log message.
+        config (dict): Parsed io.yaml configuration for that adapter.
+
+    Returns:
+        tuple[dict | None, str | None]: The merged parameters and None, or None
+        and the reason when the published `extra_body` is malformed.
+    """
+    logger = MelleaLogger.get_logger()
+    carried = _CARRIED_DECIDER_CONFIG
+    published_parameters = config.get("parameters") or {}
+    merged_parameters = {**carried["parameters"], **published_parameters}
+    # `extra_body` is a nested dict: a shallow merge would let a published
+    # `extra_body` replace the carried one wholesale and silently drop
+    # `chat_template_kwargs.enable_thinking`. Published wins per key.
+    published_extra_body = published_parameters.get("extra_body")
+    if published_extra_body is None:
+        # An explicit `extra_body: null` means "nothing published", not "clear
+        # the carried pin": the flat merge above would otherwise store None.
+        merged_parameters["extra_body"] = copy.deepcopy(
+            carried["parameters"]["extra_body"]
+        )
+    elif isinstance(published_extra_body, dict):
+        try:
+            merged_parameters["extra_body"] = ModelOption.merge_extra_body(
+                copy.deepcopy(carried["parameters"]["extra_body"]), published_extra_body
+            )
+        except TypeError as exc:
+            reason = f"published parameters.extra_body is malformed: {exc}"
+            logger.error(
+                "Adapter function '%s' (decision capability) not registered: "
+                "%s. Other adapters from this source are unaffected.",
+                name,
+                reason,
+            )
+            return None, reason
+    else:
+        reason = (
+            "published parameters.extra_body must be a mapping, got "
+            f"{type(published_extra_body).__name__}"
+        )
+        logger.error(
+            "Adapter function '%s' (decision capability) not registered: %s. "
+            "Other adapters from this source are unaffected.",
+            name,
+            reason,
+        )
+        return None, reason
+    return merged_parameters, None
+
+
 def _apply_carried_decider_config(
     name: str, config: dict
 ) -> tuple[dict | None, str | None]:
@@ -456,42 +516,10 @@ def _apply_carried_decider_config(
                 carried[field],
             )
 
-    published_parameters = config.get("parameters") or {}
-    merged_parameters = {**carried["parameters"], **published_parameters}
-    # `extra_body` is a nested dict: a shallow merge would let a published
-    # `extra_body` replace the carried one wholesale and silently drop
-    # `chat_template_kwargs.enable_thinking`. Published wins per key.
-    published_extra_body = published_parameters.get("extra_body")
-    if published_extra_body is None:
-        # An explicit `extra_body: null` means "nothing published", not "clear
-        # the carried pin": the flat merge above would otherwise store None.
-        merged_parameters["extra_body"] = carried["parameters"]["extra_body"]
-    elif isinstance(published_extra_body, dict):
-        try:
-            merged_parameters["extra_body"] = ModelOption.merge_extra_body(
-                carried["parameters"]["extra_body"], published_extra_body
-            )
-        except TypeError as exc:
-            reason = f"published parameters.extra_body is malformed: {exc}"
-            logger.error(
-                "Adapter function '%s' (decision capability) not registered: "
-                "%s. Other adapters from this source are unaffected.",
-                name,
-                reason,
-            )
-            return None, reason
-    else:
-        reason = (
-            "published parameters.extra_body must be a mapping, got "
-            f"{type(published_extra_body).__name__}"
-        )
-        logger.error(
-            "Adapter function '%s' (decision capability) not registered: %s. "
-            "Other adapters from this source are unaffected.",
-            name,
-            reason,
-        )
-        return None, reason
+    merged_parameters, parameters_reason = _merge_decider_parameters(name, config)
+    if merged_parameters is None:
+        assert parameters_reason is not None
+        return None, parameters_reason
     merged["parameters"] = merged_parameters
     if carried_fields_used:
         merged["provenance"] = (
@@ -516,6 +544,105 @@ def _apply_carried_decider_config(
         )
         return None, invalid_reason
     return merged, None
+
+
+def _apply_decision_spec(config: dict, spec: DecisionSpec) -> dict:
+    """Build the decision capability's config from its checkpoint `decision_specs` entry.
+
+    The prompt layout, label pool and activation marker come from the spec; the
+    request parameters (one token, greedy, no thinking) are the carried ones
+    under the published `parameters`. A published `decision:` block (the
+    unresolved form of the spec) is dropped: `config.json` holds the resolved
+    one. The carried decider fields do not apply and are not validated.
+
+    Args:
+        config (dict): Parsed io.yaml configuration of the decision adapter.
+        spec (DecisionSpec): The adapter's entry from the checkpoint's
+            `decision_specs`.
+
+    Returns:
+        dict: The configuration to register. Its `invocation_text` is the
+        spec's marker, or `None` for an adapter the chat template activates
+        from the role header, which then has no marker to check.
+
+    Raises:
+        ValueError: When the published `parameters.extra_body` is malformed.
+    """
+    merged = {k: v for k, v in config.items() if k != "decision"}
+    published = [f for f in _DECIDER_CONFIG_FIELDS if config.get(f) is not None]
+    if published:
+        MelleaLogger.get_logger().warning(
+            "Published io.yaml fields %s for the decision adapter are ignored: "
+            "the checkpoint's decision_specs define the prompt.",
+            published,
+        )
+    parameters, reason = _merge_decider_parameters(DECISION_CAPABILITY, config)
+    if parameters is None:
+        raise ValueError(f"decision adapter parameters: {reason}")
+    merged.update(
+        system_prompt=None,
+        state_template=None,
+        instruction=None,
+        transformations=[{"type": "first_token", "labels": spec.label_pool}],
+        # A one-token readout must never be constrained by guided decoding.
+        response_format=None,
+        parameters=parameters,
+        invocation_text=spec.invocation_marker or None,
+        decision_spec=spec.model_dump(),
+        provenance="prompt layout from the checkpoint's config.json decision_specs",
+    )
+    return merged
+
+
+def _checkpoint_decision_spec(
+    source: str, *, revision: str, cache_dir: str | None
+) -> DecisionSpec | None:
+    """Read the decision adapter's `decision_specs` entry from a checkpoint's config.json.
+
+    Args:
+        source: Local model directory or Hub repo ID, as passed to discovery.
+        revision: Git revision (only used for Hub lookups).
+        cache_dir: Cache directory (only used for Hub lookups).
+
+    Returns:
+        The validated spec, or `None` when the checkpoint has no `config.json` or
+        no `decision_specs` entry for the decision capability (an older
+        checkpoint, which keeps the carried decider config).
+
+    Raises:
+        ValueError: When the entry is present but not a valid spec.
+    """
+    if pathlib.Path(source).is_dir():
+        path = pathlib.Path(source) / "config.json"
+        if not path.is_file():
+            return None
+    else:
+        import huggingface_hub
+        from huggingface_hub.errors import EntryNotFoundError
+
+        try:
+            path = pathlib.Path(
+                huggingface_hub.hf_hub_download(
+                    repo_id=source,
+                    filename="config.json",
+                    revision=revision,
+                    cache_dir=cache_dir,
+                )
+            )
+        except EntryNotFoundError:
+            return None
+    with open(path, encoding="utf-8") as f:
+        checkpoint_config = json.load(f)
+    specs = checkpoint_config.get("decision_specs") or {}
+    if DECISION_CAPABILITY not in specs:
+        return None
+    try:
+        return DecisionSpec.model_validate(specs[DECISION_CAPABILITY])
+    except ValueError as e:
+        raise ValueError(
+            f"decision_specs[{DECISION_CAPABILITY!r}] in the config.json of "
+            f"{source!r} is not a valid decision spec: {e}"
+        ) from e
 
 
 def _io_config_root(model_path: pathlib.Path) -> pathlib.Path:
@@ -971,6 +1098,12 @@ def _discover_embedded_adapters(
     capability's merged `invocation_text` is checked against the served chat
     template (a WARNING, never a failure, on mismatch).
 
+    A checkpoint whose `config.json` carries `decision_specs` for the decision
+    capability replaces the carried config: the prompt is built from the spec
+    (see `_apply_decision_spec`), and a spec with no invocation marker (an
+    adapter the chat template activates from the role header) has no marker to
+    check, so no template warning applies.
+
     The raw parsed `io.yaml` config is returned alongside each adapter because
     a composed `Adapter` has no field for it and it cannot be cheaply
     re-derived later — callers that need it at generation time (see
@@ -997,7 +1130,21 @@ def _discover_embedded_adapters(
     results: list[tuple[_AdapterCore, dict]] = []
     skip_reasons: dict[str, str] = {}
     merged_invocation_text: str | None = None
+    decision_spec: DecisionSpec | None = None
+    if any(a.identity.name == DECISION_CAPABILITY for a, _ in discovered):
+        decision_spec = _checkpoint_decision_spec(
+            source, revision=revision, cache_dir=cache_dir
+        )
     for adapter, config in discovered:
+        if adapter.identity.name == DECISION_CAPABILITY and decision_spec is not None:
+            results.append((adapter, _apply_decision_spec(config, decision_spec)))
+            marker = decision_spec.invocation_marker
+            merged_invocation_text = marker or None
+            continue
+        if adapter.identity.name == DECISION_CAPABILITY:
+            # No decision_specs: the published `decision:` block, if any, is
+            # unresolved and the carried layout applies as before.
+            config = {k: v for k, v in config.items() if k != "decision"}
         merged_config, invalid_reason = _apply_carried_decider_config(
             adapter.identity.name, config
         )
