@@ -568,6 +568,25 @@ checkpoint with `decision_specs` renders, falling back to the spec's own text.
 renders for the option (`None` or empty shows the label)."""
 
 
+def _vllm_option_text(description: object) -> str:
+    """Option text as vLLM 0.32's `parse_options` hands it to Granite Switch's route.
+
+    vLLM calls `str()` on a choice description and on the yes/no descriptions
+    (and on a score level) before Granite Switch sees them, so a dict reads as
+    its Python repr (`{'k': 1}`), not JSON. This is vLLM behaviour on the
+    `/v1/systemone` path, matched here for parity. Whether the spec path should
+    keep it or render JSON as the fallback path does is an open question; this
+    is the one place to change.
+
+    Args:
+        description: The caller's description or level.
+
+    Returns:
+        The text vLLM would pass on.
+    """
+    return str(description)
+
+
 def _spec_kwargs(
     spec: DecisionSpec,
     question_type: QuestionType,
@@ -611,10 +630,15 @@ def _spec_kwargs(
     for i in presented:
         name, description, _ = options[i]
         if question_type == "score":
-            rendered.append((esc(str(description)), None))
+            rendered.append((esc(_vllm_option_text(description)), None))
         else:
             rendered.append(
-                (esc(name), None if description is None else esc(str(description)))
+                (
+                    esc(name),
+                    None
+                    if description is None
+                    else esc(_vllm_option_text(description)),
+                )
             )
     kwargs: dict[str, object] = {
         "question": esc(question),
