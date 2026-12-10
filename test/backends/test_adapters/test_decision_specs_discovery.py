@@ -97,7 +97,7 @@ class TestHeaderTriggeredAdapter:
         return _model_dir(
             tmp_path,
             specs={"decision": _REFERENCE["specs"]["header"]},
-            template=_HEADER_TEMPLATE,
+            template=_template(_ACTIVATIONS["user_header"][1]),
             published_decision_block=True,
         )
 
@@ -127,48 +127,157 @@ class TestHeaderTriggeredAdapter:
         assert config["decision_spec"]["messages"][0]["content"] == "State:\n{state}"
 
 
-_BROKEN_HEADER_TEMPLATES = {
-    "no_template": None,
-    "no_decision_entry": "{%- set adapter_map = {'other': {'token': '<|other|>'}} -%}",
-    "marker_style_entry": _MARKER_TEMPLATE,
-    "unparsable": "{%- set adapter_map = { -%} {% if %}",
-    "no_adapter_map": "{%- set something_else = 1 -%}",
-    "wrong_site": _HEADER_TEMPLATE.replace(
-        "'invocation_site': 'role_header'", "'invocation_site': 'assistant_header'"
+_TEMPLATE_BODY = """{%- set adapter_map = ENTRY_MAP -%}
+{%- set e = adapter_map.get(adapter_name) if adapter_name is defined else none -%}
+{%- set ns = namespace(body='') -%}
+{%- if e and e.type == 'lora' -%}{%- set ns.body = e.token -%}{%- endif -%}
+{%- for m in messages -%}
+{%- set content = m.content -%}
+{%- if e and e.type == 'alora' and e.get('invocation_site') != 'role_header' and loop.last -%}
+{%- set parts = content.rsplit(e.invocation_text, 1) -%}
+{%- if parts | length > 1 -%}{%- set content = parts[0] ~ e.token ~ e.invocation_text[e.invocation_drop_chars:] ~ parts[1] -%}{%- endif -%}
+{%- endif -%}
+{%- set ns.body = ns.body ~ '<|start_of_role|>' ~ m.role ~ '<|end_of_role|>' ~ content ~ '<|end_of_text|>' -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{%- set ns.body = ns.body ~ '<|start_of_role|>assistant<|end_of_role|>' -%}
+{%- if e and e.type == 'sr' -%}{%- set ns.body = ns.body ~ e.token -%}{%- endif -%}
+{%- endif -%}
+{%- if e and e.type == 'alora' and e.get('invocation_site') == 'role_header' -%}
+{%- set parts = ns.body.rsplit(e.invocation_text, 1) -%}
+{%- if parts | length > 1 -%}{%- set ns.body = parts[0] ~ e.token ~ e.invocation_text[e.invocation_drop_chars:] ~ parts[1] -%}{%- endif -%}
+{%- endif -%}
+{{- ns.body -}}"""
+"""A synthetic chat template that places an adapter's control token the way Granite
+Switch's does: a LoRA at the start, an aLoRA at its invocation text (inside the last
+turn, or at a role header), a Shadow Residual after the generation prompt."""
+
+_USER_HEADER = "<|start_of_role|>user<|end_of_role|>"
+_ASSISTANT_HEADER = "<|start_of_role|>assistant<|end_of_role|>"
+
+
+def _template(entry: str | None) -> str:
+    """The synthetic template with this `adapter_map` entry for `decision`."""
+    entry_map = "{}" if entry is None else "{'decision': " + entry + "}"
+    return _TEMPLATE_BODY.replace("ENTRY_MAP", entry_map)
+
+
+def _alora(text: str, *, site: str | None = None, drop: int = 3) -> str:
+    site_part = f", 'invocation_site': '{site}'" if site else ""
+    return (
+        "{'token': '<|decision|>', 'type': 'alora', "
+        f"'invocation_text': '{text}', 'invocation_drop_chars': {drop}{site_part}}}"
+    )
+
+
+_LORA = "{'token': '<|decision|>', 'type': 'lora'}"
+_SR = "{'token': '<|decision|>', 'type': 'sr'}"
+
+_HEADER_SPEC = _REFERENCE["specs"]["header"]
+# activation -> (spec, entry that activates it, entries that would not)
+_ACTIVATIONS = {
+    "marker": (
+        _REFERENCE["specs"]["marker"],
+        _alora("### SYNTH"),
+        [None, _alora("### OTHER"), _alora("### SYNTH").replace("decision", "x")],
     ),
-    "no_site": _HEADER_TEMPLATE.replace(", 'invocation_site': 'role_header'", ""),
-    "wrong_invocation_text": _HEADER_TEMPLATE.replace(
-        "<|start_of_role|>user<|end_of_role|>",
-        "<|start_of_role|>assistant<|end_of_role|>",
+    "start": (
+        dict(_HEADER_SPEC, activation="start"),
+        _LORA,
+        [None, _alora("### OTHER"), _LORA.replace("decision", "x")],
     ),
-    "wrong_token": _HEADER_TEMPLATE.replace("<|decision|>", "<|other|>"),
+    "user_header": (
+        _HEADER_SPEC,
+        _alora(_USER_HEADER, site="role_header", drop=17),
+        [
+            None,
+            _alora("<|start_of_role|>tool<|end_of_role|>", site="role_header", drop=17),
+            _alora(_USER_HEADER, drop=17),
+            _alora(_USER_HEADER, site="role_header", drop=17).replace("decision", "x"),
+        ],
+    ),
+    "assistant_header": (
+        _HEADER_SPEC,
+        _alora(_ASSISTANT_HEADER, site="role_header", drop=17),
+        [None, _alora("<|start_of_role|>tool<|end_of_role|>", site="role_header")],
+    ),
+    "shadow_residual": (_HEADER_SPEC, _SR, [None, _LORA.replace("lora", "other")]),
 }
 
 
-class TestHeaderTemplateIsVerified:
-    """An empty marker only skips the check when the template is a real header trigger."""
+class TestActivationIsProbed:
+    """The chat template is rendered and must place the control token for the activation."""
 
-    @pytest.mark.parametrize("broken", sorted(_BROKEN_HEADER_TEMPLATES))
-    def test_broken_template_still_warns(self, tmp_path, caplog, broken):
-        _model_dir(
-            tmp_path,
-            specs={"decision": _REFERENCE["specs"]["header"]},
-            template=_BROKEN_HEADER_TEMPLATES[broken],
-        )
+    @pytest.mark.parametrize("kind", sorted(_ACTIVATIONS))
+    def test_correct_template_is_silent(self, tmp_path, caplog, kind):
+        spec, entry, _ = _ACTIVATIONS[kind]
+        _model_dir(tmp_path, specs={"decision": spec}, template=_template(entry))
         with caplog.at_level(logging.WARNING):
             discovered, skipped = _discover_embedded_adapters(str(tmp_path))
         assert len(discovered) == 1 and skipped == {}
-        assert _warnings(caplog), f"no warning for {broken}"
+        assert _warnings(caplog) == []
 
-    def test_correct_header_template_is_silent(self, tmp_path, caplog):
+    @pytest.mark.parametrize(
+        ("kind", "which"),
+        [(k, i) for k in sorted(_ACTIVATIONS) for i in range(len(_ACTIVATIONS[k][2]))],
+    )
+    def test_broken_template_warns(self, tmp_path, caplog, kind, which):
+        spec, _, broken = _ACTIVATIONS[kind]
+        _model_dir(
+            tmp_path, specs={"decision": spec}, template=_template(broken[which])
+        )
+        with caplog.at_level(logging.WARNING):
+            discovered, _ = _discover_embedded_adapters(str(tmp_path))
+        assert len(discovered) == 1
+        assert any("silently run on the base model" in w for w in _warnings(caplog))
+
+    @pytest.mark.parametrize("kind", sorted(_ACTIVATIONS))
+    def test_missing_template_warns(self, tmp_path, caplog, kind):
+        _model_dir(tmp_path, specs={"decision": _ACTIVATIONS[kind][0]}, template=None)
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert any("no chat_template.jinja" in w for w in _warnings(caplog))
+
+    def test_marker_only_in_the_generation_prompt_warns(self, tmp_path, caplog):
         _model_dir(
             tmp_path,
-            specs={"decision": _REFERENCE["specs"]["header"]},
-            template=_HEADER_TEMPLATE,
+            specs={"decision": _REFERENCE["specs"]["marker"]},
+            template=_template(_SR),
         )
         with caplog.at_level(logging.WARNING):
             _discover_embedded_adapters(str(tmp_path))
-        assert _warnings(caplog) == []
+        assert any("not inside" in w for w in _warnings(caplog))
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "{%- set adapter_map = { -%} {% if %}",
+            "{{ messages[0].nope.deeper }}",
+            "{{ raise_exception('unsupported') }}",
+        ],
+    )
+    def test_unrenderable_template_falls_back_to_the_entry_and_says_so(
+        self, tmp_path, caplog, template
+    ):
+        _model_dir(tmp_path, specs={"decision": _HEADER_SPEC}, template=template)
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        text = " ".join(_warnings(caplog))
+        assert "adapter_map" in text or "Could not parse" in text
+
+    def test_unrenderable_template_with_a_good_entry_still_warns_once_about_rendering(
+        self, tmp_path, caplog
+    ):
+        template = (
+            "{%- set adapter_map = {'decision': "
+            + _alora(_USER_HEADER, site="role_header", drop=17)
+            + "} -%}{{ raise_exception('unsupported') }}"
+        )
+        _model_dir(tmp_path, specs={"decision": _HEADER_SPEC}, template=template)
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        warned = _warnings(caplog)
+        assert len(warned) == 1 and "Could not render" in warned[0]
 
 
 class TestMarkerSpec:
@@ -176,7 +285,7 @@ class TestMarkerSpec:
         _model_dir(
             tmp_path,
             specs={"decision": _REFERENCE["specs"]["marker"]},
-            template=_MARKER_TEMPLATE,
+            template=_template(_ACTIVATIONS["marker"][1]),
         )
         with caplog.at_level(logging.WARNING):
             discovered, _ = _discover_embedded_adapters(str(tmp_path))
@@ -187,7 +296,7 @@ class TestMarkerSpec:
         _model_dir(
             tmp_path,
             specs={"decision": _REFERENCE["specs"]["marker"]},
-            template=_HEADER_TEMPLATE,
+            template=_template(_alora("### OTHER")),
         )
         with caplog.at_level(logging.WARNING):
             _discover_embedded_adapters(str(tmp_path))

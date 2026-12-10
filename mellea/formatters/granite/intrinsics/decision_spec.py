@@ -129,6 +129,12 @@ class DecisionSpec(pydantic.BaseModel):
             raise DecisionSpecError(
                 f"{where}: option_line must use {{label}} and {{text}} once each"
             )
+        if len(self.invocation_marker) == 1:
+            # Escaping splits a marker after its first character, which cannot
+            # remove a one-character marker from caller text.
+            raise DecisionSpecError(
+                f"{where}: invocation_marker must be empty or at least two characters"
+            )
         counts = dict.fromkeys(_MESSAGE_FIELDS, 0)
         for i, message in enumerate(self.messages):
             for name in _placeholders(message.content, f"{where} messages[{i}]"):

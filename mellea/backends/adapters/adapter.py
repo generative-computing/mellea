@@ -31,7 +31,11 @@ import yaml
 from ...core import Backend, MelleaLogger
 from ...formatters.granite import intrinsics as intrinsics
 from ...formatters.granite.intrinsics import AdapterNotFoundError
-from ...formatters.granite.intrinsics.decision_spec import DecisionSpec
+from ...formatters.granite.intrinsics.decision_spec import (
+    NOUL_OPTIONS,
+    DecisionSpec,
+    render_question,
+)
 from ...formatters.granite.intrinsics.util import make_config_dict
 from ...helpers.event_loop_helper import _run_async_in_thread
 from ...plugins.manager import has_plugins, invoke_hook
@@ -262,13 +266,6 @@ def _validate_merged_decider_config(config: dict) -> str | None:
     return None
 
 
-_ROLE_HEADER_INVOCATION_TEXT = "<|start_of_role|>user<|end_of_role|>"
-"""Invocation text of a decision adapter the chat template activates from the user
-turn header (a `decision_specs` entry with `activation: generation` and no marker)."""
-
-_ROLE_HEADER_SITE = "role_header"
-"""`invocation_site` of that adapter's `adapter_map` entry in the chat template."""
-
 _CARRIED_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 """`(source, revision)` pairs whose fall back to the carried decider config is logged."""
 
@@ -279,7 +276,6 @@ def _check_decision_template_invocation(
     revision: str = "main",
     cache_dir: str | None = None,
     merged_invocation_text: str | None,
-    required_site: str | None = None,
 ) -> None:
     """Log a WARNING when the checkpoint's chat template disagrees with the merged config.
 
@@ -295,12 +291,8 @@ def _check_decision_template_invocation(
         source: Local model directory or Hub repo ID, as passed to discovery.
         revision: Git revision (only used for Hub lookups).
         cache_dir: Cache directory (only used for Hub lookups).
-        merged_invocation_text: The `invocation_text` the template must declare
-            for the decision adapter: the merged config's marker, or for a
-            header-triggered adapter the user role header. None skips the check.
-        required_site: The `invocation_site` the template's entry must declare
-            (`"role_header"` for a header-triggered adapter), or None when the
-            site is not part of the check.
+        merged_invocation_text: The `invocation_text` from the merged decider
+            config, or None when the merged config does not carry one.
     """
     logger = MelleaLogger.get_logger()
     if merged_invocation_text is None:
@@ -387,18 +379,6 @@ def _check_decision_template_invocation(
             )
             return
 
-        template_site = decision_entry.get("invocation_site")
-        if required_site is not None and template_site != required_site:
-            logger.warning(
-                "The checkpoint's chat template does not activate the decision "
-                "adapter from the %r (its invocation_site is %r). Every "
-                "decision call will silently run on the base model. Pin the "
-                "checkpoint and mellea to the same revision, or report the "
-                "mismatch.",
-                required_site,
-                template_site,
-            )
-
         template_invocation = decision_entry.get("invocation_text")
         if template_invocation != merged_invocation_text:
             logger.warning(
@@ -435,6 +415,256 @@ def _check_decision_template_invocation(
             "failed to parse chat_template.jinja at %r.",
             source,
             exc_info=True,
+        )
+
+
+def _read_chat_template_files(
+    source: str, revision: str, cache_dir: str | None
+) -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """Locate `chat_template.jinja` and `adapter_index.json` of a checkpoint.
+
+    Args:
+        source: Local model directory or Hub repo ID.
+        revision: Git revision (Hub only).
+        cache_dir: Cache directory (Hub only).
+
+    Returns:
+        `(template_path, index_path)`; each is `None` when it could not be
+        fetched (a WARNING is logged for a failed Hub fetch).
+    """
+    if pathlib.Path(source).is_dir():
+        return (
+            pathlib.Path(source) / "chat_template.jinja",
+            pathlib.Path(source) / "adapter_index.json",
+        )
+    try:
+        import huggingface_hub
+
+        return (
+            pathlib.Path(
+                huggingface_hub.hf_hub_download(
+                    repo_id=source,
+                    filename="chat_template.jinja",
+                    revision=revision,
+                    cache_dir=cache_dir,
+                )
+            ),
+            pathlib.Path(
+                huggingface_hub.hf_hub_download(
+                    repo_id=source,
+                    filename="adapter_index.json",
+                    revision=revision,
+                    cache_dir=cache_dir,
+                )
+            ),
+        )
+    except Exception:
+        MelleaLogger.get_logger().warning(
+            "Could not verify the decision adapter's activation: failed to "
+            "fetch chat_template.jinja or adapter_index.json from %r at "
+            "revision %r.",
+            source,
+            revision,
+            exc_info=True,
+        )
+        return None, None
+
+
+def _probe_messages(spec: DecisionSpec) -> list[dict[str, str]]:
+    """A question the spec renders, for probing the chat template (as Granite Switch does)."""
+    qtype = next(iter(spec.question_types))
+    names = list(NOUL_OPTIONS) if qtype == "noul" else ["first", "second"]
+    turns = render_question(
+        spec,
+        qtype=qtype,
+        state="probe state",
+        instructions="Is this a probe?",
+        options=[(n, None) for n in names],
+    )
+    return [{"role": role, "content": content} for role, content in turns]
+
+
+def _render_chat_template(
+    template_source: str, messages: list[dict[str, str]], *, add_generation_prompt: bool
+) -> str:
+    """Render a chat template the way `transformers` does, with the decision adapter named.
+
+    Uses an immutable sandbox (the template is untrusted Hub content).
+
+    Raises:
+        jinja2.TemplateError: When the template cannot be rendered here.
+    """
+    import jinja2
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    def raise_exception(message: str) -> None:
+        raise jinja2.exceptions.TemplateError(message)
+
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env.globals["raise_exception"] = raise_exception
+    env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
+    return env.from_string(template_source).render(
+        messages=messages,
+        add_generation_prompt=add_generation_prompt,
+        adapter_name=DECISION_CAPABILITY,
+        enable_thinking=False,
+        bos_token="",
+        eos_token="",
+    )
+
+
+def _check_decision_spec_activation(
+    source: str,
+    spec: DecisionSpec,
+    *,
+    revision: str = "main",
+    cache_dir: str | None = None,
+) -> None:
+    """Log a WARNING when the chat template would not activate the decision adapter.
+
+    Mirrors Granite Switch's `check_activation`: a probe question rendered from
+    the spec goes through the checkpoint's chat template with the adapter
+    named, and the adapter's control token must appear exactly once; for a
+    marker-activated adapter it must also sit inside the conversation, not
+    only in the generation prompt. That one rule covers marker, start and
+    generation placements, including a header-triggered or Shadow Residual
+    adapter. If the template cannot be rendered here, the `adapter_map` entry
+    is checked instead (present, token equal to `adapter_index.json`'s, and for a
+    marker adapter the same invocation text) and a WARNING says so. The
+    decision capability registers regardless: a false positive that disabled
+    registration would be worse than the mismatch it reports.
+
+    Args:
+        source: Local model directory or Hub repo ID, as passed to discovery.
+        spec: The checkpoint's decision spec.
+        revision: Git revision (only used for Hub lookups).
+        cache_dir: Cache directory (only used for Hub lookups).
+    """
+    logger = MelleaLogger.get_logger()
+    template_path, index_path = _read_chat_template_files(source, revision, cache_dir)
+    if template_path is None:
+        return
+    if not template_path.is_file():
+        logger.warning(
+            "Could not verify that the chat template activates the decision "
+            "adapter: no chat_template.jinja found at %r. If it does not, "
+            "decision calls will silently run on the base model.",
+            source,
+        )
+        return
+
+    control_token = f"<|{DECISION_CAPABILITY}|>"
+    if index_path is not None and index_path.is_file():
+        with open(index_path, encoding="utf-8") as f:
+            for entry in json.load(f).get("adapters", []):
+                if entry.get("adapter_name") == DECISION_CAPABILITY:
+                    control_token = (entry.get("control_token") or {}).get(
+                        "token", control_token
+                    )
+    template_source = template_path.read_text(encoding="utf-8")
+    try:
+        messages = _probe_messages(spec)
+        full = _render_chat_template(
+            template_source, messages, add_generation_prompt=True
+        )
+        inside = _render_chat_template(
+            template_source, messages, add_generation_prompt=False
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not render the chat template at %r to verify that it "
+            "activates the decision adapter (%s: %s); checking its adapter_map "
+            "entry only.",
+            source,
+            type(e).__name__,
+            e,
+        )
+        _check_adapter_map_entry(template_source, source, spec, control_token)
+        return
+
+    placed = full.count(control_token)
+    if placed != 1:
+        logger.warning(
+            "A probe question for the decision adapter renders %d %s control "
+            "tokens through the checkpoint's chat template, not one. Every "
+            "decision call will silently run on the base model. Pin the "
+            "checkpoint and mellea to the same revision, or report the "
+            "mismatch.",
+            placed,
+            control_token,
+        )
+    elif spec.activation == "marker" and inside.count(control_token) != 1:
+        logger.warning(
+            "The decision adapter's %s control token is not inside the probe "
+            "question's turns: the template does not place it at the marker %r. "
+            "Every decision call will silently run on the base model.",
+            control_token,
+            spec.invocation_marker,
+        )
+
+
+def _check_adapter_map_entry(
+    template_source: str, source: str, spec: DecisionSpec, control_token: str
+) -> None:
+    """Static fallback of `_check_decision_spec_activation`: read the `adapter_map` entry.
+
+    Args:
+        template_source: The chat template text (parsed, never rendered).
+        source: Checkpoint location, for messages.
+        spec: The checkpoint's decision spec.
+        control_token: The control token `adapter_index.json` declares.
+    """
+    logger = MelleaLogger.get_logger()
+    try:
+        import jinja2
+
+        ast = jinja2.Environment().parse(template_source)
+        adapter_map = next(
+            (
+                n.node.as_const()  # type: ignore[attr-defined]  # Assign.node is Expr at runtime; stubs say Node
+                for n in ast.find_all(jinja2.nodes.Assign)
+                if isinstance(n.target, jinja2.nodes.Name)
+                and n.target.name == "adapter_map"
+            ),
+            None,
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not parse the chat template at %r (%s: %s), so the decision "
+            "adapter's activation is unverified.",
+            source,
+            type(e).__name__,
+            e,
+        )
+        return
+    entry = (
+        adapter_map.get(DECISION_CAPABILITY) if isinstance(adapter_map, dict) else None
+    )
+    if not isinstance(entry, dict):
+        logger.warning(
+            "The chat template at %r has no %r entry in its adapter_map. Every "
+            "decision call will silently run on the base model.",
+            source,
+            DECISION_CAPABILITY,
+        )
+    elif entry.get("token") != control_token:
+        logger.warning(
+            "The chat template names control token %r for the decision "
+            "adapter, but adapter_index.json declares %r. Every decision call "
+            "will silently run on the base model.",
+            entry.get("token"),
+            control_token,
+        )
+    elif (
+        spec.invocation_marker
+        and entry.get("invocation_text") != spec.invocation_marker
+    ):
+        logger.warning(
+            "The chat template activates the decision adapter at %r, but its "
+            "spec's marker is %r. Every decision call will silently run on the "
+            "base model.",
+            entry.get("invocation_text"),
+            spec.invocation_marker,
         )
 
 
@@ -1133,12 +1363,11 @@ def _discover_embedded_adapters(
 
     A checkpoint whose `config.json` carries `decision_specs` for the decision
     capability replaces the carried config: the prompt is built from the spec
-    (see `_apply_decision_spec`). A spec with no invocation marker (an adapter
-    the chat template activates from the role header) has no marker text in the
-    prompt, so there is nothing to count; instead the template's `adapter_map`
-    entry must declare the role-header site, invocation text and control token,
-    and a WARNING is logged when it does not. A checkpoint without a spec logs
-    once, at INFO, that the carried config is used and why.
+    (see `_apply_decision_spec`), and `_check_decision_spec_activation` probes the
+    checkpoint's chat template (a WARNING when the adapter would not activate,
+    whatever its activation: marker, start, or generation, including a
+    header-triggered adapter). A checkpoint without a spec logs once, at INFO,
+    that the carried config is used and why.
 
     The raw parsed `io.yaml` config is returned alongside each adapter because
     a composed `Adapter` has no field for it and it cannot be cheaply
@@ -1166,7 +1395,6 @@ def _discover_embedded_adapters(
     results: list[tuple[_AdapterCore, dict]] = []
     skip_reasons: dict[str, str] = {}
     merged_invocation_text: str | None = None
-    required_site: str | None = None
     decision_spec: DecisionSpec | None = None
     if any(a.identity.name == DECISION_CAPABILITY for a, _ in discovered):
         decision_spec, fallback_reason = _checkpoint_decision_spec(
@@ -1183,13 +1411,9 @@ def _discover_embedded_adapters(
     for adapter, config in discovered:
         if adapter.identity.name == DECISION_CAPABILITY and decision_spec is not None:
             results.append((adapter, _apply_decision_spec(config, decision_spec)))
-            if decision_spec.invocation_marker:
-                merged_invocation_text = decision_spec.invocation_marker
-            elif decision_spec.activation == "generation":
-                # No marker text: the chat template must activate the adapter
-                # from the user role header, or every call reads the base model.
-                merged_invocation_text = _ROLE_HEADER_INVOCATION_TEXT
-                required_site = _ROLE_HEADER_SITE
+            _check_decision_spec_activation(
+                source, decision_spec, revision=revision, cache_dir=cache_dir
+            )
             continue
         if adapter.identity.name == DECISION_CAPABILITY:
             # No decision_specs: the published `decision:` block, if any, is
@@ -1213,7 +1437,6 @@ def _discover_embedded_adapters(
             revision=revision,
             cache_dir=cache_dir,
             merged_invocation_text=merged_invocation_text,
-            required_site=required_site,
         )
     return results, skip_reasons
 

@@ -149,3 +149,18 @@ def test_unanswered_question_type_raises():
 def test_invalid_spec_rejected(patch):
     with pytest.raises(ValueError):
         DecisionSpec.model_validate(_REFERENCE["specs"]["header"] | patch)
+
+
+@pytest.mark.timeout(5)
+def test_one_character_marker_is_rejected_not_looped_on():
+    block = _REFERENCE["specs"]["marker"] | {"invocation_marker": "#"}
+    with pytest.raises(ValueError, match="at least two characters"):
+        DecisionSpec.model_validate(block)
+
+
+@pytest.mark.timeout(5)
+def test_escaping_refuses_a_one_character_marker():
+    from mellea.stdlib.components.intrinsic.decisions import _escape_special_tokens
+
+    with pytest.raises(ValueError, match="too short"):
+        _escape_special_tokens("a # b", "#")
