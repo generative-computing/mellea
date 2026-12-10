@@ -66,11 +66,12 @@ _MARKER_TEMPLATE = """{%- set adapter_map = {
 def _model_dir(
     path: pathlib.Path,
     *,
+    index: dict | None = None,
     specs: dict | None,
     template: str | None,
     published_decision_block: bool = False,
 ) -> pathlib.Path:
-    (path / "adapter_index.json").write_text(json.dumps(_INDEX))
+    (path / "adapter_index.json").write_text(json.dumps(index or _INDEX))
     io_dir = path / "io_configs" / "decision"
     io_dir.mkdir(parents=True)
     io: dict[str, object] = dict(_PUBLISHED)
@@ -358,6 +359,100 @@ class TestUnrenderableTemplateFallback:
         with caplog.at_level(logging.WARNING):
             _discover_embedded_adapters(str(tmp_path))
         assert any("Could not parse" in w for w in _warnings(caplog))
+
+
+def _index_with_token(token: str) -> dict:
+    index = json.loads(json.dumps(_INDEX))
+    index["adapters"][0]["control_token"]["token"] = token
+    return index
+
+
+class TestProbeIsContained:
+    """The child interpreter is optional, isolated, and cannot take registration down."""
+
+    @staticmethod
+    def _good(tmp_path):
+        return _model_dir(
+            tmp_path,
+            specs={"decision": _HEADER_SPEC},
+            template=_template(_ACTIVATIONS["user_header"][1]),
+        )
+
+    @pytest.mark.parametrize("executable", ["", None, "/nonexistent/python"])
+    def test_unusable_interpreter_falls_back_with_one_warning(
+        self, tmp_path, caplog, monkeypatch, executable
+    ):
+        monkeypatch.setattr("sys.executable", executable)
+        self._good(tmp_path)
+        with caplog.at_level(logging.WARNING):
+            discovered, _ = _discover_embedded_adapters(str(tmp_path))
+        assert len(discovered) == 1
+        warned = _warnings(caplog)
+        assert len(warned) == 1 and "could not be started" in warned[0]
+
+    def test_frozen_application_skips_the_child(self, tmp_path, caplog, monkeypatch):
+        import subprocess
+
+        monkeypatch.setattr("sys.frozen", True, raising=False)
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("the child must not be started")
+
+        monkeypatch.setattr(subprocess, "run", forbidden)
+        self._good(tmp_path)
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        warned = _warnings(caplog)
+        assert len(warned) == 1 and "frozen application" in warned[0]
+
+    def test_child_sees_no_inherited_environment(self, monkeypatch):
+        from mellea.backends.adapters import adapter as adapter_module
+
+        monkeypatch.setenv("MELLEA_PROBE_SENTINEL", "secret")
+        monkeypatch.setattr(
+            adapter_module,
+            "_TEMPLATE_PROBE_SCRIPT",
+            "import json, os, sys\n"
+            "json.dump({'full': json.dumps(dict(os.environ)), 'inside': ''}, sys.stdout)",
+        )
+        seen, _ = adapter_module._render_chat_template("", [])
+        assert "MELLEA_PROBE_SENTINEL" not in seen
+        assert "secret" not in seen
+
+    def test_windows_child_keeps_only_systemroot(self):
+        from mellea.backends.adapters.adapter import _probe_environment
+
+        environ = {"SYSTEMROOT": "C:\\Windows", "TOKEN": "x", "PATH": "p"}
+        assert _probe_environment(windows=True, environ=environ) == {
+            "SYSTEMROOT": "C:\\Windows"
+        }
+        assert _probe_environment(windows=False, environ=environ) == {}
+
+
+class TestControlTokenComesFromTheIndex:
+    def test_index_token_counted_when_the_template_agrees(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            index=_index_with_token("<|dec|>"),
+            specs={"decision": _HEADER_SPEC},
+            template=_template(
+                _ACTIVATIONS["user_header"][1].replace("decision", "dec")
+            ),
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert _warnings(caplog) == []
+
+    def test_template_token_differing_from_the_index_warns(self, tmp_path, caplog):
+        _model_dir(
+            tmp_path,
+            index=_index_with_token("<|dec|>"),
+            specs={"decision": _HEADER_SPEC},
+            template=_template(_ACTIVATIONS["user_header"][1]),
+        )
+        with caplog.at_level(logging.WARNING):
+            _discover_embedded_adapters(str(tmp_path))
+        assert any("silently run on the base model" in w for w in _warnings(caplog))
 
 
 class TestMarkerSpec:
