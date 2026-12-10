@@ -164,3 +164,48 @@ class TestFallback:
         _model_dir(tmp_path, specs={"decision": bad}, template=_HEADER_TEMPLATE)
         with pytest.raises(ValueError, match="decision_specs"):
             _discover_embedded_adapters(str(tmp_path))
+
+
+class TestHubSource:
+    """A Hub repo ID reads config.json through `hf_hub_download`."""
+
+    @pytest.fixture
+    def hub(self, tmp_path, monkeypatch):
+        import huggingface_hub
+
+        from mellea.backends.adapters import adapter as adapter_module
+
+        model_dir = _model_dir(
+            tmp_path,
+            specs={"decision": _REFERENCE["specs"]["header"]},
+            template=_HEADER_TEMPLATE,
+        )
+        local = adapter_module._embedded_adapters_from_model_directory(model_dir)
+        monkeypatch.setattr(
+            adapter_module, "_embedded_adapters_from_source", lambda *a, **k: local
+        )
+        return huggingface_hub, model_dir, monkeypatch
+
+    def test_spec_is_read_from_the_downloaded_config(self, hub):
+        huggingface_hub, model_dir, monkeypatch = hub
+        requested: list[str] = []
+
+        def download(*, repo_id, filename, **_):
+            requested.append(filename)
+            return str(model_dir / filename)
+
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+        discovered, _ = _discover_embedded_adapters("org/synthetic-switch")
+        assert "config.json" in requested
+        assert discovered[0][1]["invocation_text"] is None
+
+    def test_missing_config_json_keeps_the_carried_config(self, hub):
+        huggingface_hub, _, monkeypatch = hub
+        from huggingface_hub.errors import EntryNotFoundError
+
+        def download(*, repo_id, filename, **_):
+            raise EntryNotFoundError(f"{filename} not found")
+
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+        discovered, _ = _discover_embedded_adapters("org/synthetic-switch")
+        assert discovered[0][1]["invocation_text"] == "### DECISION"
