@@ -17,6 +17,7 @@ from ....core.utils import MelleaLogger
 from ..base.io import ChatCompletionRewriter
 from ..base.optional import import_optional
 from ..base.types import (
+    AssistantMessage,
     ChatCompletion,
     DocumentMessage,
     SystemMessage,
@@ -26,6 +27,7 @@ from ..base.types import (
 
 # Local
 from .constants import TOP_LOGPROBS, TOP_LOGPROBS_MAX
+from .decision_spec import DecisionSpec, QuestionType, render_question
 from .util import make_config_dict
 
 _MISSING_STATE = object()
@@ -136,6 +138,13 @@ def _render_state_value(state: object) -> str:
     if isinstance(state, (dict, list)):
         return json.dumps(state, ensure_ascii=False)
     return str(state)
+
+
+def _render_spec_state(state: object) -> str:
+    """Render a decision `state` as text; empty values give `""` (the spec's sentinel)."""
+    if state in ("", None, {}, []):
+        return ""
+    return _render_state_value(state)
 
 
 def sentence_delimiter(tag: str, sentence_num: int) -> str:
@@ -311,6 +320,11 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
             message from the reserved `state` format kwarg.
         invocation_text (str | None): Optional activation marker. When present,
             the marker must occur exactly once across the final messages.
+        decision_spec (DecisionSpec | None): Optional checkpoint-declared
+            decision prompt layout. When present, the messages are rendered
+            from it (from the `question`, `options` and `question_type`
+            format kwargs) instead of from `system_prompt`, `state_template`
+            and `instruction`.
     """
 
     config: dict
@@ -354,6 +368,9 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
 
     invocation_text: str | None
     """Optional activation marker that must appear exactly once per request."""
+
+    decision_spec: DecisionSpec | None
+    """Optional checkpoint-declared decision prompt layout."""
 
     def __init__(
         self,
@@ -405,8 +422,18 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
         self.system_prompt = self.config["system_prompt"]
         self.state_template = self.config["state_template"]
         self.invocation_text = self.config["invocation_text"]
+        raw_spec = self.config["decision_spec"]
+        self.decision_spec = (
+            None if raw_spec is None else DecisionSpec.model_validate(raw_spec)
+        )
         self._first_token = (
             _first_token_labels(self.config["transformations"]) is not None
+        )
+        # The decision layout marks the decision capability: a checkpoint's
+        # `decision_spec`, or the carried (or published) decider config's
+        # `state_template`. A one-token classifier without either is not one.
+        self._is_decision = self._first_token and (
+            self.decision_spec is not None or self.state_template is not None
         )
 
         # `state` is a reserved format kwarg: it is consumed by
@@ -573,7 +600,9 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
 
         Both would be appended to the trained system prompt by the chat
         template of a Switch-style model, changing the layout the decision
-        adapter was trained on.
+        adapter was trained on. Only a decision capability, recognised by its
+        decision layout (`_is_decision`), is checked: another one-token
+        classifier slot (for example one that reads documents) is not.
 
         Args:
             chat_completion (ChatCompletion): Argument to `_transform()`.
@@ -601,6 +630,48 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
                 "template and break the one-token readout. Pass the document "
                 "text as the state instead."
             )
+
+    def _decision_spec_messages(
+        self, chat_completion: ChatCompletion, state: object, kwargs: dict
+    ) -> list:
+        """Messages of one decision question, rendered from the checkpoint's spec.
+
+        Args:
+            chat_completion (ChatCompletion): Argument to `_transform()`.
+            state (object): The reserved `state` kwarg, or `_MISSING_STATE`
+                when the conversation itself is the state.
+            kwargs (dict): Format kwargs: `question` (str), `options` (a list
+                of `(name, description-or-None)`) and `question_type`.
+
+        Returns:
+            list: The incoming conversation followed by the rendered turns,
+            with the spec's system prompt (if any) replacing incoming ones.
+
+        Raises:
+            ValueError: If a required kwarg is missing.
+        """
+        assert self.decision_spec is not None
+        missing = [
+            k for k in ("question", "options", "question_type") if k not in kwargs
+        ]
+        if missing:
+            raise ValueError(
+                f"Missing argument(s) for the intrinsic's decision spec: {missing}"
+            )
+        question_type: QuestionType = kwargs["question_type"]
+        turns = render_question(
+            self.decision_spec,
+            qtype=question_type,
+            state=None if state is _MISSING_STATE else _render_spec_state(state),
+            instructions=kwargs["question"],
+            options=[(name, description) for name, description in kwargs["options"]],
+        )
+        messages = chat_completion.messages.copy()
+        if turns and turns[0][0] == "system":
+            messages = self._replace_system_messages(messages, turns[0][1])
+            turns = turns[1:]
+        rendered: dict[str, type] = {"user": UserMessage, "assistant": AssistantMessage}
+        return [*messages, *(rendered[role](content=text) for role, text in turns)]
 
     def _replace_system_messages(self, messages: list, system_prompt: str) -> list:
         """Drop all system-role messages and insert the configured one at index 0.
@@ -642,7 +713,7 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
     ) -> ChatCompletion:
         edits: dict = {}
 
-        if self._first_token:
+        if self._is_decision:
             self._reject_decision_incompatibilities(chat_completion)
 
         if self.sentence_boundaries:
@@ -658,7 +729,11 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
         # The reserved `state` kwarg is consumed by `state_template` rendering
         # and never reaches the instruction template's format arguments.
         state = kwargs.pop("state", _MISSING_STATE)
-        if state is not _MISSING_STATE and self.state_template is None:
+        if (
+            state is not _MISSING_STATE
+            and self.state_template is None
+            and self.decision_spec is None
+        ):
             raise ValueError(
                 "A 'state' argument was passed, but the intrinsic's "
                 "configuration declares no 'state_template' to render it. This "
@@ -666,7 +741,11 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
                 "stop passing 'state'."
             )
 
-        if (
+        if self.decision_spec is not None:
+            edits["messages"] = self._decision_spec_messages(
+                chat_completion, state, kwargs
+            )
+        elif (
             self.instruction is not None
             or self.state_template is not None
             or self.system_prompt is not None
@@ -705,7 +784,9 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
         # content containing the marker) means it would activate at the wrong
         # position.
         final_messages = edits.get("messages", chat_completion.messages)
-        if self.state_template is not None and not final_messages:
+        if (
+            self.state_template is not None or self.decision_spec is not None
+        ) and not final_messages:
             raise ValueError(
                 "The intrinsic's rewriter produced no messages. A "
                 "state_template capability requires at least the state and "

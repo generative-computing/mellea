@@ -125,7 +125,8 @@ print(route.probabilities)  # {"payments": 0.982, "account": 0.003, "other": 0.0
 all options. Only the descriptions are sent to the model; the keys are
 yours. Ties break to the first key in insertion order.
 
-You can pass between 2 and 10 options. If you need more than 10
+You can pass between 2 and 10 options, or up to 26 when the checkpoint
+publishes a wider label pool in its `decision_specs`. If you need more
 categories, consider splitting into a two-level hierarchy.
 
 ## Rate on a scale
@@ -216,8 +217,9 @@ print(answer.probability)  # 0.940
 ```
 
 The conversation's messages go directly to the model as the state.
-Mellea still adds the trained system prompt and the decision turn
-around them, but no separate state block is inserted. One caveat: the
+Mellea still adds the decision turn around them (and the trained system
+prompt, when the checkpoint's layout has one), but no separate state block
+is inserted. One caveat: the
 adapter was trained to judge a single block of text, not a multi-turn
 dialogue, so check long conversations on your own examples. For those, you
 may get better results by extracting the key facts into a summary string
@@ -258,9 +260,13 @@ at 20 or more (20 is the default). If set lower, the server returns an HTTP 400 
 the decision call asks for 20 logprobs.
 
 **Invocation marker in your text.** The adapter activates at the
-string `### DECISION` in the prompt. If that string appears in your
-state, question, or option descriptions, the call raises
-`AloraActivationError`. Reword the offending text.
+string `### DECISION` in the prompt (a checkpoint may declare another
+marker, or none when the chat template activates the adapter from the turn
+header). With the built-in layout, if the marker appears in your state,
+question, or option descriptions, the call raises `AloraActivationError`;
+reword the offending text. When the checkpoint publishes `decision_specs`,
+Mellea escapes the marker in your text instead, as Granite Switch's own
+serving route does.
 
 ## Summary
 
