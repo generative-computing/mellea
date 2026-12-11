@@ -445,6 +445,82 @@ class TestDecisionIncompatibilities:
         assert len(out.messages) == 3
 
 
+def _decision_spec_rewriter() -> IntrinsicsRewriter:
+    from mellea.backends.adapters.adapter import _apply_decision_spec
+    from mellea.formatters.granite.intrinsics.decision_spec import DecisionSpec
+
+    spec = DecisionSpec.model_validate(
+        {
+            "activation": "generation",
+            "messages": [
+                {"role": "user", "content": "State:\n{state}"},
+                {"role": "user", "content": "{instructions}\n{options}"},
+            ],
+            "question_types": {"choice": {}},
+        }
+    )
+    return IntrinsicsRewriter(
+        config_dict=_apply_decision_spec(_published_config(), spec)
+    )
+
+
+def _classifier_rewriter(**overrides: object) -> IntrinsicsRewriter:
+    """A one-token classifier that is not the decision capability (no decision layout)."""
+    config: dict = {
+        "name": "answerability",
+        "model": None,
+        "response_format": None,
+        "transformations": [
+            {"type": "first_token", "labels": ["answerable", "unanswerable"]}
+        ],
+        "instruction": "Is the question answerable from the documents?",
+        "parameters": {"max_completion_tokens": 1, "temperature": 0.0},
+        "sentence_boundaries": None,
+    }
+    config.update(overrides)
+    return IntrinsicsRewriter(config_dict=config)
+
+
+_DOCS_REQUEST = {
+    "messages": [{"role": "user", "content": "Where is it?"}],
+    "extra_body": {"documents": [Document(text="A document.", doc_id="0")]},
+}
+
+
+class TestRejectionIsScopedToDecisions:
+    """Only a decision layout rejects tools and documents; other first_token slots do not."""
+
+    @pytest.mark.parametrize("make", [_rewriter, _decision_spec_rewriter])
+    def test_decision_layouts_still_reject_tools(self, make):
+        request = ChatCompletion(
+            messages=[],
+            tools=[ToolDefinition(name="lookup", description="Look things up.")],
+        )
+        with pytest.raises(ValueError, match="tools"):
+            make().transform(request, **_choose_kwargs())
+
+    @pytest.mark.parametrize("make", [_rewriter, _decision_spec_rewriter])
+    def test_decision_layouts_still_reject_documents(self, make):
+        with pytest.raises(ValueError, match="documents"):
+            make().transform(
+                ChatCompletion.model_validate(_DOCS_REQUEST), **_choose_kwargs()
+            )
+
+    def test_non_decision_first_token_accepts_documents(self):
+        out = _classifier_rewriter().transform(
+            ChatCompletion.model_validate(_DOCS_REQUEST)
+        )
+        assert out.extra_body is not None and out.extra_body.documents
+
+    def test_non_decision_first_token_passes_tools_through(self):
+        # As every non-decision capability does: this check adds nothing.
+        tool = ToolDefinition(name="lookup", description="Look things up.")
+        out = _classifier_rewriter().transform(
+            ChatCompletion(messages=[{"role": "user", "content": "q"}], tools=[tool])
+        )
+        assert out.tools is not None and [t.name for t in out.tools] == ["lookup"]
+
+
 # ---------------------------------------------------------------------------
 # Output processing: FirstTokenChoice and the raw-mode gate
 # ---------------------------------------------------------------------------
