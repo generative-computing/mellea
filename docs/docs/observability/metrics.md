@@ -323,6 +323,14 @@ hooks fired by `AdapterMixin.adapter_scope()` and
 | `mellea.adapter_function.phase_duration` | Histogram | `name`, `phase` | Lifecycle phase duration, in seconds |
 | `mellea.adapter_function.parse_failures` | Counter | `name`, `revision` | LocalFile/PEFT: calls that raised `AdapterSchemaMismatchError` *while still inside* `adapter_scope()` — see the known gap below. Embedded/Granite Switch: not subject to that gap — a malformed (non-JSON) response fires `outcome="schema_error"` directly, with no `adapter_scope()` involved |
 
+A learnable function (`mellea.stdlib.learnable`) reports the calls its body
+answers, its teacher's, as invocations too, with `binding_type="teacher"`
+and `adapter_type="teacher"`, and an output that is not JSON matching its
+schema as `outcome="schema_error"`. They are counted under the function's
+name, the name its trained adapter later reports under, so one series
+follows the function from teacher to adapter; filter on `binding_type` to
+tell them apart.
+
 `revision` reports the *resolved* revision actually used, not the raw value
 passed in: for a `LocalFileBinding` constructed with `revision=None` (the
 default for a catalog adapter), `adapter_scope()` resolves it to the
