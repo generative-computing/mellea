@@ -828,6 +828,238 @@ async def test_post_processing_plain_answer_not_misfiled_when_prompt_closed() ->
     assert mot.value == "just the answer"
 
 
+_OPEN_PROMPT = f"<｜Assistant｜>{hf_backend._THINK_OPEN_TAG}\n"
+
+
+async def _post_process_without_thinking_var(
+    value: str,
+    *,
+    prompt_tail: str = _OPEN_PROMPT,
+    length_stop: bool = False,
+    model_options: dict | None = None,
+    _format=None,
+    backend: LocalHFBackend | None = None,
+    decode_calls: list[int] | None = None,
+) -> ModelOutputThunk:
+    """Run post_processing for a template that declares no thinking variable.
+
+    The prompt decodes to `prompt_tail`; the default ends in an open `<think>`,
+    the way DeepSeek-R1-Distill's template renders the generation prompt. With
+    `length_stop`, the last generated token is not EOS and the cap is reached,
+    so `finish_reasons == ["length"]`; otherwise generation ends on EOS.
+    """
+    if backend is None:
+        backend = _make_backend(thinking_template_var=None)
+        object.__setattr__(backend, "_warned_about", set())
+
+    def _decode(ids, **_kwargs):
+        if decode_calls is not None:
+            decode_calls.append(1)
+        return prompt_tail
+
+    object.__setattr__(backend._tokenizer, "decode", _decode)
+    object.__setattr__(backend._tokenizer, "eos_token_id", 2 if length_stop else 9)
+    mot = ModelOutputThunk(value=value)
+    mot.raw.response = _hf_output(prompt_len=3, gen_ids=(7, 8, 9))
+    mot._call.action = CBlock("test")
+    mot._call.model_options = {
+        ModelOption.MAX_NEW_TOKENS: 3 if length_stop else 100,
+        **(model_options or {}),
+    }
+
+    await backend.post_processing(
+        mot,
+        conversation=[],
+        _format=_format,
+        tool_calls=False,
+        tools={},
+        seed=None,
+        input_ids=torch.tensor([[1, 2, 3]]),
+    )
+    return mot
+
+
+async def test_no_thinking_var_splits_when_prompt_opens_think() -> None:
+    """An always-thinking template that declares no thinking var but opens `<think>`
+    in the generation prompt still gets its reasoning split out."""
+    mot = await _post_process_without_thinking_var("reasoning here</think>the answer")
+
+    assert mot.thinking == "reasoning here"
+    assert mot.value == "the answer"
+
+
+@pytest.mark.parametrize(
+    "prompt_tail",
+    [
+        "<｜Assistant｜>",
+        f"<｜Assistant｜>{hf_backend._THINK_OPEN_TAG}{hf_backend._THINK_CLOSE_TAG}",
+    ],
+    ids=["no-think-tag", "closed-think-block"],
+)
+async def test_no_thinking_var_answer_mentioning_close_tag_not_split(
+    prompt_tail: str,
+) -> None:
+    """Without a declared var, an answer that mentions `</think>` stays whole when
+    the prompt did not leave a `<think>` block open."""
+    value = "Use the </think> tag to close a reasoning block."
+    mot = await _post_process_without_thinking_var(value, prompt_tail=prompt_tail)
+
+    assert mot.thinking is None
+    assert mot.value == value
+
+
+_PHI_PROMPT = "<|user|>What is 17 * 24?<|end|><|assistant|>"
+
+
+async def test_no_thinking_var_splits_when_output_opens_think() -> None:
+    """A model that opens its own `<think>` block at the start of its output (e.g.
+    Phi-4-mini-reasoning, whose prompt ends at `<|assistant|>`) gets split, without
+    decoding the prompt."""
+    decode_calls: list[int] = []
+    mot = await _post_process_without_thinking_var(
+        "<think>\nreasoning here\n</think>\n\nThe answer is 408.",
+        prompt_tail=_PHI_PROMPT,
+        decode_calls=decode_calls,
+    )
+
+    assert decode_calls == []
+    assert mot.thinking == "reasoning here"
+    assert mot.value == "The answer is 408."
+
+
+async def test_no_thinking_var_truncated_output_opened_reasoning_goes_to_thinking() -> (
+    None
+):
+    """Reasoning the model opened itself and that hit the token limit before
+    `</think>` goes to thinking, as Phi-4-mini-reasoning does on a long problem."""
+    mot = await _post_process_without_thinking_var(
+        "<think>\nOkay, so I need to multiply 17 by 24. Let's see,",
+        prompt_tail=_PHI_PROMPT,
+        length_stop=True,
+    )
+
+    assert mot.generation.finish_reasons == ["length"]
+    assert mot.thinking == "Okay, so I need to multiply 17 by 24. Let's see,"
+    assert mot.value == ""
+
+
+async def test_no_thinking_var_uses_native_parse_once_gate_passes() -> None:
+    """With no thinking var, a tokenizer that declares a `response_template` still
+    gets the native parse once the open-block gate passes, ahead of string splitting."""
+    backend = _make_backend(thinking_template_var=None)
+    object.__setattr__(backend, "_warned_about", set())
+    object.__setattr__(backend._tokenizer, "response_template", {"fields": {}})
+    object.__setattr__(
+        backend._tokenizer,
+        "parse_response",
+        lambda ids, **_kw: {"thinking": "native plan", "content": "native answer"},
+    )
+
+    mot = await _post_process_without_thinking_var(
+        "<think>string plan</think>string answer",
+        prompt_tail=_PHI_PROMPT,
+        backend=backend,
+    )
+
+    assert mot.thinking == "native plan"
+    assert mot.value == "native answer"
+
+
+async def test_no_thinking_var_think_tag_mid_answer_not_split() -> None:
+    """An output-opened block only counts at the very start: an answer that mentions
+    both tags mid-text, on a prompt that did not open `<think>`, stays whole."""
+    value = "Wrap reasoning as <think>...</think> and then give the answer."
+    mot = await _post_process_without_thinking_var(value, prompt_tail=_PHI_PROMPT)
+
+    assert mot.thinking is None
+    assert mot.value == value
+
+
+async def test_no_thinking_var_eos_without_close_tag_skips_prompt_decode() -> None:
+    """A plain answer that ends on EOS with no `</think>` can't be split, so the
+    prompt is never decoded."""
+    decode_calls: list[int] = []
+    mot = await _post_process_without_thinking_var(
+        "The answer is 408.", decode_calls=decode_calls
+    )
+
+    assert mot.generation.finish_reasons == ["stop"]
+    assert decode_calls == []
+    assert mot.thinking is None
+    assert mot.value == "The answer is 408."
+
+
+async def test_no_thinking_var_truncated_reasoning_decodes_prompt_once() -> None:
+    """Truncated reasoning on a prompt-opened block goes to thinking, and the prompt
+    decode the gate and the splitter both need runs only once."""
+    decode_calls: list[int] = []
+    mot = await _post_process_without_thinking_var(
+        "step one, and then I", length_stop=True, decode_calls=decode_calls
+    )
+
+    assert mot.generation.finish_reasons == ["length"]
+    assert decode_calls == [1]
+    assert mot.thinking == "step one, and then I"
+    assert mot.value == ""
+
+
+async def test_no_thinking_var_structured_output_stays_in_value() -> None:
+    """Structured output is never split, even when the prompt opened `<think>`."""
+    from pydantic import BaseModel
+
+    class _Answer(BaseModel):
+        answer: int
+
+    mot = await _post_process_without_thinking_var(
+        '{"answer": 408}', length_stop=True, _format=_Answer
+    )
+
+    assert mot.thinking is None
+    assert mot.value == '{"answer": 408}'
+
+
+async def test_no_thinking_var_splits_despite_thinking_false_and_warns_once(
+    caplog,
+) -> None:
+    """`THINKING=False` can't reach a template with no thinking var. When the prompt
+    still opens `<think>`, the reasoning is split anyway and a warning, logged once
+    per backend, says the option had no effect."""
+    import logging
+
+    backend = _make_backend(thinking_template_var=None)
+    object.__setattr__(backend, "_warned_about", set())
+
+    with caplog.at_level(logging.WARNING, logger="mellea"):
+        for _ in range(2):
+            mot = await _post_process_without_thinking_var(
+                "reasoning</think>the answer",
+                model_options={ModelOption.THINKING: False},
+                backend=backend,
+            )
+            assert mot.thinking == "reasoning"
+            assert mot.value == "the answer"
+
+    ignored = [
+        r for r in caplog.records if "THINKING=False had no effect" in r.getMessage()
+    ]
+    assert len(ignored) == 1
+
+
+async def test_declared_thinking_var_false_not_split_even_when_prompt_opens_think() -> (
+    None
+):
+    """A template that declares a thinking var keeps the explicit-False rule: the
+    prompt-open signal does not override it."""
+    backend = _make_backend(thinking_template_var="think")
+    value = "reasoning</think>the answer"
+    mot = await _post_process_without_thinking_var(
+        value, model_options={ModelOption.THINKING: False}, backend=backend
+    )
+
+    assert mot.thinking is None
+    assert mot.value == value
+
+
 def _hf_output(prompt_len: int = 3, gen_ids=(7, 8, 9)):
     from transformers.generation.utils import GenerateDecoderOnlyOutput
 
