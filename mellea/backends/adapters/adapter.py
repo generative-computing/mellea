@@ -2091,7 +2091,7 @@ class AdapterMixin(Backend, abc.ABC):
                     return a
         return None
 
-    def _find_requirement_check_adapter(
+    def _find_requirement_adapter(
         self, adapter_name: str, *, explicit: bool
     ) -> "_AdapterCore | None":
         """Return the adapter to validate a requirement with, or `None` for LLM-as-a-judge.

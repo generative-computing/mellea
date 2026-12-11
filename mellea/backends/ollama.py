@@ -985,12 +985,6 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 reroute_to_alora = self.default_to_constraint_checking_alora
                 adapter_name = "requirement-check"
 
-                # Check this before the adapter search below: an LLMaJRequirement
-                # never reroutes, so there's no reason to pay for a resolve_adapter()
-                # download (io.yaml fetch from the Hub) on its account.
-                if issubclass(type(action), LLMaJRequirement):
-                    reroute_to_alora = False
-
                 if isinstance(action, ALoraRequirement):
                     reroute_to_alora = True
                     adapter_name = action.intrinsic_name
@@ -1001,10 +995,16 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
+                # Check this before the adapter search below: an LLMaJRequirement
+                # never reroutes, so there's no reason to pay for a resolve_adapter()
+                # download (io.yaml fetch from the Hub) on its account.
+                if issubclass(type(action), LLMaJRequirement):
+                    reroute_to_alora = False
+
                 # An explicit ALoraRequirement runs whatever is registered under its
                 # name; the automatic reroute runs only an aLoRA or a prompt.
                 alora_req_adapter = (
-                    self._find_requirement_check_adapter(
+                    self._find_requirement_adapter(
                         adapter_name, explicit=isinstance(action, ALoraRequirement)
                     )
                     if reroute_to_alora
@@ -1029,7 +1029,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                             f"defaulting to regular generation: {e}"
                         )
                     else:
-                        alora_req_adapter = self._find_requirement_check_adapter(
+                        alora_req_adapter = self._find_requirement_adapter(
                             adapter_name, explicit=isinstance(action, ALoraRequirement)
                         )
                 # An adapter can be warm (added via add_adapter()) without a
@@ -1056,7 +1056,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                         "generation"
                     )
                     alora_req_adapter = None
-                if alora_req_adapter is None:
+                if alora_req_adapter is None and reroute_to_alora:
                     if isinstance(action, ALoraRequirement):
                         raise ValueError(
                             f"cannot validate an ALoraRequirement: backend {self} has "
