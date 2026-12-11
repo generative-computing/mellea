@@ -753,8 +753,9 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             `SimpleLRUCache(0, on_evict=_cleanup_kv_cache)`.
         custom_config (TransformersTorchConfig | None): Override for
             tokenizer/model/device; if provided, `model_id` is not used for loading.
-        default_to_constraint_checking_alora (bool): If `False`, aLoRA constraint
-            checking is deactivated; mainly for benchmarking and debugging.
+        default_to_constraint_checking_alora (bool): If `False`, deactivates
+            automatic rerouting of a plain `Requirement` to the
+            `requirement-check` adapter; mainly for benchmarking and debugging.
         load_embedded_adapters (bool): If `True`, register adapter functions
             embedded in the Granite Switch checkpoint named by `adapter_source`
             (or `model_id` when `adapter_source` is not set). Requires the
@@ -1021,14 +1022,19 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                # Check if a requirement-check (or AloraRequirement specified) adapter
-                # exists. An explicit ALoraRequirement runs whatever is registered
-                # under its name; the automatic reroute only takes an aLoRA.
-                search_types = (
-                    None if isinstance(action, ALoraRequirement) else ("alora",)
+                if issubclass(type(action), LLMaJRequirement):
+                    reroute_to_alora = False
+
+                # An explicit ALoraRequirement runs whatever is registered under its
+                # name; the automatic reroute runs only an aLoRA or a prompt.
+                alora_req_adapter = (
+                    self._find_requirement_adapter(
+                        adapter_name, explicit=isinstance(action, ALoraRequirement)
+                    )
+                    if reroute_to_alora
+                    else None
                 )
-                alora_req_adapter = self._find_adapter(adapter_name, search_types)
-                if alora_req_adapter is None:
+                if alora_req_adapter is None and reroute_to_alora:
                     if isinstance(action, ALoraRequirement):
                         raise ValueError(
                             f"cannot validate an ALoraRequirement: backend {self} has "
@@ -1037,14 +1043,11 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                         )
                     reroute_to_alora = False
 
-                if issubclass(type(action), LLMaJRequirement):
-                    reroute_to_alora = False
-
                 # The requirement-check adapter judges the last assistant turn of the
                 # conversation it is given, and this path never renders the requirement
                 # template -- so unlike LLM-as-a-judge it has no inlined copy of the output
                 # to fall back on. A context that renders nothing leaves it nothing to judge.
-                adapter_view = ctx.view_for_generation()
+                adapter_view = ctx.view_for_generation() if reroute_to_alora else None
                 if reroute_to_alora and not adapter_view:
                     # `None` means the history is non-linear and cannot be rendered at all;
                     # `[]` means it renders, but to nothing. Neither gives the adapter an

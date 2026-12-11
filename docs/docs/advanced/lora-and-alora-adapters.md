@@ -248,15 +248,16 @@ Any adapter-function call (`core.requirement_check`, `rag.*`, …) resolves and 
 an adapter for its capability implicitly; you do not have to call
 `backend.add_adapter()` yourself. Once a `requirement-check` adapter is registered,
 whether explicitly or by an earlier adapter-function call, Mellea automatically routes
-`req()` validation calls through it rather than falling back to LLM-as-a-judge.
+`req()` validation calls through it rather than falling back to LLM-as-a-judge, provided
+it is an aLoRA or a prompt.
 
 On a Granite 4.1 model that adapter can be an aLoRA. Which path a `validate()` call takes
 therefore depends on the model, and on whether an adapter-function call registered one
 earlier in the session. To keep LLM-as-a-judge regardless, set
 `backend.default_to_constraint_checking_alora = False` (exception 1 below).
 
-The rule is: use the most specific available method. In practice this means the aLoRA
-adapter is preferred whenever one is loaded, with three exceptions:
+The rule is: use the registered `requirement-check` adapter when it is an aLoRA or a
+prompt (see [Prompt fallback](intrinsics.md#prompt-fallback)), with three exceptions:
 
 1. `backend.default_to_constraint_checking_alora` is set to `False` — the adapter
    is loaded but routing is suppressed for the entire backend instance.
@@ -264,21 +265,20 @@ adapter is preferred whenever one is loaded, with three exceptions:
    asking for LLM-as-a-judge regardless of what adapters are loaded.
 3. The adapter is unavailable (a plain `Requirement` only) — Mellea falls back
    to LLM-as-a-judge automatically. This covers the adapter not being registered
-   at all, and an aLoRA that is registered but proven unable to activate for this prompt
-   (see [aLoRA activation is not guaranteed by
+   at all, a registered LoRA, and an aLoRA that is registered but proven unable to
+   activate for this prompt (see [aLoRA activation is not guaranteed by
    loading](#alora-activation-is-not-guaranteed-by-loading)).
+
+A registered LoRA is skipped: `validate()` logs a one-time warning and uses
+LLM-as-a-judge. To run the LoRA anyway, use an explicit `ALoraRequirement("…")`. Ollama
+cannot read an adapter's type from a model tag and assumes the catalog's preferred type,
+so on Ollama a tag that bundles the `requirement-check` LoRA is treated as the aLoRA and
+routed.
 
 If the adapter runs but its output fails schema validation, `validate()` does not
 fall back. Instead it surfaces the schema error on `ValidationResult.error` and
 fails the check closed (`bool(result)` is `False`), so callers can tell an
 unparsable adapter response apart from an ordinary "requirement not met".
-
-The automatic routing matches only an aLoRA. A [prompt fallback](intrinsics.md#prompt-fallback)
-registers a `"prompt"` binding, which the routing skips: intrinsic helpers run the prompt,
-and `Requirement.validate()` falls back to LLM-as-a-judge. To route validation through
-the prompt, register it first with
-`backend.resolve_adapter("requirement-check", adapter_types=(AdapterType.PROMPT,))`,
-then use an explicit `ALoraRequirement("…")`.
 
 If you want to force the adapter path even when using `generate_from_context`
 directly (bypassing the normal `validate()` call), use `ALoraRequirement` from
