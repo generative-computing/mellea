@@ -429,6 +429,12 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
         self._first_token = (
             _first_token_labels(self.config["transformations"]) is not None
         )
+        # The decision layout marks the decision capability: a checkpoint's
+        # `decision_spec`, or the carried (or published) decider config's
+        # `state_template`. A one-token classifier without either is not one.
+        self._is_decision = self._first_token and (
+            self.decision_spec is not None or self.state_template is not None
+        )
 
         # `state` is a reserved format kwarg: it is consumed by
         # `state_template` rendering, never by the instruction template. Reject
@@ -594,7 +600,9 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
 
         Both would be appended to the trained system prompt by the chat
         template of a Switch-style model, changing the layout the decision
-        adapter was trained on.
+        adapter was trained on. Only a decision capability, recognised by its
+        decision layout (`_is_decision`), is checked: another one-token
+        classifier slot (for example one that reads documents) is not.
 
         Args:
             chat_completion (ChatCompletion): Argument to `_transform()`.
@@ -705,7 +713,7 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
     ) -> ChatCompletion:
         edits: dict = {}
 
-        if self._first_token:
+        if self._is_decision:
             self._reject_decision_incompatibilities(chat_completion)
 
         if self.sentence_boundaries:
