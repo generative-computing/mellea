@@ -104,8 +104,8 @@ def test_sampling_result_context_ends_with_the_selected_output() -> None:
     assert len(m.ctx.as_list()) == 2
 
 
-def test_retry_generates_against_the_repaired_context() -> None:
-    """A retry is generated with the context returned by `repair`."""
+def test_retry_passes_the_repaired_context_to_the_raw_call() -> None:
+    """The repaired context is passed through to the raw call."""
     backend = _RecordingOllama()
     repaired_ctx = ChatContext().add(Message("user", "repair note"))
 

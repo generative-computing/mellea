@@ -185,9 +185,8 @@ class BudgetForcingSamplingStrategy(RejectionSamplingStrategy):
                 assert isinstance(backend, OllamaModelBackend), (
                     "Only ollama backend supported with budget forcing"
                 )
-                # run a generation pass with budget forcing
-                # Generate against the context the last repair returned, not the
-                # original one, so a repair that changes the context is honored.
+                # run a generation pass with budget forcing; the raw path does not
+                # render `ctx` into the prompt, so only `next_action` shapes it
                 result = await think_budget_forcing(
                     backend,
                     next_action,
