@@ -161,6 +161,64 @@ def test_has_python_code_listing_ignores_non_python_tags(tag):
     assert result.as_bool() is False
 
 
+def test_has_python_code_listing_fence_indented_in_list():
+    """A fence indented under a list item is found and its code dedented."""
+    ctx = from_model(
+        "Steps:\n\n1. Write the function:\n\n"
+        "   ```python\n   def f():\n       return 1\n   print(f())\n   ```\n"
+    )
+    result = _has_python_code_listing(ctx)
+    assert result.as_bool() is True
+    assert result.reason == "def f():\n    return 1\nprint(f())"
+
+
+def test_has_python_code_listing_untagged_block_after_tagged_block():
+    """The closing fence of a tagged block is not read as an untagged opening."""
+    ctx = from_model(
+        "Install:\n\n```bash\npip install numpy\n```\n\n"
+        "Then:\n\n```\nimport numpy as np\nprint(np.zeros(2))\n```\n"
+    )
+    result = _has_python_code_listing(ctx)
+    assert result.as_bool() is True
+    assert result.reason == "import numpy as np\nprint(np.zeros(2))"
+
+
+def test_has_python_code_listing_info_string_after_tag():
+    """Words after the language tag in the info string do not hide the block."""
+    ctx = from_model('```python title="main.py"\nprint(1)\n```\n')
+    result = _has_python_code_listing(ctx)
+    assert result.as_bool() is True
+    assert result.reason == "print(1)"
+
+
+def test_has_python_code_listing_skips_empty_fence():
+    """An empty fence does not swallow the fence of the next block."""
+    ctx = from_model("```python\n```\n\n```python\nprint(2)\n```\n")
+    result = _has_python_code_listing(ctx)
+    assert result.as_bool() is True
+    assert result.reason == "print(2)"
+
+
+def test_has_python_code_listing_inline_code_before_block():
+    """Backticks closing inline code at the end of a line are not a fence."""
+    ctx = from_model(
+        "Run ```pip install numpy``` first, then call ``main``\n"
+        "```python\nprint(3)\n```\n"
+    )
+    result = _has_python_code_listing(ctx)
+    assert result.as_bool() is True
+    assert result.reason == "print(3)"
+
+
+def test_has_python_code_listing_nested_fence_in_docstring():
+    """A fence indented inside the code, as in a docstring, does not end the block."""
+    code = 'def f():\n    """Example:\n\n        ```python\n        f()\n        ```\n    """\n    return 1'
+    ctx = from_model(f"```python\n{code}\n```\n")
+    result = _has_python_code_listing(ctx)
+    assert result.as_bool() is True
+    assert result.reason == code
+
+
 # endregion
 
 # region: Safe mode tests (default behavior)
