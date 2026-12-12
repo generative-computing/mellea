@@ -24,7 +24,7 @@ from ...core import (
     log_context,
 )
 from ...stdlib import functional as mfuncs
-from .base import RejectionSamplingStrategy
+from .base import RejectionSamplingStrategy, finalize_parsed_repr
 from .sampling_algos import think_budget_forcing
 
 
@@ -207,13 +207,7 @@ class BudgetForcingSamplingStrategy(RejectionSamplingStrategy):
                 # Sampling strategies may use different components from the original
                 # action. This might cause discrepancies in the expected parsed_repr
                 # type / value. Explicitly overwrite that here.
-                # CBlocks and ModelOutputThunks have no `.parse`, so fall back to the
-                # raw value (mirrors how backends handle non-Component actions).
-                result.parsed_repr = (
-                    action.parse(result)
-                    if isinstance(action, Component)
-                    else result.value
-                )
+                parse_scores = finalize_parsed_repr(result, action)
 
                 # validation pass; validate over the caller's validation context if they
                 # supplied one, otherwise over this attempt's post-generation context.
@@ -231,7 +225,7 @@ class BudgetForcingSamplingStrategy(RejectionSamplingStrategy):
                 val_scores = await val_scores_co
 
                 # match up reqs with scores
-                constraint_scores = list(zip(requirements, val_scores))
+                constraint_scores = list(zip(requirements, val_scores)) + parse_scores
                 await self._emit_sampling_iteration(
                     sampling_id=sampling_id,
                     iteration=loop_count,

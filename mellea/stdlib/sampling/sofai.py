@@ -600,8 +600,11 @@ class SOFAISamplingStrategy(SamplingStrategy):
         # feedback `Message` (or an S2 prompt), so `parsed_repr` would be a Message
         # instead of the type the caller's component produces. Re-parse against the
         # original action, as the base sampling loop does.
-        if not action_is_original:
-            finalize_parsed_repr(computed_result, original_action)
+        parse_scores = (
+            []
+            if action_is_original
+            else finalize_parsed_repr(computed_result, original_action)
+        )
 
         # Prepare and run validation
         reqs_for_validation = self._prepare_requirements_for_validation(
@@ -615,7 +618,7 @@ class SOFAISamplingStrategy(SamplingStrategy):
             format=None,
             model_options=model_options,
         )
-        constraint_scores = list(zip(reqs, val_scores))
+        constraint_scores = list(zip(reqs, val_scores)) + parse_scores
 
         return computed_result, result_ctx, constraint_scores
 

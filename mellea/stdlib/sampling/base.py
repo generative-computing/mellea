@@ -54,7 +54,7 @@ from ..context import ChatContext
 
 def finalize_parsed_repr(
     result: ComputedModelOutputThunk, action: Component[S] | CBlock | ModelOutputThunk
-) -> None:
+) -> list[tuple[Requirement, ValidationResult]]:
     """Set `result.parsed_repr` by parsing it against the caller's `action`.
 
     Sampling strategies may generate from a different component than the caller's
@@ -70,25 +70,39 @@ def finalize_parsed_repr(
     value (mirrors how backends handle non-Component actions).
 
     If the output cannot be parsed against `action` (e.g. a model answered a
-    `@generative` call in prose), `parsed_repr` falls back to the raw value and a
-    warning is logged, so the strategy can still validate the attempt and return
-    it instead of aborting the whole sampling call.
+    `@generative` call in prose), `parsed_repr` falls back to the raw value and the
+    parse error is returned as a failing validation, so the strategy counts the
+    attempt as failed (and can repair it with the error as feedback) instead of
+    aborting the whole sampling call or reporting success on a value of the wrong
+    type.
 
     Args:
         result: The computed output to set `parsed_repr` on.
         action: The action the caller asked to sample.
+
+    Returns:
+        An empty list if the output parsed (or there is no Component to parse
+        against); otherwise one failing `(Requirement, ValidationResult)` pair
+        describing the parse error, to add to the attempt's validation results.
     """
     if not isinstance(action, Component):
         result.parsed_repr = result.value  # type: ignore[assignment]
-        return
+        return []
     try:
         result.parsed_repr = action.parse(result)
     except ComponentParseError as e:
         MelleaLogger.get_logger().warning(
             f"Could not parse the sampled output against {type(action).__name__}; "
-            f"keeping the raw value. {e}"
+            f"keeping the raw value and failing the attempt. {e}"
         )
         result.parsed_repr = result.value  # type: ignore[assignment]
+        failure = ValidationResult(False, reason=str(e))
+        parse_req = Requirement(
+            "The output must be in the expected output format.",
+            validation_fn=lambda _ctx: failure,
+        )
+        return [(parse_req, failure)]
+    return []
 
 
 @dataclass
@@ -516,7 +530,7 @@ class BaseSamplingStrategy(SamplingStrategy):
                 # Sampling strategies may use different components from the original
                 # action. This might cause discrepancies in the expected parsed_repr
                 # type / value. Explicitly overwrite that here.
-                finalize_parsed_repr(result, action)
+                parse_scores = finalize_parsed_repr(result, action)
 
                 # validation pass; validate over the caller's validation context if they
                 # supplied one, otherwise over this attempt's post-generation context.
@@ -533,7 +547,7 @@ class BaseSamplingStrategy(SamplingStrategy):
                 )
                 val_scores = await val_scores_co
 
-                constraint_scores = list(zip(requirements, val_scores))
+                constraint_scores = list(zip(requirements, val_scores)) + parse_scores
                 all_validations_passed = all(bool(s[1]) for s in constraint_scores)
                 await self._emit_sampling_iteration(
                     sampling_id=sampling_id,
