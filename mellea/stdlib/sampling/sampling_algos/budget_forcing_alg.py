@@ -96,9 +96,10 @@ async def think_budget_forcing(
         prompt += start_think_token
         responses.append(start_think_token)
 
-    # Generate thinking portion
-    if model_options is None:
-        model_options = dict()
+    # Generate thinking portion. Work on a copy: the budget is enforced by
+    # rewriting the token limit between sub-calls, and those edits must not leak
+    # into the caller's dict (which the sampling strategy reuses for validation).
+    model_options = dict(model_options) if model_options is not None else dict()
     model_options["n"] = 1
     if think_max_tokens is None:
         think_max_tokens = 0

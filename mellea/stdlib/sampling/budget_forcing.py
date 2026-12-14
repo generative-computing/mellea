@@ -185,23 +185,28 @@ class BudgetForcingSamplingStrategy(RejectionSamplingStrategy):
                 assert isinstance(backend, OllamaModelBackend), (
                     "Only ollama backend supported with budget forcing"
                 )
-                # run a generation pass with budget forcing
+                # run a generation pass with budget forcing; the raw path does not
+                # render `ctx` into the prompt, so only `next_action` shapes it
                 result = await think_budget_forcing(
                     backend,
                     next_action,
-                    ctx=context,
+                    ctx=next_context,
                     format=format,
                     tool_calls=tool_calls,
                     think_max_tokens=self.think_max_tokens,
                     answer_max_tokens=self.answer_max_tokens,
                     start_think_token=self.start_think_token,
                     end_think_token=self.end_think_token,
+                    begin_response_token=self.begin_response_token,
                     think_more_suffix=self.think_more_suffix,
                     answer_suffix=self.answer_suffix,
                     model_options=model_options,
                 )
-                result_ctx = next_context
                 await result.avalue()
+                # Record this attempt in its context the way
+                # `Backend.generate_from_context` does, so the context returned to
+                # the session holds the action and its output.
+                result_ctx = next_context.add(next_action).add(result)
                 result = ComputedModelOutputThunk(result)
 
                 # Sampling strategies may use different components from the original
