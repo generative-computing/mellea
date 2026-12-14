@@ -340,7 +340,9 @@ class ChatContext(Context):
 
         Walks the history from newest to oldest, accumulating items until
         adding the next item would exceed the budget. The returned list is in
-        chronological order (oldest-first), matching `as_list` behaviour.
+        chronological order (oldest-first), matching `as_list` behaviour. Tool
+        results at its start whose tool call did not fit are dropped too,
+        since chat APIs reject a tool result without its call.
 
         Each item's token count starts as an estimate of about 4 characters
         per token (see `_estimate_tokens`), using the string produced by
@@ -404,6 +406,16 @@ class ChatContext(Context):
                 scale,
             )
         collected.reverse()
+        # Dropping the oldest items can leave tool results whose tool call was
+        # dropped; providers reject those, so drop them too.
+        orphaned = _leading_orphan_tool_results(collected) if dropped else 0
+        if orphaned:
+            logger.debug(
+                "Context truncated: also dropped %d tool result(s) whose tool call "
+                "did not fit in the budget.",
+                orphaned,
+            )
+            collected = collected[orphaned:]
         return collected
 
 
@@ -496,6 +508,34 @@ def _rebuild_chat_context(
         _configure(new)
         ctx = new
     return ctx
+
+
+def _leading_orphan_tool_results(kept: list[Span]) -> int:
+    """Return how many tool results at the start of `kept` lost their tool call.
+
+    Truncating a history keeps a suffix of it, so the only tool results that can
+    be cut off from the assistant turn that requested them are the ones at the
+    very start of the kept part. Chat APIs reject such a result: OpenAI answers
+    `messages with role 'tool' must be a response to a preceding message with
+    'tool_calls'`, and Anthropic and Gemini refuse a tool result with no matching
+    tool call.
+
+    Args:
+        kept (list[Span]): The kept suffix of the history, oldest first.
+
+    Returns:
+        int: The number of leading items of `kept` that are tool results.
+    """
+    from mellea.stdlib.components.chat import Message  # deferred: circular import
+
+    count = 0
+    while (
+        count < len(kept)
+        and isinstance(kept[count], Message)
+        and cast("Message", kept[count]).role == "tool"
+    ):
+        count += 1
+    return count
 
 
 def _estimate_tokens(item: Span, formatter: TemplateFormatter | None) -> int:

@@ -27,7 +27,10 @@ from mellea.core import CBlock, Context, ModelOutputThunk, Span
 from mellea.core.backend import Backend
 from mellea.core.utils import MelleaLogger
 from mellea.stdlib.components.chat import Message, ToolMessage
-from mellea.stdlib.context.chat import _rebuild_chat_context
+from mellea.stdlib.context.chat import (
+    _leading_orphan_tool_results,
+    _rebuild_chat_context,
+)
 from mellea.stdlib.context.simple import SimpleContext
 
 if TYPE_CHECKING:
@@ -233,7 +236,10 @@ class WindowCompactor(InlineCompactor):
     a protected prefix; the size limit is then applied to the body that
     remains. The total context length after compaction is
     `len(prefix) + min(size, body_len)`. `size` counts only body
-    components.
+    components. If the window would start with tool results whose tool
+    call falls outside it, those results are dropped as well, since chat
+    APIs reject a tool result without its call; the body can then be
+    shorter than `size`.
 
     When the body is already at or below `size`, `ctx` is returned
     unchanged so the original linked-list and `previous_node` chain are
@@ -282,6 +288,9 @@ class WindowCompactor(InlineCompactor):
             return ctx
 
         keep_body = full[pin_end:][-self.size :] if self.size > 0 else []
+        # A window that starts inside a tool exchange would keep tool results
+        # whose tool call was cut; providers reject those, so drop them too.
+        keep_body = keep_body[_leading_orphan_tool_results(keep_body) :]
         compacted = full[:pin_end] + keep_body
         return _rebuild_chat_context(
             compacted,
@@ -510,7 +519,10 @@ class LLMSummarizeCompactor:
         Returns:
             A new `ChatContext` containing the prefix, a single summary
             `Message` produced by the backend, and the most-recent
-            `keep_n` body components verbatim. Returns `ctx` unchanged
+            `keep_n` body components verbatim. Tool results at the start
+            of those `keep_n` whose tool call is being summarised are
+            summarised with it rather than kept, since chat APIs reject a
+            tool result without its call. Returns `ctx` unchanged
             when the body is already at or below `keep_n` in length, or
             when the backend call fails (see Note).
 
@@ -565,6 +577,13 @@ class LLMSummarizeCompactor:
 
         old = body[: -self.keep_n] if self.keep_n > 0 else body
         recent = body[-self.keep_n :] if self.keep_n > 0 else []
+        # The summary message goes right before `recent`, so tool results at
+        # its start would lose their tool call to the summary and be rejected
+        # by the provider. Summarise them together with their call instead.
+        orphaned = _leading_orphan_tool_results(recent)
+        if orphaned:
+            old = old + recent[:orphaned]
+            recent = recent[orphaned:]
 
         # Render `old` to text the LLM can consume. This is intentionally a
         # text-only rendering: image and document attachments on Messages are

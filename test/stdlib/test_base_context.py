@@ -274,6 +274,39 @@ def test_view_for_generation_token_context_length_limit_truncates():
     assert str(result[-1]).endswith("6")
 
 
+def test_view_for_generation_token_budget_drops_tool_result_without_its_call():
+    # Items: m0, call, result, m1, m2, each estimated at about 25-30 tokens.
+    # A budget of 97 fits the newest three: result, m1, m2. Sending result
+    # without the call that requested it is rejected by chat APIs, so it must
+    # be dropped along with its call.
+    from mellea.stdlib.components.chat import ToolMessage
+
+    call = ModelToolCall(name="get_weather", func=MagicMock(), args={"city": "x" * 100})
+    call.tool_call_id = "call_1"
+    call_turn = ModelOutputThunk(value="", tool_calls=[call])
+    result = ToolMessage(
+        role="tool",
+        content="r" * 100,
+        tool_output="r" * 100,
+        name=call.name,
+        args=call.args,
+        tool=call,
+    )
+    ctx = ChatContext(token_context_length_limit=130)
+    for item in (
+        CBlock("x" * 100 + "0"),
+        call_turn,
+        result,
+        CBlock("x" * 100 + "1"),
+        CBlock("x" * 100 + "2"),
+    ):
+        ctx = ctx.add(item)
+    view = ctx.view_for_generation()
+    assert view is not None
+    assert result not in view
+    assert [str(v)[-1] for v in view] == ["1", "2"]
+
+
 def test_view_for_generation_token_context_length_limit_beats_model():
     # Explicit token limit should override the model-derived one.
     # Model has a large context; token_context_length_limit=130 forces truncation.

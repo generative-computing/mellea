@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 
-from mellea.core.base import ModelOutputThunk
-from mellea.stdlib.components.chat import Message
+from mellea.core.base import ModelOutputThunk, ModelToolCall
+from mellea.stdlib.components.chat import Message, ToolMessage
 from mellea.stdlib.context import (
     ChatContext,
     Compactor,
@@ -25,6 +27,42 @@ from mellea.stdlib.context.compactor import _last_usage_tokens
 
 def _msg(i: int) -> Message:
     return Message(role="user", content=f"m{i}")
+
+
+def _tool_call_turn(call_id: str) -> ModelOutputThunk:
+    """An assistant turn that only calls a tool, as a chat backend records it."""
+    call = ModelToolCall(name="get_weather", func=MagicMock(), args={"city": "Paris"})
+    call.tool_call_id = call_id
+    mot = ModelOutputThunk(value="", tool_calls=[call])
+    return mot
+
+
+def _tool_result(call: ModelOutputThunk) -> ToolMessage:
+    """The tool message answering the first tool call of `call`."""
+    assert call.tool_calls
+    tc = call.tool_calls[0]
+    return ToolMessage(
+        role="tool",
+        content="18C",
+        tool_output="18C",
+        name=tc.name,
+        args=tc.args,
+        tool=tc,
+    )
+
+
+def _assert_no_orphan_tool_results(items: list) -> None:
+    """Every tool message must follow an assistant turn that made a tool call."""
+    for i, item in enumerate(items):
+        if isinstance(item, Message) and item.role == "tool":
+            j = i - 1
+            while j >= 0 and isinstance(items[j], Message) and items[j].role == "tool":
+                j -= 1
+            assert j >= 0, f"tool message at {i} starts the history"
+            prev = items[j]
+            assert isinstance(prev, ModelOutputThunk) and prev.tool_calls, (
+                f"tool message at {i} follows {prev!r}, not a tool call"
+            )
 
 
 def _thunk(total_tokens: int, value: str = "") -> ModelOutputThunk:
@@ -150,6 +188,26 @@ class TestWindowCompactor:
     def test_negative_size_raises(self):
         with pytest.raises(ValueError):
             WindowCompactor(size=-1)
+
+    def test_window_does_not_keep_tool_result_without_its_call(self):
+        # user, call_1, result_1, user, call_2, result_2: a window of 4 would
+        # start at result_1 and send it without the turn that requested it.
+        call_1 = _tool_call_turn("call_1")
+        call_2 = _tool_call_turn("call_2")
+        ctx = ChatContext(window_size=4)
+        for item in (
+            _msg(0),
+            call_1,
+            _tool_result(call_1),
+            _msg(1),
+            call_2,
+            _tool_result(call_2),
+        ):
+            ctx = ctx.add(item)
+        items = ctx.as_list()
+        _assert_no_orphan_tool_results(items)
+        assert items[0].content == "m1"
+        assert items[-1].content == "18C"
 
     def test_size_zero_clears_body(self):
         # Regression: `[-0:]` evaluates to `[0:]` in Python, which would keep
@@ -780,6 +838,21 @@ class TestLLMSummarizeCompactor:
         assert items[1].content == "m4"
         assert items[2].content == "m5"
         assert scripted_summary_backend.calls == 1
+
+    def test_tool_result_is_summarised_with_its_call(self, scripted_summary_backend):
+        # keep_n=2 would keep result_1 and m1 and summarise call_1 away.
+        call_1 = _tool_call_turn("call_1")
+        comp = LLMSummarizeCompactor(default_backend=scripted_summary_backend, keep_n=2)
+        ctx = ChatContext(window_size=10_000)
+        for item in (_msg(0), call_1, _tool_result(call_1), _msg(1)):
+            ctx = ctx.add(item)
+        items = comp.compact(ctx, backend=scripted_summary_backend).as_list()
+        _assert_no_orphan_tool_results(items)
+        assert len(items) == 2
+        assert "[CONTEXT SUMMARY]" in items[0].content
+        assert items[1].content == "m1"
+        # The tool result went into the summary prompt, not into the void.
+        assert "tool (get_weather): 18C" in scripted_summary_backend.last_action_content
 
     def test_pin_predicate_preserves_prefix(self, scripted_summary_backend):
         comp = LLMSummarizeCompactor(
