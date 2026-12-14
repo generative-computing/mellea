@@ -19,6 +19,10 @@ response_format: |
     "type": "object"
   }
 transformations: null
+# Invocation sequence the aLoRA activates on. Without this field the adapter
+# never activates (AloraActivationError). Must match alora_invocation_tokens.
+instruction: |-
+  <|start_of_role|>check_requirement<|end_of_role|>
 parameters:
   # Current LoRA can be quite verbose in its explanations.
   max_completion_tokens: 1024
