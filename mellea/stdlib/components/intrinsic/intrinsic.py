@@ -31,6 +31,11 @@ class Intrinsic(Component[str]):
             must be registered with the backend before use.
         intrinsic_kwargs (dict | None): Optional keyword arguments required by
             the intrinsic at invocation time.
+        io_config (dict | None): The `io.yaml` the call declares, for an
+            adapter function that has no adapter yet (an `AdapterFunction`
+            before training). A backend's `render_request` renders the call
+            with it when no adapter of this name is registered; generating
+            still needs a registered adapter, whose own `io.yaml` then wins.
 
     Attributes:
         metadata: The intrinsic metadata fetched from the catalog, or a
@@ -42,11 +47,15 @@ class Intrinsic(Component[str]):
             `intrinsic.metadata.repo_id`) should treat an empty `repo_id` as
             "no catalog entry", not as a real value.
         intrinsic_kwargs (dict): Keyword arguments passed to the intrinsic.
+        io_config (dict | None): The `io.yaml` the call declares, if any.
         intrinsic_name (str): User-visible name of this intrinsic (property).
     """
 
     def __init__(
-        self, intrinsic_name: str, intrinsic_kwargs: dict | None = None
+        self,
+        intrinsic_name: str,
+        intrinsic_kwargs: dict | None = None,
+        io_config: dict | None = None,
     ) -> None:
         """Initialize Intrinsic by fetching metadata for the named intrinsic from the catalog."""
         try:
@@ -67,6 +76,7 @@ class Intrinsic(Component[str]):
         if intrinsic_kwargs is None:
             intrinsic_kwargs = {}
         self.intrinsic_kwargs = intrinsic_kwargs
+        self.io_config = io_config
 
     @property
     def intrinsic_name(self):

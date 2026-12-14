@@ -131,6 +131,35 @@ result = m.instruct(
 )
 ```
 
+## Tools in the `io.yaml`
+
+An adapter trained on conversations that declare tools saw those
+declarations in its prompt: the chat template renders them. Two optional
+`io.yaml` fields serve it the same way:
+
+```yaml
+tools:  # the OpenAI tool schemas the adapter was trained with
+  - type: function
+    function:
+      name: get_state
+      description: The game's current state.
+      parameters: {type: object, properties: {}}
+tool_choice: none  # sent to OpenAI-compatible servers; "none" when absent
+```
+
+- `tools` is sent when a call passes no tools of its own; a call's own tools
+  replace it.
+- `tool_choice` defaults to `"none"`: the adapter reads the declarations but
+  is not expected to call them, and vLLM rejects a request that declares
+  tools without a `tool_choice` unless it was started with
+  `--enable-auto-tool-choice`. The Hugging Face backend's chat template
+  takes no `tool_choice`, so it is not used there.
+
+A one-token decision adapter (an `io.yaml` with a `first_token`
+transformation) cannot declare tools: decision calls refuse them, because
+the trained decision prompt has no tool block (see
+[One-token decisions](./09-one-token-decisions.md)).
+
 ## What replaced the old approach
 
 The removed `CustomIntrinsicAdapter` shim did two things under the hood
