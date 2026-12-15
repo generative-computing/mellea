@@ -15,7 +15,7 @@ import pytest
 
 from mellea import generative
 from mellea.backends.ollama import OllamaModelBackend
-from mellea.core import CBlock, Requirement, ValidationResult
+from mellea.core import CBlock, Context, Requirement, ValidationResult
 from mellea.stdlib.components.genstub import RequirementsNotMetWarning
 from mellea.stdlib.context import ChatContext
 from mellea.stdlib.sampling import MultiTurnStrategy
@@ -60,11 +60,18 @@ def chat_replies() -> Iterator[AsyncMock]:
 def add(a: int, b: int) -> int: ...
 
 
+def _last_value(ctx: Context) -> str | None:
+    """The value of the reply being validated."""
+    last = ctx.last_output()
+    assert last is not None
+    return last.value
+
+
 def _result_is_four() -> Requirement:
     return Requirement(
         "The result must be 4.",
         validation_fn=lambda ctx: ValidationResult(
-            '"result": 4' in str(ctx.last_output().value)
+            '"result": 4' in str(_last_value(ctx))
         ),
     )
 
@@ -122,9 +129,7 @@ def test_instruct_result_after_repair_parses_to_a_string(
         requirements=[
             Requirement(
                 "Must say four.",
-                validation_fn=lambda ctx: ValidationResult(
-                    ctx.last_output().value == "four"
-                ),
+                validation_fn=lambda ctx: ValidationResult(_last_value(ctx) == "four"),
             )
         ],
         strategy=SOFAISamplingStrategy(s1, s2, loop_budget=3),
@@ -133,7 +138,7 @@ def test_instruct_result_after_repair_parses_to_a_string(
     assert out.parsed_repr == "four"
 
 
-def test_unparseable_s2_output_is_returned_with_its_raw_value(
+def test_unparsable_s2_output_is_returned_with_its_raw_value(
     chat_replies: AsyncMock,
 ) -> None:
     """A repaired or S2 reply that does not parse against the caller's component
@@ -162,8 +167,7 @@ def _mentions_four() -> Requirement:
     return Requirement(
         "The answer must be four.",
         validation_fn=lambda ctx: ValidationResult(
-            "four" in str(ctx.last_output().value)
-            or '"result": 4' in str(ctx.last_output().value)
+            "four" in str(_last_value(ctx)) or '"result": 4' in str(_last_value(ctx))
         ),
     )
 
@@ -172,7 +176,7 @@ def _sent_text(call) -> str:
     return " ".join(str(msg) for msg in call.kwargs["messages"])
 
 
-def test_unparseable_reply_fails_the_attempt_even_if_requirements_pass(
+def test_unparsable_reply_fails_the_attempt_even_if_requirements_pass(
     chat_replies: AsyncMock,
 ) -> None:
     """A repaired reply that passes the requirements but does not parse is a failed
@@ -200,7 +204,7 @@ def test_unparseable_reply_fails_the_attempt_even_if_requirements_pass(
     assert "Invalid JSON" in _sent_text(chat_replies.await_args_list[2])
 
 
-def test_multiturn_unparseable_reply_after_repair_is_a_failed_attempt(
+def test_multiturn_unparsable_reply_after_repair_is_a_failed_attempt(
     chat_replies: AsyncMock,
 ) -> None:
     """MultiTurnStrategy generates attempts 2+ from a feedback `Message`; a prose
@@ -241,9 +245,7 @@ def test_cblock_action_keeps_the_raw_value_after_repair(
         requirements=[
             Requirement(
                 "Must say four.",
-                validation_fn=lambda ctx: ValidationResult(
-                    ctx.last_output().value == "four"
-                ),
+                validation_fn=lambda ctx: ValidationResult(_last_value(ctx) == "four"),
             )
         ],
         strategy=SOFAISamplingStrategy(s1, s2, loop_budget=3),
