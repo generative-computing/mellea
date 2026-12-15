@@ -30,8 +30,10 @@ from mellea.backends.adapters import (
     ServerMediatedBinding,
     get_io_contract,
 )
+from mellea.backends.adapters._core import PromptBinding
 from mellea.backends.ollama import OllamaModelBackend, _to_chat_completion_dict
 from mellea.core import ModelOutputThunk
+from mellea.formatters.granite.intrinsics import AdapterNotFoundError
 from mellea.stdlib import functional as mfuncs
 from mellea.stdlib.components import Intrinsic, Message
 from mellea.stdlib.context import ChatContext
@@ -454,13 +456,18 @@ def test_resolve_adapter_refuses_type_the_tag_does_not_serve(
 ):
     """The model tag fixes the adapter type, so a filter can only accept or refuse it.
 
-    `requirement-check` is served as an aLoRA; Ollama has no prompt rung.
+    `requirement-check` is served as an aLoRA. With `PROMPT` allowed it falls
+    back to the prompt, which isn't published here.
     """
     config_path = tmp_path / "io.yaml"
     config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
     monkeypatch.setattr(
         "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
         lambda *_args, **_kwargs: config_path,
+    )
+    monkeypatch.setattr(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+        MagicMock(side_effect=AdapterNotFoundError("no prompt")),
     )
     backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
 
@@ -673,6 +680,25 @@ async def test_alora_requirement_raises_when_warm_adapter_has_no_tag():
     mock_standard.assert_not_awaited()
 
 
+async def test_plain_requirement_reroutes_to_a_registered_prompt_without_tag():
+    """A registered prompt needs no `adapter_models` tag to serve `validate()`."""
+    backend = _make_backend(adapter_models={})
+    backend.add_adapter(
+        _prompt_adapter("requirement-check"),
+        config={**_PROMPT_CONFIG, "instruction": "Check: {requirement}"},
+    )
+
+    with patch.object(
+        OllamaModelBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+    ) as mock_intrinsic:
+        mock_intrinsic.return_value = MagicMock()
+        await backend._generate_from_context(
+            Requirement("The response is correct."), _make_context(), model_options={}
+        )
+
+    mock_intrinsic.assert_awaited_once()
+
+
 async def test_result_processor_applied():
     """Full uncertainty config: likelihood + project transforms produce the expected JSON."""
     backend = _make_backend_with_adapter(_UNCERTAINTY_CONFIG)
@@ -796,16 +822,22 @@ def test_add_adapter_requires_io_yaml_config():
 
 
 def test_resolve_adapter_requires_configured_model_tag():
-    """Resolving without a configured tag raises instead of silently succeeding.
+    """Without a tag or a published prompt, resolving raises and keeps the tag hint.
 
-    A cold resolve with no `adapter_models` entry used to register the io.yaml
-    anyway; generation would then fall back to the base `model_id`, producing a
-    schema-valid score from a model with no adapter weights.
+    Registering the adapter's io.yaml without a tag would make generation run
+    the base `model_id` with none of the adapter's weights.
     """
     backend = _make_backend()
 
-    with pytest.raises(ValueError, match=r"No Ollama model tag configured"):
+    with (
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+            side_effect=AdapterNotFoundError("no prompt"),
+        ),
+        pytest.raises(ValueError, match=r"No Ollama model tag configured"),
+    ):
         backend.resolve_adapter("uncertainty")
+    assert backend.list_adapters() == []
 
 
 def test_resolve_adapter_falls_back_to_lora_when_alora_unavailable(
@@ -956,3 +988,114 @@ def test_to_chat_completion_dict_without_logprobs():
     result = _to_chat_completion_dict(_simple_chat_response())
 
     assert result["choices"][0]["logprobs"] is None
+
+
+# ---------------------------------------------------------------------------
+# Prompt fallback
+# ---------------------------------------------------------------------------
+
+_PROMPT_CONFIG = {**_SIMPLE_CONFIG, "instruction": "Rate your certainty from 0 to 9."}
+
+
+def _prompt_adapter(name: str = "uncertainty") -> Adapter:
+    return Adapter(
+        identity=Identity(name=name, adapter_type="prompt", capability=name),
+        io_contract=get_io_contract(name),
+        weights=PromptBinding(
+            name=name,
+            repo_id="ibm-granite/granitelib-core-r1.0",
+            revision="abc123",
+            target_model_name="granite-4.1-3b",
+        ),
+    )
+
+
+def test_resolve_adapter_without_tag_falls_back_to_prompt(tmp_path: Path):
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(json.dumps(_PROMPT_CONFIG), encoding="utf-8")
+    backend = _make_backend()
+
+    with patch(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+        return_value=(io_yaml, False),
+    ) as resolve_prompt:
+        adapter = backend.resolve_adapter("uncertainty")
+
+    assert isinstance(adapter.weights, PromptBinding)
+    assert adapter.weights.target_model_name == "granite-4.1-3b"
+    assert resolve_prompt.call_args.args[1] == "granite-4.1-3b"
+    assert backend.list_adapters() == ["uncertainty_prompt"]
+
+
+def test_resolve_adapter_tag_wins_over_prompt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    config_path = tmp_path / "io.yaml"
+    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
+    monkeypatch.setattr(
+        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
+        lambda *_args, **_kwargs: config_path,
+    )
+    backend = _make_backend(adapter_models={"uncertainty": _ADAPTER_TAG})
+
+    with patch(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml"
+    ) as resolve_prompt:
+        adapter = backend.resolve_adapter("uncertainty")
+
+    assert isinstance(adapter.weights, ServerMediatedBinding)
+    resolve_prompt.assert_not_called()
+
+
+def test_resolve_adapter_without_tag_raises_if_fallback_registers_nothing():
+    backend = _make_backend()
+
+    with (
+        patch("mellea.backends.ollama._register_available_composed_adapter"),
+        pytest.raises(KeyError, match="not found after registration"),
+    ):
+        backend.resolve_adapter("uncertainty")
+
+
+def test_resolve_adapter_without_tag_and_prompt_excluded_raises():
+    backend = _make_backend()
+
+    with (
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml"
+        ) as resolve_prompt,
+        pytest.raises(ValueError, match=r"No Ollama model tag configured"),
+    ):
+        backend.resolve_adapter("uncertainty", adapter_types=(AdapterType.ALORA,))
+    resolve_prompt.assert_not_called()
+
+
+def test_add_adapter_accepts_prompt_binding_and_self_fetches():
+    backend = _make_backend()
+    with patch(
+        "mellea.backends.ollama._obtain_prompt_io_yaml_config",
+        return_value=dict(_PROMPT_CONFIG),
+    ) as fetch:
+        backend.add_adapter(_prompt_adapter())
+
+    fetch.assert_called_once()
+    assert backend.list_adapters() == ["uncertainty_prompt"]
+
+
+def test_add_adapter_prompt_without_instruction_raises():
+    backend = _make_backend()
+    with pytest.raises(ValueError, match="no usable 'instruction'"):
+        backend.add_adapter(
+            _prompt_adapter(), config={**_PROMPT_CONFIG, "instruction": None}
+        )
+    assert backend.list_adapters() == []
+
+
+async def test_prompt_generation_runs_the_base_model():
+    backend = _make_backend(adapter_models={})
+    backend.add_adapter(_prompt_adapter(), config=dict(_PROMPT_CONFIG))
+    _, mock_chat = await _run_intrinsic(backend, _simple_chat_response())
+
+    kwargs = mock_chat.call_args.kwargs
+    assert kwargs["model"] == "granite4.1:3b"
+    assert kwargs["messages"][-1]["content"] == _PROMPT_CONFIG["instruction"]

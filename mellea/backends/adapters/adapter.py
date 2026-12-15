@@ -1245,6 +1245,42 @@ def validate_prompt_config(config: dict, *, name: str, source: str) -> None:
         )
 
 
+def _obtain_prompt_io_yaml_config(binding: PromptBinding) -> dict:
+    """Download and parse a prompt `binding`'s io.yaml.
+
+    A prompt binding has no weights, so this fetch is the only I/O its
+    registration does. It reads from the binding's resolved model slot
+    (`binding.target_model_name`, a base model name or the literal `"any"`) under
+    the `prompt` subdir. Only used when a composed `Adapter` wrapping a
+    `PromptBinding` is added without `config=`; `resolve_adapter` passes the
+    already-parsed config via `config=` and this is never reached.
+
+    Args:
+        binding: The `PromptBinding` to load `io.yaml` for.
+
+    Returns:
+        dict: The parsed `io.yaml` mapping.
+
+    Raises:
+        ValueError: `io.yaml` did not parse to a mapping.
+    """
+    io_yaml_path = intrinsics.obtain_io_yaml(
+        binding.name,
+        binding.target_model_name,
+        binding.repo_id,
+        revision=binding.resolved_revision(),
+        adapter_type="prompt",
+    )
+    with open(io_yaml_path, encoding="utf-8") as f:
+        loaded = yaml.safe_load(f)
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"io.yaml for prompt adapter {binding.name!r} at {io_yaml_path} "
+            f"did not parse to a mapping (got {type(loaded).__name__})."
+        )
+    return loaded
+
+
 def _normalize_adapter_type_filter(
     adapter_types: "tuple[AdapterType, ...] | None",
 ) -> frozenset[str] | None:
@@ -1299,6 +1335,50 @@ def _validate_registered_type(
         f"{type(backend).__name__} as {found.identity.adapter_type!r}, which "
         f"adapter_types={_format_adapter_type_filter(allowed)} excludes. "
         f"{_format_removal_hint(backend, found)}"
+    )
+
+
+def _means_no_embedded_adapter(error: BaseException) -> bool:
+    """Whether a Granite Switch discovery error means there is no embedded adapter.
+
+    `True` lets `resolve_adapter` fall back to a prompt; `False` means discovery
+    really failed and the error should be raised.
+    """
+    # The model's adapter_index.json doesn't list this capability (or lists it
+    # only as a slot type mellea can't run).
+    if isinstance(error, _NoEmbeddedAdaptersError):
+        return True
+    try:
+        from huggingface_hub.errors import (
+            GatedRepoError,
+            HFValidationError,
+            LocalEntryNotFoundError,
+            RepositoryNotFoundError,
+        )
+    except ImportError:
+        # Without huggingface_hub, discovery could only have read a local
+        # directory; a missing adapter_index.json means it isn't a Switch model.
+        return isinstance(error, FileNotFoundError)
+    # Raised when the Hub can't be reached and nothing is cached. It subclasses
+    # FileNotFoundError, so it must be checked before the next case, or an
+    # outage would silently fall back to a prompt.
+    if isinstance(error, LocalEntryNotFoundError):
+        return False
+    # FileNotFoundError: the repo downloaded but has no adapter_index.json, so
+    # it isn't a Switch model (e.g. a plain Granite model on vLLM).
+    # HFValidationError: the model id isn't a valid Hub repo id at all.
+    if isinstance(error, FileNotFoundError | HFValidationError):
+        return True
+    # `_embedded_adapters_from_hub` raises one PermissionError for both a
+    # missing repo and a gated one, keeping the Hub error as `__cause__`.
+    # - Missing (e.g. `gpt-4o`, or a private repo without auth): no adapter.
+    # - Gated: the repo exists and needs access granted, so raise it. Checked
+    #   explicitly because GatedRepoError subclasses RepositoryNotFoundError.
+    cause = error.__cause__
+    return (
+        isinstance(error, PermissionError)
+        and isinstance(cause, RepositoryNotFoundError)
+        and not isinstance(cause, GatedRepoError)
     )
 
 
@@ -1764,8 +1844,9 @@ class AdapterMixin(Backend, abc.ABC):
                 )
                 # Register composed Adapters discovered from the Granite Switch
                 # source. Valid only for backends whose add_adapter supports the
-                # Embedded/Granite Switch reality (currently OpenAIBackend and
-                # LocalHFBackend when configured with load_embedded_adapters=True).
+                # Embedded/Granite Switch reality and `PromptBinding` (currently
+                # OpenAIBackend and LocalHFBackend when configured with
+                # load_embedded_adapters=True).
                 #
                 # Passing config= lets add_adapter() cache it atomically with
                 # registration, gated behind its own duplicate-key guard; a
@@ -1773,32 +1854,81 @@ class AdapterMixin(Backend, abc.ABC):
                 # key) therefore never reaches the config write, so this
                 # can't clobber a live adapter's cached config the way a
                 # register-then-separately-cache sequence could.
-                discovered, skip_reasons = _discover_embedded_adapters(
-                    repo_id,
-                    revision=getattr(self, "_adapter_revision", "main"),
-                    intrinsic_name=name,
+                #
+                # When the source has no usable embedded adapter for `name`, fall
+                # back to the catalog's prompt (if `allowed` permits it).
+                fallback_to_prompt = (
+                    allowed is None or AdapterType.PROMPT.value in allowed
                 )
-                if skip_reasons:
-                    self._adapter_skip_reasons = {
-                        **self._adapter_skip_reasons,
-                        **skip_reasons,
-                    }
-                if allowed is not None:
-                    allowed_discovered = [
-                        e for e in discovered if e[0].identity.adapter_type in allowed
-                    ]
-                    if discovered and not allowed_discovered:
-                        served = tuple(
-                            sorted({a.identity.adapter_type for a, _ in discovered})
+                only_prompt = allowed == {AdapterType.PROMPT.value}
+                discovery_error: Exception | None = None
+                if not only_prompt:
+                    try:
+                        discovered, skip_reasons = _discover_embedded_adapters(
+                            repo_id,
+                            revision=getattr(self, "_adapter_revision", "main"),
+                            intrinsic_name=name,
                         )
-                        raise ValueError(
-                            f"Adapter function {name!r} is not available as "
-                            f"{_format_adapter_type_filter(allowed)} on this "
-                            f"backend: {repo_id!r} serves it as {served!r}."
+                    except Exception as e:
+                        if not fallback_to_prompt or not _means_no_embedded_adapter(e):
+                            raise
+                        discovery_error = e
+                        discovered, skip_reasons = [], {}
+                    if skip_reasons:
+                        self._adapter_skip_reasons = {
+                            **self._adapter_skip_reasons,
+                            **skip_reasons,
+                        }
+                    if allowed is not None:
+                        allowed_discovered = [
+                            e
+                            for e in discovered
+                            if e[0].identity.adapter_type in allowed
+                        ]
+                        if discovered and not allowed_discovered:
+                            served = tuple(
+                                sorted({a.identity.adapter_type for a, _ in discovered})
+                            )
+                            not_available = ValueError(
+                                f"Adapter function {name!r} is not available as "
+                                f"{_format_adapter_type_filter(allowed)} on this "
+                                f"backend: {repo_id!r} serves it as {served!r}."
+                            )
+                            if not fallback_to_prompt:
+                                raise not_available
+                            discovery_error = not_available
+                        discovered = allowed_discovered
+                    for a, config in _dedupe_embedded_adapters(discovered):
+                        self.add_adapter(a, config=config)
+                if only_prompt or discovery_error is not None:
+                    # Only a catalogued capability can have a catalog prompt.
+                    if (
+                        discovery_error is not None
+                        and name not in known_intrinsic_names()
+                    ):
+                        raise discovery_error
+                    if discovery_error is not None:
+                        MelleaLogger.get_logger().debug(
+                            f"No usable embedded adapter for {name!r} in "
+                            f"{repo_id!r} ({discovery_error}); trying the prompt "
+                            "fallback."
                         )
-                    discovered = allowed_discovered
-                for a, config in _dedupe_embedded_adapters(discovered):
-                    self.add_adapter(a, config=config)
+                    try:
+                        _register_available_composed_adapter(
+                            self,
+                            name,
+                            base,
+                            fetch_intrinsic_metadata(name),
+                            frozenset({AdapterType.PROMPT.value}),
+                        )
+                    except AdapterNotFoundError:
+                        if discovery_error is None:
+                            raise
+                        raise AdapterNotFoundError(
+                            f"{discovery_error} No prompt fallback for adapter "
+                            f"function {name!r} on base model {base!r} is "
+                            "published either."
+                        ) from discovery_error
             else:
                 metadata = fetch_intrinsic_metadata(name)
                 if self._supports_composed_adapters:

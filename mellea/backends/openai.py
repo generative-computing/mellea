@@ -67,6 +67,7 @@ from ._options import resolve_model_options
 from .adapters import EmbeddedActivationRequest, EmbeddedBinding, Identity
 from .adapters._core import (
     Adapter as _AdapterCore,
+    PromptBinding,
     WeightsBinding,
     _afire_invocation_complete,
     _await_generation_reporting_error,
@@ -77,6 +78,8 @@ from .adapters.adapter import (
     _composed_adapter_key,
     _dedupe_embedded_adapters,
     _discover_embedded_adapters,
+    _obtain_prompt_io_yaml_config,
+    validate_prompt_config,
 )
 from .backend import FormatterBackend
 from .model_options import ModelOption
@@ -401,31 +404,48 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
 
         Accepts the full `AdapterInput` union to honour the mixin contract, but
         currently only a composed `Adapter` whose `weights` is an
-        `EmbeddedBinding` (the Embedded/Granite Switch reality) is supported;
-        other realities are rejected at runtime. As a side effect, the
+        `EmbeddedBinding` (the Embedded/Granite Switch reality) or a
+        `PromptBinding` (a weightless prompt fallback) is supported; other
+        realities are rejected at runtime. As a side effect, an
         `EmbeddedBinding` weights handler is stamped with this backend's
         `base_model_name` in its `source` field. Refuses a name already
         registered instead of silently overwriting it.
 
         Args:
             adapter (AdapterInput): The adapter to register. Must be a composed
-                `Adapter` whose `weights` is an `EmbeddedBinding`.
+                `Adapter` whose `weights` is an `EmbeddedBinding` or a
+                `PromptBinding`.
             config (dict | None): Raw io.yaml config for the composed `Adapter`.
-                Required (its config cannot be cheaply re-derived later).
+                Required for an `EmbeddedBinding` (its config cannot be cheaply
+                re-derived later); fetched from the catalog when omitted for a
+                `PromptBinding`.
 
         Raises:
-            TypeError: If `adapter` is not a supported Embedded adapter.
-            ValueError: If `config` is not given — registering the adapter
-                without one would make it discoverable but permanently unable
-                to generate.
+            TypeError: If `adapter` is not a supported Embedded or prompt
+                adapter.
+            ValueError: If `config` is not given for an `EmbeddedBinding` —
+                registering the adapter without one would make it discoverable
+                but permanently unable to generate.
+            ValueError: If a prompt config has no usable `instruction`.
             ValueError: If a different adapter for the same name or capability
                 is already registered.
         """
         if isinstance(adapter, _AdapterCore):
-            if not isinstance(adapter.weights, EmbeddedBinding):
+            if isinstance(adapter.weights, PromptBinding):
+                binding = adapter.weights
+                if config is None:
+                    config = _obtain_prompt_io_yaml_config(binding)
+                validate_prompt_config(
+                    config,
+                    name=binding.name,
+                    source=f"on model slot {binding.target_model_name!r} "
+                    f"in {binding.repo_id}",
+                )
+            elif not isinstance(adapter.weights, EmbeddedBinding):
                 raise TypeError(
                     "OpenAIBackend only supports the Embedded/Granite Switch "
-                    f"reality for a composed Adapter; got {type(adapter.weights).__name__}."
+                    "reality or a prompt fallback for a composed Adapter; got "
+                    f"{type(adapter.weights).__name__}."
                 )
             # Validated ahead of the duplicate-registration guard below: a
             # malformed config= argument must raise even when the call would
@@ -455,14 +475,15 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                     )
                     return
                 self._check_one_adapter_per_capability(adapter)
-                adapter.weights.source = self.base_model_name
+                if isinstance(adapter.weights, EmbeddedBinding):
+                    adapter.weights.source = self.base_model_name
                 self._added_adapters[key] = adapter
                 self._composed_adapter_configs[key] = config
             return
 
         raise TypeError(
             "OpenAIBackend currently only supports a composed Adapter whose "
-            "weights is an EmbeddedBinding. "
+            "weights is an EmbeddedBinding or a PromptBinding. "
             f"Got: {type(adapter).__name__}"
         )
 
@@ -1228,7 +1249,7 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         model_options: dict[str, Any],
         tool_calls: bool = False,
     ) -> ModelOutputThunk:
-        """Generate a completion for an intrinsic action using an embedded adapter.
+        """Generate a completion for an intrinsic via an embedded adapter or a prompt.
 
         Applies the intrinsic's I/O rewriter to transform the conversation,
         injects `intrinsic_name` into `chat_template_kwargs` so that the
@@ -1239,6 +1260,10 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         so every server constrains decoding (a caller's `response_format`
         replaces the io.yaml schema in both fields), and post-processes the model
         output through the intrinsic's result processor.
+
+        A prompt fallback skips the adapter activation and runs the base model
+        as is, and sends `structured_outputs` only when the server is vLLM;
+        `response_format` still carries the schema everywhere.
 
         Intrinsics default to options provided by `io.yaml`. Model options
         override these defaults. All model options besides streaming are
@@ -1259,11 +1284,11 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             NotImplementedError: If the context isn't a chat context, or if
                 streaming is requested (intrinsic post-processing requires
                 the complete response).
-            ValueError: If no embedded adapter is registered for the requested
+            ValueError: If no adapter is registered for the requested
                 intrinsic, or a composed `Adapter` has no io.yaml config
                 cached (see `_intrinsic_adapter_name_and_config`).
             TypeError: If the adapter is not a composed `Adapter`, or its
-                `weights` isn't an `EmbeddedBinding`.
+                `weights` isn't an `EmbeddedBinding` or a `PromptBinding`.
         """
         if not ctx.is_chat_context:
             raise NotImplementedError("Intrinsics require a chat context.")
@@ -1438,15 +1463,28 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         # always carries an EmbeddedBinding, but guard against a mismatched
         # `.weights` (e.g. a wrongly-constructed adapter) so activation fails
         # loudly here rather than silently sending an unactivated request.
-        if not isinstance(adapter.weights, EmbeddedBinding):
+        # A prompt fallback runs the base model as is, so it edits no
+        # activation fields.
+        if isinstance(adapter.weights, PromptBinding):
+            adapter.weights.activate()
+            # The rewriter sets `model` to the adapter name; `model` is passed
+            # to the client separately below.
+            api_params.pop("model", None)
+            # `structured_outputs` is vLLM's own field, and hosted endpoints
+            # reject unknown fields; `response_format` above carries the
+            # schema to every server.
+            if not self._use_structured_output_for_raw:
+                extra_body.pop("structured_outputs", None)
+        elif isinstance(adapter.weights, EmbeddedBinding):
+            activation_request = EmbeddedActivationRequest(
+                extra_body=extra_body, api_params=api_params
+            )
+            await adapter.weights.apply_activation(activation_request, adapter.identity)
+        else:
             raise TypeError(
-                f"embedded adapter weights must be an EmbeddedBinding; "
+                f"adapter weights must be an EmbeddedBinding or a PromptBinding; "
                 f"got {type(adapter.weights).__name__}. Activation cannot proceed."
             )
-        activation_request = EmbeddedActivationRequest(
-            extra_body=extra_body, api_params=api_params
-        )
-        await adapter.weights.apply_activation(activation_request, adapter.identity)
 
         # --- call the OpenAI-compatible API --------------------------------
         messages_dicts = render.request.messages

@@ -1649,7 +1649,10 @@ def test_add_adapter_composed_prompt_self_fetches_config_when_none():
     )
     fetched = {"instruction": "Answer the question.", "parameters": {}}
 
-    with patch.object(backend, "_obtain_prompt_io_yaml_config", return_value=fetched):
+    with patch(
+        "mellea.backends.huggingface._obtain_prompt_io_yaml_config",
+        return_value=fetched,
+    ):
         backend.add_adapter(composed)
 
     assert backend._composed_adapters["answerability_prompt"] is composed
