@@ -29,7 +29,7 @@ Mellea uses `MelleaLogger`, a color-coded singleton logger built on Python's
 | `MELLEA_LOGS_FILE` | Absolute or relative path for rotating file output (e.g. `/var/log/mellea.log`). When unset no file handler is attached | unset |
 | `MELLEA_LOGS_FILE_MAX_BYTES` | Maximum size in bytes before the log file is rotated | `10485760` (10 MB) |
 | `MELLEA_LOGS_FILE_BACKUP_COUNT` | Number of rotated backup files to keep | `5` |
-| `MELLEA_LOGS_OTLP` | Set to `true` / `1` / `yes` to export logs via OTLP. Requires `opentelemetry-sdk` and a configured OTLP endpoint | `false` |
+| `MELLEA_LOGS_OTLP` | Set to `true` / `1` / `yes` to export logs via OTLP. Requires the `[telemetry]` extra and a configured OTLP endpoint | `false` |
 | `MELLEA_LOGS_WEBHOOK` | HTTPS URL to forward log records to via HTTP POST. Plain `http://` URLs are rejected with a `UserWarning` and ignored | unset |
 | `MELLEA_LOGGER_INSECURE_HTTP_ALLOWED` | Set to `true` / `1` / `yes` to allow a plain `http://` webhook URL (not recommended; use only in local development) | `false` |
 
@@ -137,7 +137,8 @@ export OTEL_SERVICE_NAME=my-mellea-app
 ### How it works
 
 When `MELLEA_LOGS_OTLP=true`, `MelleaLogger` adds an OpenTelemetry
-`LoggingHandler` alongside its existing handlers:
+`LoggingHandler` (from `opentelemetry-instrumentation-logging`, part of the
+`[telemetry]` extra) alongside its existing handlers:
 
 - **Console handler** — continues to work normally (color-coded output)
 - **REST handler** — continues to work normally (when `MELLEA_LOGS_WEBHOOK` is set)
@@ -145,6 +146,23 @@ When `MELLEA_LOGS_OTLP=true`, `MelleaLogger` adds an OpenTelemetry
 
 Logs are exported using OpenTelemetry's Logs API with batched processing
 for efficiency.
+
+### Running under `opentelemetry-instrument`
+
+OpenTelemetry auto-instrumentation (`opentelemetry-instrument python app.py`)
+puts its own `LoggingHandler` on the root logger. The `mellea` logger
+propagates to the root logger, so that handler already exports every Mellea
+record. While an OpenTelemetry handler is on the root logger, Mellea's own
+OTLP handler stands aside, so each record is exported once, through the
+auto-instrumentation's logs pipeline (`OTEL_LOGS_EXPORTER`, default `otlp`).
+Mellea checks for each record, so this also holds when the root handler is
+added later, for example by calling `LoggingInstrumentor().instrument()` in
+application code. Mellea emits one `UserWarning` the first time it stands aside.
+
+That pipeline then decides where Mellea's logs go. With `OTEL_LOGS_EXPORTER=none`
+or `console`, they don't reach your OTLP collector. To have Mellea export its
+logs itself instead, turn off the root handler with
+`OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION=false`.
 
 ### Programmatic access
 
@@ -162,7 +180,11 @@ if handler:
 ```
 
 The function returns `None` when OTLP logging is disabled or not configured,
-so the `if handler` check is always safe.
+so the `if handler` check is always safe. Unlike `MelleaLogger`, a handler you
+attach yourself doesn't stand aside for a root OpenTelemetry handler: if your
+logger propagates to a root logger that has one (as under
+`opentelemetry-instrument`), each record is exported twice. Attach it only to
+loggers that don't propagate there, or rely on the root handler instead.
 
 ### OTLP collector setup example
 
@@ -221,6 +243,21 @@ OTLP logs work with any OTLP-compatible platform:
    (`OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`).
 3. Verify the OTLP collector is running and configured to receive logs.
 4. Check collector logs for connection errors.
+
+**Warning that OpenTelemetry log export could not be imported:**
+
+```text
+UserWarning: OTLP logs exporter is enabled (MELLEA_LOGS_OTLP=true) but OpenTelemetry log export could not be imported: ...
+```
+
+The OpenTelemetry packages are missing or incompatible. Install the extra with
+`pip install "mellea[telemetry]"`; the message names the import that failed.
+
+**Warning that an OpenTelemetry handler is already on the root logger:**
+
+Mellea's logs are going out through auto-instrumentation instead (see
+[Running under `opentelemetry-instrument`](#running-under-opentelemetry-instrument)).
+No action is needed unless you want Mellea to export them itself.
 
 **Warning about missing endpoint:**
 

@@ -3,6 +3,7 @@
 
 """Unit tests for OpenTelemetry metrics instrumentation."""
 
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,18 @@ except ImportError:
 pytestmark = pytest.mark.skipif(
     not OTEL_AVAILABLE, reason="OpenTelemetry not installed"
 )
+
+
+def _setup_metrics_capturing_provider_kwargs() -> dict[str, Any]:
+    """Re-run metrics setup and return the kwargs it passed to `MeterProvider`.
+
+    The SDK keeps readers and resource on private attributes whose layout
+    changes between releases, so read them at the constructor instead.
+    """
+    with patch("mellea.telemetry.metrics.MeterProvider", wraps=MeterProvider) as mp:
+        reset_metrics_state()
+    mp.assert_called_once()
+    return dict(mp.call_args.kwargs)
 
 
 @pytest.fixture
@@ -379,21 +392,16 @@ def test_histogram_with_attributes(enable_metrics):
 def test_custom_service_name(monkeypatch, enable_metrics):
     """Test that custom service name is used."""
     monkeypatch.setenv("OTEL_SERVICE_NAME", "my-custom-service")
-    reset_metrics_state()
+    kwargs = _setup_metrics_capturing_provider_kwargs()
 
-    import mellea.telemetry.metrics as m
-
-    assert (
-        m._meter_provider._sdk_config.resource.attributes["service.name"]
-        == "my-custom-service"
-    )
+    assert kwargs["resource"].attributes["service.name"] == "my-custom-service"
 
 
 def test_default_service_name(enable_metrics):
     """Test that default service name is 'mellea'."""
-    import mellea.telemetry.metrics as m
+    kwargs = _setup_metrics_capturing_provider_kwargs()
 
-    assert m._meter_provider._sdk_config.resource.attributes["service.name"] == "mellea"
+    assert kwargs["resource"].attributes["service.name"] == "mellea"
 
 
 # Console Exporter Tests
@@ -412,23 +420,20 @@ def test_console_exporter_enabled(monkeypatch, shutdown_meter_provider):
     with patch(
         "mellea.telemetry.metrics.ConsoleMetricExporter", wraps=ConsoleMetricExporter
     ) as mock_exporter:
-        reset_metrics_state()
+        kwargs = _setup_metrics_capturing_provider_kwargs()
         mock_exporter.assert_called_once()
 
-    import mellea.telemetry.metrics as m
-
     assert any(
-        isinstance(r, PeriodicExportingMetricReader)
-        for r in m._meter_provider._sdk_config.metric_readers
+        isinstance(r, PeriodicExportingMetricReader) for r in kwargs["metric_readers"]
     )
 
 
 def test_console_exporter_disabled_by_default(enable_metrics):
     """Test that console exporter is disabled by default."""
-    import mellea.telemetry.metrics as m
+    kwargs = _setup_metrics_capturing_provider_kwargs()
 
     # No readers attached because no exporter env vars are set in `enable_metrics`.
-    assert not m._meter_provider._sdk_config.metric_readers
+    assert not kwargs["metric_readers"]
 
 
 # OTLP Exporter Tests
@@ -528,14 +533,9 @@ def test_prometheus_exporter_enabled(monkeypatch):
 
     monkeypatch.setenv("MELLEA_METRICS_ENABLED", "true")
     monkeypatch.setenv("MELLEA_METRICS_PROMETHEUS", "true")
-    reset_metrics_state()
+    kwargs = _setup_metrics_capturing_provider_kwargs()
 
-    import mellea.telemetry.metrics as m
-
-    assert any(
-        isinstance(r, PrometheusMetricReader)
-        for r in m._meter_provider._sdk_config.metric_readers
-    )
+    assert any(isinstance(r, PrometheusMetricReader) for r in kwargs["metric_readers"])
 
 
 def test_prometheus_exporter_import_error_warning(monkeypatch):
@@ -570,11 +570,9 @@ def test_prometheus_and_otlp_exporters_together(monkeypatch, shutdown_meter_prov
     monkeypatch.setenv("MELLEA_METRICS_PROMETHEUS", "true")
     monkeypatch.setenv("MELLEA_METRICS_OTLP", "true")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")
-    reset_metrics_state()
+    kwargs = _setup_metrics_capturing_provider_kwargs()
 
-    import mellea.telemetry.metrics as m
-
-    reader_types = [type(r) for r in m._meter_provider._sdk_config.metric_readers]
+    reader_types = [type(r) for r in kwargs["metric_readers"]]
     assert PrometheusMetricReader in reader_types
     # OTLP exporter is wrapped in a PeriodicExportingMetricReader
     assert PeriodicExportingMetricReader in reader_types
@@ -584,11 +582,10 @@ def test_prometheus_exporter_disabled_by_default(enable_metrics):
     """Test that Prometheus exporter is disabled by default."""
     from opentelemetry.exporter.prometheus import PrometheusMetricReader
 
-    import mellea.telemetry.metrics as m
+    kwargs = _setup_metrics_capturing_provider_kwargs()
 
     assert not any(
-        isinstance(r, PrometheusMetricReader)
-        for r in m._meter_provider._sdk_config.metric_readers
+        isinstance(r, PrometheusMetricReader) for r in kwargs["metric_readers"]
     )
 
 
@@ -602,11 +599,9 @@ def test_prometheus_exporter_with_console_exporter(
     monkeypatch.setenv("MELLEA_METRICS_ENABLED", "true")
     monkeypatch.setenv("MELLEA_METRICS_PROMETHEUS", "true")
     monkeypatch.setenv("MELLEA_METRICS_CONSOLE", "true")
-    reset_metrics_state()
+    kwargs = _setup_metrics_capturing_provider_kwargs()
 
-    import mellea.telemetry.metrics as m
-
-    reader_types = [type(r) for r in m._meter_provider._sdk_config.metric_readers]
+    reader_types = [type(r) for r in kwargs["metric_readers"]]
     assert PrometheusMetricReader in reader_types
     # Console exporter is wrapped in a PeriodicExportingMetricReader
     assert PeriodicExportingMetricReader in reader_types
