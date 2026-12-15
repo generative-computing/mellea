@@ -262,7 +262,7 @@ No action is needed unless you want Mellea to export them itself.
 **Warning about missing endpoint:**
 
 ```text
-WARNING: OTLP logs exporter is enabled but no endpoint is configured
+UserWarning: OTLP logs exporter is enabled (MELLEA_LOGS_OTLP=true) but no endpoint is configured. Set OTEL_EXPORTER_OTLP_LOGS_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT to export logs.
 ```
 
 Set either `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`.
