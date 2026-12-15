@@ -4533,3 +4533,163 @@ async def test_plain_requirement_falls_back_when_adapter_not_registered():
         )
 
     mock_standard.assert_awaited_once()
+
+
+def _requirement_check_adapter(adapter_type: str) -> _AdapterCore:
+    """Return a composed `requirement-check` adapter of the given type."""
+    if adapter_type == "prompt":
+        return _AdapterCore(
+            identity=Identity(
+                name="requirement-check",
+                adapter_type="prompt",
+                capability="requirement_check",
+            ),
+            io_contract=get_io_contract("requirement-check"),
+            weights=PromptBinding(name="requirement-check"),
+        )
+    return _embedded_adapter_from_entry(
+        intrinsic_name="requirement-check", technology=adapter_type
+    )
+
+
+def _add_requirement_check_adapter(backend: LocalHFBackend, adapter_type: str) -> None:
+    """Register a `requirement-check` adapter of the given type on `backend`."""
+    config = {"instruction": "Judge it.", "parameters": {}}
+    backend.add_adapter(_requirement_check_adapter(adapter_type), config=config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_type", ["alora", "prompt"])
+async def test_plain_requirement_reroutes_to_a_registered_alora_or_prompt(adapter_type):
+    """A plain `Requirement` is validated with a registered aLoRA or prompt adapter."""
+    from mellea.stdlib.requirements.requirement import Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = True
+    _add_requirement_check_adapter(backend, adapter_type)
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            LocalHFBackend, "_generate_from_context_standard", new_callable=AsyncMock
+        ) as mock_standard,
+    ):
+        await backend._generate_from_context(
+            Requirement("must mention Paris"), ctx, model_options={}
+        )
+
+    mock_intrinsic.assert_awaited_once()
+    assert mock_intrinsic.call_args.args[0].intrinsic_name == "requirement-check"
+    mock_standard.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plain_requirement_skips_a_registered_lora_and_warns_once(caplog):
+    """A plain `Requirement` uses LLM-as-a-judge over a registered LoRA, and says so once."""
+    from mellea.stdlib.requirements.requirement import Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = True
+    _add_requirement_check_adapter(backend, "lora")
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        for _ in range(2):
+            await backend._generate_from_context(
+                Requirement("must mention Paris"), ctx, model_options={}
+            )
+
+    mock_intrinsic.assert_not_awaited()
+    assert mock_standard.await_count == 2
+    assert caplog.text.count("registered as 'lora'") == 1
+
+
+@pytest.mark.asyncio
+async def test_skipped_local_file_lora_warning_says_how_to_replace_it(caplog):
+    """The skipped-LoRA warning for a LocalFile LoRA says how to replace it."""
+    from mellea.stdlib.requirements.requirement import Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = True
+    qualified_name = "requirement-check_lora"
+    backend._composed_adapters = {
+        qualified_name: _AdapterCore(
+            identity=Identity(
+                name="requirement-check",
+                adapter_type="lora",
+                capability="requirement_check",
+            ),
+            io_contract=get_io_contract("requirement-check"),
+            weights=LocalFileBinding(
+                name="requirement-check",
+                adapter_type=AdapterType.LORA,
+                repo_id="fake/repo",
+                revision="fake0000000000000000000000000000000000000",
+            ),
+        )
+    }
+    backend._composed_adapter_configs = {qualified_name: {"parameters": {}}}
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(
+            Requirement("must mention Paris"), ctx, model_options={}
+        )
+
+    assert "replace it with an aLoRA or prompt adapter" in caplog.text
+    assert "release()" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
+async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
+    caplog, routing_off
+):
+    """No skipped-LoRA warning when the requirement would not reroute anyway."""
+    from mellea.stdlib.requirements.requirement import LLMaJRequirement, Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = routing_off != "default_off"
+    _add_requirement_check_adapter(backend, "lora")
+    action = (
+        LLMaJRequirement("must mention Paris")
+        if routing_off == "llmaj_requirement"
+        else Requirement("must mention Paris")
+    )
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(action, ctx, model_options={})
+
+    mock_standard.assert_awaited_once()
+    assert "registered as 'lora'" not in caplog.text

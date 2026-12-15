@@ -39,7 +39,7 @@ from mellea.stdlib import functional as mfuncs
 from mellea.stdlib.components import Document, Intrinsic, Message
 from mellea.stdlib.components.intrinsic._util import call_intrinsic
 from mellea.stdlib.context import ChatContext, SimpleContext
-from mellea.stdlib.requirements import ALoraRequirement
+from mellea.stdlib.requirements import ALoraRequirement, LLMaJRequirement
 
 _TEST_DIR = pathlib.Path(__file__).parent
 _INTRINSICS_DATA = _TEST_DIR / "test_adapters" / "intrinsics-data"
@@ -1588,6 +1588,86 @@ async def test_plain_requirement_falls_back_when_adapter_not_registered():
 
     assert mock_create.await_count == 1, "should fall through to LLMaJ generation"
     assert bool(result) is True
+
+
+@pytest.mark.parametrize(("technology", "rerouted"), [("alora", True), ("lora", False)])
+async def test_plain_requirement_reroutes_to_an_alora_but_not_a_lora(
+    caplog, technology, rerouted
+):
+    """A plain `Requirement` reroutes to a registered aLoRA; a LoRA falls back and warns."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology=technology
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+
+    with (
+        patch.object(
+            OpenAIBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OpenAIBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(
+            Requirement("must mention Paris"), ctx, model_options={}
+        )
+
+    assert mock_intrinsic.await_count == int(rerouted)
+    assert mock_standard.await_count == int(not rerouted)
+    assert ("registered as 'lora'" in caplog.text) is not rerouted
+
+
+@pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
+async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
+    caplog, routing_off
+):
+    """No skipped-LoRA warning when the requirement would not reroute anyway."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.default_to_constraint_checking_alora = routing_off != "default_off"
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology="lora"
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    action = (
+        LLMaJRequirement("must mention Paris")
+        if routing_off == "llmaj_requirement"
+        else Requirement("must mention Paris")
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+
+    with (
+        patch.object(
+            OpenAIBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(action, ctx, model_options={})
+
+    mock_standard.assert_awaited_once()
+    assert "registered as 'lora'" not in caplog.text
 
 
 async def test_plain_requirement_over_empty_view_falls_back_to_llmaj(caplog):

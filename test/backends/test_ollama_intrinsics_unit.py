@@ -378,6 +378,76 @@ async def test_alora_requirement_runs_a_registered_lora():
     assert backend.list_adapters() == ["requirement-check_lora"]
 
 
+@pytest.mark.parametrize(
+    ("adapter_type", "rerouted"), [("alora", True), ("lora", False)]
+)
+async def test_plain_requirement_reroutes_to_an_alora_but_not_a_lora(
+    caplog, adapter_type, rerouted
+):
+    """A plain `Requirement` reroutes to a registered aLoRA; a LoRA falls back and warns."""
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type=adapter_type),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
+    )
+
+    with (
+        patch.object(
+            OllamaModelBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        mock_standard.return_value = MagicMock()
+        await backend._generate_from_context(
+            Requirement("The response is correct."), _make_context(), model_options={}
+        )
+
+    assert mock_intrinsic.await_count == int(rerouted)
+    assert mock_standard.await_count == int(not rerouted)
+    assert caplog.text.count("registered as 'lora'") == int(not rerouted)
+
+
+@pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
+async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
+    caplog, routing_off
+):
+    """No skipped-LoRA warning when the requirement would not reroute anyway."""
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+    backend.default_to_constraint_checking_alora = routing_off != "default_off"
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type="lora"),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
+    )
+    action = (
+        LLMaJRequirement("The response is correct.")
+        if routing_off == "llmaj_requirement"
+        else Requirement("The response is correct.")
+    )
+
+    with (
+        patch.object(
+            OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        mock_standard.return_value = MagicMock()
+        await backend._generate_from_context(action, _make_context(), model_options={})
+
+    mock_standard.assert_awaited_once()
+    assert "registered as 'lora'" not in caplog.text
+
+
 @pytest.mark.parametrize("adapter_types", [(AdapterType.LORA,), (AdapterType.PROMPT,)])
 def test_resolve_adapter_refuses_type_the_tag_does_not_serve(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, adapter_types

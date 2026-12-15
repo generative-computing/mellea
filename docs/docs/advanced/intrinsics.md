@@ -739,6 +739,10 @@ Granite Switch model), the filter can only choose among what is served. Ollama
 cannot read an adapter's type from a model tag, so it assumes the catalog's
 preferred type and filters on that.
 
+Pinning the `requirement-check` LoRA does not change `Requirement.validate()`: its
+automatic routing skips a LoRA and uses LLM-as-a-judge (see
+[How automatic routing works](lora-and-alora-adapters.md#how-automatic-routing-works)).
+
 ## Prompt fallback
 
 > **Coming soon:** No catalog repo ships prompt `io.yaml` files yet, so prompt fallback
