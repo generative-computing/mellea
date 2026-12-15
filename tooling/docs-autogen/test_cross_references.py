@@ -95,6 +95,21 @@ def test_regular_file_same_dir_link():
     print("✅ regular-file same-dir link test passed")
 
 
+def test_regular_file_link_into_subfolder():
+    """Cross-refs from a regular file into a subfolder of its directory keep the subfolder."""
+    # stdlib/mapreduce.mdx linking to stdlib/context/simple.mdx must be
+    # 'context/simple', not 'simple' (which resolves to stdlib/simple).
+    symbol_cache = {"SimpleContext": "mellea.stdlib.context.simple"}
+    content = "Uses `SimpleContext`."
+    result = add_cross_references(
+        content, "mellea.stdlib.mapreduce", Path("."), symbol_cache=symbol_cache
+    )
+    assert "](context/simple#class-simplecontext)" in result, (
+        f"Expected 'context/simple#class-simplecontext' in: {result}"
+    )
+    print("✅ regular-file subfolder link test passed")
+
+
 def test_directory_index_cross_package_link():
     """Cross-refs from a directory-index file to a different package adjust levels."""
     # core/core.mdx is at /api/mellea/core (dir-index).

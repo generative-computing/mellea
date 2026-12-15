@@ -42,6 +42,7 @@ to run.
 | `mobject/` | Table queries and transformations using `MObject` structured data types |
 | `mify/` | `@mify` on existing classes — custom string representations, field filtering, `funcs_include` |
 | `rag/` | FAISS vector search, `@generative bool` relevance filter, `grounding_context` for grounded generation |
+| `mapreduce/` | Long documents with `map_items` and `tree_combine_items`: summarize each chunk concurrently, merge level by level, stop early with `aclosing` |
 
 ### Agents and tools
 

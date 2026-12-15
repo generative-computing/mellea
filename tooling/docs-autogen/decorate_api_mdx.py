@@ -742,7 +742,9 @@ def add_cross_references(
                 return "../" * adjusted + "/".join(target_parts[common:])
         else:
             if up_levels == 0:
-                return target_parts[-1]
+                # Same parent directory: keep any subfolders below it
+                # (stdlib/mapreduce -> stdlib/context/simple is "context/simple").
+                return "/".join(target_parts[common:])
             return "../" * up_levels + "/".join(target_parts[common:])
 
     # Replace backtick references with links
