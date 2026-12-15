@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,7 +16,15 @@ from mellea.backends.model_ids import (
     ModelIdentifier,
 )
 from mellea.backends.tools import MelleaTool
-from mellea.core import CBlock, Context, ModelOutputThunk, ModelToolCall
+from mellea.core import (
+    CBlock,
+    Component,
+    Context,
+    ModelOutputThunk,
+    ModelToolCall,
+    Span,
+    TemplateRepresentation,
+)
 from mellea.stdlib.context import ChatContext, SimpleContext, WindowCompactor
 
 
@@ -274,7 +283,7 @@ def test_view_for_generation_token_context_length_limit_truncates():
     assert str(result[-1]).endswith("6")
 
 
-def test_view_for_generation_token_budget_drops_tool_result_without_its_call():
+def test_view_for_generation_token_budget_drops_tool_result_without_its_call(caplog):
     # Items: m0, call, result, m1, m2, each estimated at about 25-30 tokens.
     # A budget of 97 fits the newest three: result, m1, m2. Sending result
     # without the call that requested it is rejected by chat APIs, so it must
@@ -301,10 +310,76 @@ def test_view_for_generation_token_budget_drops_tool_result_without_its_call():
         CBlock("x" * 100 + "2"),
     ):
         ctx = ctx.add(item)
-    view = ctx.view_for_generation()
+    with caplog.at_level(logging.WARNING):
+        view = ctx.view_for_generation()
     assert view is not None
     assert result not in view
     assert [str(v)[-1] for v in view] == ["1", "2"]
+    # Newer items remain in the view, so this is not worth a warning.
+    assert not [r for r in caplog.records if "tool result" in r.message]
+
+
+def test_view_for_generation_token_budget_warns_when_newest_tool_results_dropped(
+    caplog,
+):
+    # m0, call, result: the budget fits only the result, so the view ends up
+    # without the tool output the model just asked for. That must be visible.
+    from mellea.stdlib.components.chat import ToolMessage
+
+    call = ModelToolCall(name="get_weather", func=MagicMock(), args={"city": "x" * 400})
+    call.tool_call_id = "call_1"
+    call_turn = ModelOutputThunk(value="", tool_calls=[call])
+    result = ToolMessage(
+        role="tool",
+        content="r" * 40,
+        tool_output="r" * 40,
+        name=call.name,
+        args=call.args,
+        tool=call,
+    )
+    ctx = ChatContext(token_context_length_limit=60)
+    for item in (CBlock("x" * 100), call_turn, result):
+        ctx = ctx.add(item)
+    with caplog.at_level(logging.WARNING):
+        view = ctx.view_for_generation()
+    assert view == []
+    assert any(
+        r.levelno == logging.WARNING and "tool result" in r.message
+        for r in caplog.records
+    )
+
+
+class _ToolRoleComponent(Component[str]):
+    """A non-`Message` component that serialises as a tool message."""
+
+    def __init__(self, role: str | None = "tool"):
+        self._role = role
+
+    def parts(self) -> list[Span]:
+        return []
+
+    def format_for_llm(self) -> TemplateRepresentation:
+        return TemplateRepresentation(
+            obj=self, args={}, template="18C", role=self._role, tool_name="f"
+        )
+
+    def _parse(self, computed: ModelOutputThunk) -> str:
+        return ""
+
+
+def test_leading_orphan_tool_results_counts_tool_role_components():
+    from mellea.stdlib.components.chat import Message
+    from mellea.stdlib.context.chat import _leading_orphan_tool_results
+
+    tool_msg = Message(role="tool", content="18C")
+    assert (
+        _leading_orphan_tool_results(
+            [_ToolRoleComponent(), tool_msg, CBlock("next"), _ToolRoleComponent()]
+        )
+        == 2
+    )
+    assert _leading_orphan_tool_results([_ToolRoleComponent(role=None)]) == 0
+    assert _leading_orphan_tool_results([_ToolRoleComponent(role="user")]) == 0
 
 
 def test_view_for_generation_token_context_length_limit_beats_model():

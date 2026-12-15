@@ -28,6 +28,7 @@ from mellea.core.backend import Backend
 from mellea.core.utils import MelleaLogger
 from mellea.stdlib.components.chat import Message, ToolMessage
 from mellea.stdlib.context.chat import (
+    _is_tool_result,
     _leading_orphan_tool_results,
     _rebuild_chat_context,
 )
@@ -237,9 +238,9 @@ class WindowCompactor(InlineCompactor):
     remains. The total context length after compaction is
     `len(prefix) + min(size, body_len)`. `size` counts only body
     components. If the window would start with tool results whose tool
-    call falls outside it, those results are dropped as well, since chat
-    APIs reject a tool result without its call; the body can then be
-    shorter than `size`.
+    call falls outside it, the window is extended back to the turn before
+    those results (the tool call), since chat APIs reject a tool result
+    without its call; the body can then be longer than `size`.
 
     When the body is already at or below `size`, `ctx` is returned
     unchanged so the original linked-list and `previous_node` chain are
@@ -277,8 +278,9 @@ class WindowCompactor(InlineCompactor):
 
         Returns:
             A new `ChatContext` whose history is the pinned prefix plus the
-            last `size` body components, carrying `ctx`'s compactor.
-            Returns `ctx` itself if no truncation is required.
+            last `size` body components (plus the tool-call turn and tool
+            results the window would otherwise split), carrying `ctx`'s
+            compactor. Returns `ctx` itself if no truncation is required.
         """
         full = ctx.as_list()
         pin_end = self.pin_predicate(full)
@@ -287,11 +289,17 @@ class WindowCompactor(InlineCompactor):
         if body_len <= self.size:
             return ctx
 
-        keep_body = full[pin_end:][-self.size :] if self.size > 0 else []
+        body = full[pin_end:]
+        start = body_len - self.size if self.size > 0 else body_len
         # A window that starts inside a tool exchange would keep tool results
-        # whose tool call was cut; providers reject those, so drop them too.
-        keep_body = keep_body[_leading_orphan_tool_results(keep_body) :]
-        compacted = full[:pin_end] + keep_body
+        # whose tool call was cut, and providers reject those. Move the start
+        # back over them to the turn before them (the tool call), so the
+        # exchange stays whole and the agent keeps the output it asked for.
+        while 0 < start < body_len and _is_tool_result(body[start]):
+            start -= 1
+        if start == 0:
+            return ctx
+        compacted = full[:pin_end] + body[start:]
         return _rebuild_chat_context(
             compacted,
             source=ctx,

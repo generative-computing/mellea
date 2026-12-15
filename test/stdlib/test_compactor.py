@@ -9,7 +9,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mellea.core.base import ModelOutputThunk, ModelToolCall
+from mellea.core.base import (
+    Component,
+    ModelOutputThunk,
+    ModelToolCall,
+    Span,
+    TemplateRepresentation,
+)
 from mellea.stdlib.components.chat import Message, ToolMessage
 from mellea.stdlib.context import (
     ChatContext,
@@ -49,6 +55,54 @@ def _tool_result(call: ModelOutputThunk) -> ToolMessage:
         args=tc.args,
         tool=tc,
     )
+
+
+def _parallel_tool_call_turn(*call_ids: str) -> ModelOutputThunk:
+    """An assistant turn that calls a tool several times in parallel."""
+    calls = []
+    for call_id in call_ids:
+        call = ModelToolCall(
+            name="get_weather", func=MagicMock(), args={"city": call_id}
+        )
+        call.tool_call_id = call_id
+        calls.append(call)
+    return ModelOutputThunk(value="", tool_calls=calls)
+
+
+def _tool_results(turn: ModelOutputThunk) -> list[ToolMessage]:
+    """One tool message per tool call of `turn`, in call order."""
+    assert turn.tool_calls
+    return [
+        ToolMessage(
+            role="tool",
+            content=f"18C in {tc.args['city']}",
+            tool_output="18C",
+            name=tc.name,
+            args=tc.args,
+            tool=tc,
+        )
+        for tc in turn.tool_calls
+    ]
+
+
+class _ToolRoleComponent(Component[str]):
+    """A non-`Message` component that serialises as a tool message."""
+
+    def parts(self) -> list[Span]:
+        return []
+
+    def format_for_llm(self) -> TemplateRepresentation:
+        return TemplateRepresentation(
+            obj=self,
+            args={},
+            template="18C",
+            role="tool",
+            tool_call_id="call_1",
+            tool_name="get_weather",
+        )
+
+    def _parse(self, computed: ModelOutputThunk) -> str:
+        return ""
 
 
 def _assert_no_orphan_tool_results(items: list) -> None:
@@ -206,8 +260,63 @@ class TestWindowCompactor:
             ctx = ctx.add(item)
         items = ctx.as_list()
         _assert_no_orphan_tool_results(items)
-        assert items[0].content == "m1"
+        # The window is extended back to call_1 rather than dropping result_1.
+        assert items[0] is call_1
+        assert len(items) == 5
         assert items[-1].content == "18C"
+
+    def test_window_keeps_parallel_tool_calls_whole(self):
+        # One turn with three parallel tool calls and size=2: once the last
+        # result arrives, a plain window holds only results. The tool-call
+        # turn must be pulled back in so the agent keeps the outputs.
+        turn = _parallel_tool_call_turn("a", "b", "c")
+        results = _tool_results(turn)
+        ctx = ChatContext(window_size=2)
+        for item in (_msg(0), turn, *results):
+            ctx = ctx.add(item)
+        items = ctx.as_list()
+        _assert_no_orphan_tool_results(items)
+        assert items == [turn, *results]
+
+    def test_window_size_one_keeps_single_tool_exchange(self):
+        turn = _tool_call_turn("call_1")
+        result = _tool_result(turn)
+        ctx = ChatContext(window_size=1)
+        for item in (_msg(0), turn, result):
+            ctx = ctx.add(item)
+        assert ctx.as_list() == [turn, result]
+
+    def test_window_slides_past_a_completed_tool_exchange(self):
+        # Once newer non-tool items fill the window, the old exchange goes.
+        turn = _parallel_tool_call_turn("a", "b")
+        ctx = ChatContext(window_size=2)
+        for item in (_msg(0), turn, *_tool_results(turn), _msg(1), _msg(2)):
+            ctx = ctx.add(item)
+        assert [m.content for m in ctx.as_list()] == ["m1", "m2"]
+
+    def test_window_treats_tool_role_component_as_tool_result(self):
+        # A component whose TemplateRepresentation has role="tool" is sent as a
+        # tool message, so it needs its tool-call turn just like a ToolMessage.
+        turn = _tool_call_turn("call_1")
+        result = _ToolRoleComponent()
+        ctx = ChatContext(window_size=2)
+        for item in (_msg(0), turn, result, _msg(1)):
+            ctx = ctx.add(item)
+        items = ctx.as_list()
+        assert items[0] is turn
+        assert items[1] is result
+        assert items[2].content == "m1"
+
+    def test_window_keeps_tool_results_that_follow_the_pinned_prefix(self):
+        # Results right after the prefix keep whatever precedes them; the
+        # compactor does not drop them.
+        turn = _parallel_tool_call_turn("a", "b")
+        results = _tool_results(turn)
+        comp = WindowCompactor(size=1, pin_predicate=lambda items: 1)
+        ctx = ChatContext(window_size=10_000)
+        for item in (turn, *results):
+            ctx = ctx.add(item)
+        assert comp.compact(ctx).as_list() == [turn, *results]
 
     def test_size_zero_clears_body(self):
         # Regression: `[-0:]` evaluates to `[0:]` in Python, which would keep

@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING, Self, cast
 
 from mellea.backends.context_lengths import get_context_length
 from mellea.backends.model_ids import ModelIdentifier
-from mellea.core import Context, ModelOutputThunk, Span
+from mellea.core import (
+    CBlock,
+    Component,
+    Context,
+    ModelOutputThunk,
+    Span,
+    TemplateRepresentation,
+)
 from mellea.core.utils import MelleaLogger
 
 if TYPE_CHECKING:
@@ -409,7 +416,20 @@ class ChatContext(Context):
         # Dropping the oldest items can leave tool results whose tool call was
         # dropped; providers reject those, so drop them too.
         orphaned = _leading_orphan_tool_results(collected) if dropped else 0
-        if orphaned:
+        if orphaned == len(collected) and orphaned:
+            # Nothing newer is left, so the model gets none of the tool output
+            # it just asked for. Dropping is still needed under a hard budget,
+            # but it should not go unnoticed.
+            logger.warning(
+                "Context truncated: dropped the %d newest item(s), all tool "
+                "result(s), because their tool call did not fit in the %d-token "
+                "budget; the model will not see this tool output. Raise the "
+                "context length limit or shorten the tool-call arguments.",
+                orphaned,
+                token_budget,
+            )
+            collected = []
+        elif orphaned:
             logger.debug(
                 "Context truncated: also dropped %d tool result(s) whose tool call "
                 "did not fit in the budget.",
@@ -510,6 +530,29 @@ def _rebuild_chat_context(
     return ctx
 
 
+def _is_tool_result(item: Span) -> bool:
+    """Return whether `item` is sent to the model as a `tool` message.
+
+    That is a `Message` with role `tool` (such as a `ToolMessage`), or any other
+    component whose `TemplateRepresentation` declares `role="tool"`, which
+    `ChatFormatter.to_chat_messages` serialises as a tool message too.
+
+    Args:
+        item (Span): One history item.
+
+    Returns:
+        bool: `True` if the item becomes a tool message.
+    """
+    from mellea.stdlib.components.chat import Message  # deferred: circular import
+
+    if isinstance(item, Message):
+        return item.role == "tool"
+    if isinstance(item, CBlock | ModelOutputThunk) or not isinstance(item, Component):
+        return False
+    tr = item.format_for_llm()
+    return isinstance(tr, TemplateRepresentation) and tr.role == "tool"
+
+
 def _leading_orphan_tool_results(kept: list[Span]) -> int:
     """Return how many tool results at the start of `kept` lost their tool call.
 
@@ -518,7 +561,7 @@ def _leading_orphan_tool_results(kept: list[Span]) -> int:
     very start of the kept part. Chat APIs reject such a result: OpenAI answers
     `messages with role 'tool' must be a response to a preceding message with
     'tool_calls'`, and Anthropic and Gemini refuse a tool result with no matching
-    tool call.
+    tool call. Tool results are detected with `_is_tool_result`.
 
     Args:
         kept (list[Span]): The kept suffix of the history, oldest first.
@@ -526,14 +569,8 @@ def _leading_orphan_tool_results(kept: list[Span]) -> int:
     Returns:
         int: The number of leading items of `kept` that are tool results.
     """
-    from mellea.stdlib.components.chat import Message  # deferred: circular import
-
     count = 0
-    while (
-        count < len(kept)
-        and isinstance(kept[count], Message)
-        and cast("Message", kept[count]).role == "tool"
-    ):
+    while count < len(kept) and _is_tool_result(kept[count]):
         count += 1
     return count
 
