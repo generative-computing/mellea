@@ -879,13 +879,20 @@ async def _post_process_without_thinking_var(
     return mot
 
 
-async def test_no_thinking_var_splits_when_prompt_opens_think() -> None:
+async def test_no_thinking_var_splits_when_prompt_opens_think(caplog) -> None:
     """An always-thinking template that declares no thinking var but opens `<think>`
-    in the generation prompt still gets its reasoning split out."""
-    mot = await _post_process_without_thinking_var("reasoning here</think>the answer")
+    in the generation prompt still gets its reasoning split out. THINKING is unset
+    here, not False, so no "had no effect" warning is logged."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="mellea"):
+        mot = await _post_process_without_thinking_var(
+            "reasoning here</think>the answer"
+        )
 
     assert mot.thinking == "reasoning here"
     assert mot.value == "the answer"
+    assert not [r for r in caplog.records if "had no effect" in r.getMessage()]
 
 
 @pytest.mark.parametrize(

@@ -2644,12 +2644,19 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         # tool output) or at the very start of the output (e.g. Phi-4-mini-reasoning). This
         # overrides THINKING=False, which such a template cannot receive.
         #
-        # Known limitation, kept deliberately: a model that ignores THINKING=False on a
-        # template declaring a thinking var is under-split. Its raw tags stay in mot.value,
-        # visible and read by requirement checks/judges, and replay as `content`. Splitting
-        # regardless of the flag would risk the worse over-split: answer text in
-        # mot.thinking replays as `reasoning_content`, which Granite's recency truncation
-        # silently drops once a newer user turn exists.
+        # Known limitations, kept deliberately:
+        # - A model that ignores THINKING=False on a template declaring a thinking var
+        #   is under-split. Its raw tags stay in mot.value, visible and read by
+        #   requirement checks/judges, and replay as `content`. Splitting regardless of
+        #   the flag would risk the worse over-split: answer text in mot.thinking replays
+        #   as `reasoning_content`, which Granite's recency truncation silently drops
+        #   once a newer user turn exists.
+        # - The prompt-opened signal has no positional check, unlike the output-opened
+        #   one (which requires the tag at the very start of the output): an answer
+        #   that mentions the close tag mid-text is split at the first occurrence, and
+        #   a direct answer cut off by the length cap is classified entirely as
+        #   thinking. The declared-var path over-splits the same way — a mid-text
+        #   mention splits there even without an open block.
         thinking_allowlist: frozenset[str] = getattr(
             self, "_chat_template_allowlist", frozenset()
         )
@@ -2661,8 +2668,10 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         tokenizer = getattr(self, "_tokenizer", None)
         # Only a genuine length-stop can mean an in-flight reasoning block was cut off.
         truncated = mot.generation.finish_reasons == ["length"]
-        # Lazy and memoized: the prompt-open check decodes the whole prompt, so it runs
-        # at most once, and only when a split could actually use it.
+        # Lazy and memoized: the prompt-open check decodes the whole prompt, so it
+        # runs at most once per call, and only when the output contains the close
+        # tag or the generation stopped on length — including calls the gate then
+        # refuses. The full decode is deliberate (see `_prompt_opens_think`).
         prompt_opens_think = functools.cache(
             lambda: _prompt_opens_think(tokenizer, input_ids)
         )
@@ -2676,11 +2685,8 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                 split_allowed = True
                 if resolved_thinking is False:
                     warn_key = "thinking_false_ignored_by_template"
-                    # getattr: test doubles built via `__new__` skip
-                    # `FormatterBackend.__init__`, which sets `_warned_about`.
-                    warned_about: set[str] = getattr(self, "_warned_about", set())
-                    if warn_key not in warned_about:
-                        warned_about.add(warn_key)
+                    if warn_key not in self._warned_about:
+                        self._warned_about.add(warn_key)
                         MelleaLogger.get_logger().warning(
                             "ModelOption.THINKING=False had no effect on %s: its chat "
                             "template declares no thinking variable and a <think> "
