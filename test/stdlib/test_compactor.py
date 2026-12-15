@@ -948,20 +948,69 @@ class TestLLMSummarizeCompactor:
         assert items[2].content == "m5"
         assert scripted_summary_backend.calls == 1
 
-    def test_tool_result_is_summarised_with_its_call(self, scripted_summary_backend):
-        # keep_n=2 would keep result_1 and m1 and summarise call_1 away.
+    def test_tool_result_is_kept_with_its_call(self, scripted_summary_backend):
+        # keep_n=2 would keep result_1 and m1 and summarise call_1 away. The
+        # kept part grows back to call_1 instead, so only m0 is summarised.
         call_1 = _tool_call_turn("call_1")
+        result_1 = _tool_result(call_1)
         comp = LLMSummarizeCompactor(default_backend=scripted_summary_backend, keep_n=2)
         ctx = ChatContext(window_size=10_000)
-        for item in (_msg(0), call_1, _tool_result(call_1), _msg(1)):
+        for item in (_msg(0), call_1, result_1, _msg(1)):
             ctx = ctx.add(item)
         items = comp.compact(ctx, backend=scripted_summary_backend).as_list()
         _assert_no_orphan_tool_results(items)
-        assert len(items) == 2
+        assert len(items) == 4
         assert "[CONTEXT SUMMARY]" in items[0].content
-        assert items[1].content == "m1"
-        # The tool result went into the summary prompt, not into the void.
-        assert "tool (get_weather): 18C" in scripted_summary_backend.last_action_content
+        assert items[1] is call_1
+        assert items[2] is result_1
+        assert items[3].content == "m1"
+        assert "m0" in scripted_summary_backend.last_action_content
+        assert "18C" not in scripted_summary_backend.last_action_content
+
+    def test_newest_tool_result_is_kept_verbatim(self, scripted_summary_backend):
+        # keep_n=1 with a single tool result as the newest item: folding the
+        # result into the summary would leave nothing verbatim.
+        call_1 = _tool_call_turn("call_1")
+        result_1 = _tool_result(call_1)
+        comp = LLMSummarizeCompactor(default_backend=scripted_summary_backend, keep_n=1)
+        ctx = ChatContext(window_size=10_000)
+        for item in (_msg(0), _msg(1), call_1, result_1):
+            ctx = ctx.add(item)
+        items = comp.compact(ctx, backend=scripted_summary_backend).as_list()
+        _assert_no_orphan_tool_results(items)
+        assert len(items) == 3
+        assert "[CONTEXT SUMMARY]" in items[0].content
+        assert items[1] is call_1
+        assert items[2] is result_1
+
+    def test_newest_parallel_tool_results_are_kept_verbatim(
+        self, scripted_summary_backend
+    ):
+        # keep_n equal to the number of parallel calls in the newest exchange.
+        turn = _parallel_tool_call_turn("a", "b", "c")
+        results = _tool_results(turn)
+        comp = LLMSummarizeCompactor(default_backend=scripted_summary_backend, keep_n=3)
+        ctx = ChatContext(window_size=10_000)
+        for item in (_msg(0), _msg(1), turn, *results):
+            ctx = ctx.add(item)
+        items = comp.compact(ctx, backend=scripted_summary_backend).as_list()
+        _assert_no_orphan_tool_results(items)
+        assert len(items) == 5
+        assert "[CONTEXT SUMMARY]" in items[0].content
+        assert items[1] is turn
+        assert items[2:] == results
+
+    def test_body_that_is_one_tool_exchange_is_unchanged(
+        self, scripted_summary_backend
+    ):
+        # Nothing precedes the exchange, so there is nothing to summarise.
+        turn = _parallel_tool_call_turn("a", "b")
+        comp = LLMSummarizeCompactor(default_backend=scripted_summary_backend, keep_n=1)
+        ctx = ChatContext(window_size=10_000)
+        for item in (turn, *_tool_results(turn)):
+            ctx = ctx.add(item)
+        assert comp.compact(ctx, backend=scripted_summary_backend) is ctx
+        assert scripted_summary_backend.calls == 0
 
     def test_pin_predicate_preserves_prefix(self, scripted_summary_backend):
         comp = LLMSummarizeCompactor(
