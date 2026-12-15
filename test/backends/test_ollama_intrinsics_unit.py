@@ -514,6 +514,25 @@ def test_resolve_adapter_refuses_type_the_tag_does_not_serve(
     assert backend.list_adapters() == []
 
 
+def test_resolve_adapter_falls_back_to_prompt_when_tag_type_is_filtered_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(json.dumps(_PROMPT_CONFIG), encoding="utf-8")
+    monkeypatch.setattr(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+        MagicMock(return_value=(io_yaml, False)),
+    )
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+
+    adapter = backend.resolve_adapter(
+        "requirement-check", adapter_types=(AdapterType.LORA, AdapterType.PROMPT)
+    )
+
+    assert isinstance(adapter.weights, PromptBinding)
+    assert backend.list_adapters() == ["requirement-check_prompt"]
+
+
 def test_resolve_adapter_accepts_type_the_tag_serves(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

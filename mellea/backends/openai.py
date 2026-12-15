@@ -566,6 +566,12 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                 f"No io.yaml config cached for composed adapter {key!r}; register "
                 "it via register_embedded_adapter_model() or resolve_adapter()."
             )
+        # Prompts can run on servers that reject `extra_body.documents`. "json" is
+        # the only encoding with a standard role that the result processor decodes.
+        if isinstance(adapter.weights, PromptBinding) and not config.get(
+            "docs_as_message"
+        ):
+            config = {**config, "docs_as_message": "json"}
         return adapter.identity.name, config
 
     def register_embedded_adapter_model(
@@ -1175,9 +1181,10 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         docs = messages_to_docs(messages)
 
         # Convert our conversation into a proper chat completions dict.
+        # `docs_as_message` would turn an empty list into an empty documents message.
         request_json: dict = {
             "messages": conversation,
-            "extra_body": {"documents": docs},
+            "extra_body": {"documents": docs} if docs else {},
         }
 
         rewritten = rewriter.transform(request_json, **action.intrinsic_kwargs)

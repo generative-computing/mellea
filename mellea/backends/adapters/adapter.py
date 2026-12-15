@@ -837,9 +837,16 @@ def _embedded_adapters_from_hub(
                         # `_embedded_adapters_from_model_directory` skips these
                         # too, possibly before an absent io.yaml would be read.
                         continue
-                    io_config_path = (snapshot_root / io_config_rel).resolve(
-                        strict=True
-                    )
+                    # ValueError: a broken Switch repo must not read as a non-Switch one.
+                    try:
+                        io_config_path = (snapshot_root / io_config_rel).resolve(
+                            strict=True
+                        )
+                    except OSError:
+                        raise ValueError(
+                            f"io_config '{io_config_rel}' listed in "
+                            "adapter_index.json is missing from the snapshot"
+                        )
                     if not io_config_path.is_relative_to(snapshot_cache_root):
                         raise ValueError(
                             f"io_config path '{io_config_rel}' escapes "

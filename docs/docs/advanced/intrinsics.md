@@ -24,12 +24,12 @@ capability stays available — see [Prompt fallback](#prompt-fallback).
 > - **LocalHFBackend** — loads LoRA/aLoRA adapters from the catalog at runtime.
 >   A local Granite Switch checkpoint can instead use
 >   `load_embedded_adapters=True`; install `mellea[hf]` first. Only
->   adapter functions embedded in the checkpoint are then available; others
->   fall back to a prompt. Requires a GPU or Apple Silicon Mac.
+>   adapter functions embedded in the checkpoint are then available. Requires a
+>   GPU or Apple Silicon Mac.
 > - **OpenAIBackend** — uses a Granite Switch model served via vLLM or
 >   llama-server with `load_embedded_adapters=True`. Only adapter functions
 >   embedded in the model are available — check the model's
->   `adapter_index.json` for the list; others fall back to a prompt. See
+>   `adapter_index.json` for the list. See
 >   [Granite Switch on llama-server](#granite-switch-on-llama-server) and
 >   [`docs/examples/granite-switch/README.md`](https://github.com/generative-computing/mellea/blob/main/docs/examples/granite-switch/README.md)
 > - **OllamaModelBackend** — uses an Ollama model that bundles the adapter.
@@ -767,9 +767,10 @@ prompt when there isn't one:
 3. a model-agnostic `any` prompt (Mellea logs a warning, since an `any` prompt is
    less accurate than a model-tuned one)
 
-A private Granite Switch repo you are not authenticated for looks the same as one
-without the adapter, so authenticate first (`hf auth login`), or the prompt runs
-instead.
+A Granite Switch model whose Hugging Face repo Mellea can't read looks the same as one
+without the adapter, so resolution falls back to a prompt. For a private repo,
+authenticate first (`hf auth login`). If vLLM serves the model under another name
+(`--served-model-name`), pass its repo ID to `OpenAIBackend` as `adapter_source`.
 
 The fallback is transparent: the same helper calls (`rag.check_answerability`,
 `core.requirement_check`, …) work unchanged — there is no adapter to register and
@@ -784,7 +785,7 @@ still. To see which rung served a capability, read the resolved binding's
 `binding_type`:
 
 ```python
-# -> "local_file", "prompt", or "embedded"
+# -> "local_file", "embedded", "server_mediated", or "prompt"
 backend.resolve_adapter("requirement-check").weights.binding_type
 ```
 
@@ -794,8 +795,9 @@ backend.resolve_adapter("requirement-check").weights.binding_type
 weights binding into a single, inspectable object. `LocalHFBackend`,
 `OpenAIBackend` and `OllamaModelBackend` accept a composed `Adapter` directly via
 `add_adapter` — dispatching on the weights binding's reality (`LocalFileBinding` for
-LocalFile/PEFT, `EmbeddedBinding` for Embedded/Granite Switch, `PromptBinding`
-for a weightless prompt fallback). The composed `Adapter` is now the only
+LocalFile/PEFT, `EmbeddedBinding` for Embedded/Granite Switch,
+`ServerMediatedBinding` for an Ollama bundled adapter model, `PromptBinding` for a
+weightless prompt fallback). The composed `Adapter` is now the only
 registration path — the earlier shim classes have been removed (Epic #929,
 issue #1144). An `EmbeddedBinding` adapter additionally requires
 `add_adapter`'s `config=` argument (the raw io.yaml mapping) — `add_adapter`

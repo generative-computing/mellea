@@ -945,7 +945,6 @@ async def test_user_extra_body_merges_into_intrinsic_extra_body():
     call_kwargs = mock_create.call_args.kwargs
     assert "extra_body" in call_kwargs
     extra_body = call_kwargs["extra_body"]
-    assert "documents" in extra_body
     assert extra_body["guided_json"] == {"type": "string"}
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
     assert extra_body["chat_template_kwargs"]["enable_thinking"] is True
@@ -1341,7 +1340,6 @@ async def test_user_extra_body_without_thinking():
 
     call_kwargs = mock_create.call_args.kwargs
     extra_body = call_kwargs["extra_body"]
-    assert "documents" in extra_body
     assert extra_body["guided_json"] == {"type": "string"}
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
     assert "reasoning_effort" not in call_kwargs
@@ -2379,7 +2377,9 @@ def _make_backend_with_prompt(config: dict = _PROMPT_CONFIG) -> OpenAIBackend:
     return backend
 
 
-async def _prompt_request_kwargs(backend: OpenAIBackend) -> dict:
+async def _prompt_request_kwargs(
+    backend: OpenAIBackend, ctx: ChatContext | None = None
+) -> dict:
     mock_create = AsyncMock(return_value=_simple_chat_completion())
     mock_client = MagicMock()
     mock_client.chat.completions.create = mock_create
@@ -2390,7 +2390,7 @@ async def _prompt_request_kwargs(backend: OpenAIBackend) -> dict:
         return_value=mock_client,
     ):
         mot, _ = await mfuncs.aact(
-            Intrinsic("answerability"), _make_context(), backend, strategy=None
+            Intrinsic("answerability"), ctx or _make_context(), backend, strategy=None
         )
         await mot.avalue()
     mock_create.assert_called_once()
@@ -2459,6 +2459,27 @@ async def test_prompt_generation_sends_structured_outputs_only_to_vllm(vllm):
 
     assert ("structured_outputs" in kwargs.get("extra_body", {})) is vllm
     assert kwargs["response_format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("with_docs", [True, False])
+async def test_prompt_generation_moves_documents_into_messages(with_docs):
+    """A prompt with `docs_as_message` unset sends documents in the messages."""
+    backend = _make_backend_with_prompt({**_PROMPT_CONFIG, "docs_as_message": None})
+    backend._use_structured_output_for_raw = False
+    documents = [Document("The square root of 4 is 2.")] if with_docs else None
+    ctx = ChatContext().add(
+        Message("user", "What is the square root of 4?", documents=documents)
+    )
+    kwargs = await _prompt_request_kwargs(backend, ctx)
+
+    extra_body = kwargs.get("extra_body", {})
+    assert "documents" not in extra_body
+    assert "chat_template_kwargs" not in extra_body
+    if with_docs:
+        assert "The square root of 4 is 2." in kwargs["messages"][0]["content"]
+        assert kwargs["messages"][0]["role"] == "user"
+    else:
+        assert kwargs["messages"][0]["content"] == "What is the square root of 4?"
 
 
 async def test_prompt_generation_fires_invocation_complete():
