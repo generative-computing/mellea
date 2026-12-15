@@ -198,7 +198,10 @@ into the chat template (Ollama and vLLM do). Granite defaults to thinking
 `LocalHFBackend` also parses Granite's `<think>...</think>` block out of the
 response, so `result.thinking` and `result.value` are populated separately —
 matching the other backends — rather than leaving the reasoning trace
-embedded raw in `result.value`. This split is skipped for streaming (`m serve`)
+embedded raw in `result.value`. The split is not limited to Granite: it also
+applies to always-thinking models whose template declares no thinking variable,
+whenever a `<think>` block is open in the prompt or at the start of the output.
+This split is skipped for streaming (`m serve`)
 calls, where the reasoning trace still arrives inline in `result.value`;
 incremental splitting for streaming is tracked in
 [#1799](https://github.com/generative-computing/mellea/issues/1799).
@@ -210,7 +213,10 @@ enough budget to finish. The limit is detected however it is set:
 model's `generation_config`, or transformers' built-in default when
 neither is set. This differs from `ModelOption.THINKING: False`, which
 suppresses the split entirely and leaves the full output in
-`result.value`.
+`result.value` — unless the template has no thinking variable to receive it
+and the model reasons in a `<think>` block anyway (e.g. DeepSeek-R1-Distill,
+Phi-4-mini-reasoning), in which case the reasoning is still split and a
+warning is logged.
 
 ```python
 import mellea
