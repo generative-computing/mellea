@@ -404,6 +404,7 @@ async def test_plain_requirement_reroutes_to_an_alora_but_not_a_lora(
         patch.object(
             OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
         ) as mock_standard,
+        patch.object(OllamaModelBackend, "resolve_adapter") as mock_resolve,
         caplog.at_level("WARNING"),
     ):
         mock_standard.return_value = MagicMock()
@@ -414,6 +415,8 @@ async def test_plain_requirement_reroutes_to_an_alora_but_not_a_lora(
     assert mock_intrinsic.await_count == int(rerouted)
     assert mock_standard.await_count == int(not rerouted)
     assert caplog.text.count("registered as 'lora'") == int(not rerouted)
+    # Already registered, so the gate doesn't cold-resolve it again.
+    mock_resolve.assert_not_called()
 
 
 @pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
@@ -448,6 +451,41 @@ async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
 
     mock_standard.assert_awaited_once()
     assert "registered as 'lora'" not in caplog.text
+
+
+async def test_requirement_that_is_both_alora_and_llmaj_uses_llmaj():
+    """A requirement subclassing both `ALoraRequirement` and `LLMaJRequirement` is judged."""
+
+    class _JudgedALoraRequirement(ALoraRequirement, LLMaJRequirement):
+        pass
+
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type="alora"),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
+    )
+
+    with (
+        patch.object(
+            OllamaModelBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+    ):
+        mock_standard.return_value = MagicMock()
+        await backend._generate_from_context(
+            _JudgedALoraRequirement("The response is correct.", "requirement-check"),
+            _make_context(),
+            model_options={},
+        )
+
+    mock_intrinsic.assert_not_awaited()
+    mock_standard.assert_awaited_once()
 
 
 @pytest.mark.parametrize("adapter_types", [(AdapterType.LORA,), (AdapterType.PROMPT,)])

@@ -1126,6 +1126,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                     alora_req_adapter is None
                     and reroute_to_alora
                     and adapter_name in self._adapter_models
+                    and self._find_adapter(adapter_name) is None
                 ):
                     try:
                         await asyncio.to_thread(self.resolve_adapter, adapter_name)

@@ -4696,3 +4696,39 @@ async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
 
     mock_standard.assert_awaited_once()
     assert "registered as 'lora'" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_requirement_that_is_both_alora_and_llmaj_uses_llmaj():
+    """A requirement subclassing both `ALoraRequirement` and `LLMaJRequirement` is judged."""
+    from mellea.stdlib.requirements.requirement import (
+        ALoraRequirement,
+        LLMaJRequirement,
+    )
+
+    class _JudgedALoraRequirement(ALoraRequirement, LLMaJRequirement):
+        pass
+
+    backend = _make_backend()
+    _add_requirement_check_adapter(backend, "alora")
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ) as mock_standard,
+    ):
+        await backend._generate_from_context(
+            _JudgedALoraRequirement("must mention Paris", "requirement-check"),
+            ctx,
+            model_options={},
+        )
+
+    mock_intrinsic.assert_not_awaited()
+    mock_standard.assert_awaited_once()

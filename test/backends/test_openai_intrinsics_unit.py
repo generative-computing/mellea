@@ -1707,6 +1707,37 @@ async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
     assert "registered as 'lora'" not in caplog.text
 
 
+async def test_requirement_that_is_both_alora_and_llmaj_uses_llmaj():
+    """A requirement subclassing both `ALoraRequirement` and `LLMaJRequirement` is judged."""
+
+    class _JudgedALoraRequirement(ALoraRequirement, LLMaJRequirement):
+        pass
+
+    backend = _make_backend_with_requirement_adapter()
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+
+    with (
+        patch.object(
+            OpenAIBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OpenAIBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+    ):
+        await backend._generate_from_context(
+            _JudgedALoraRequirement("must mention Paris", "requirement-check"),
+            ctx,
+            model_options={},
+        )
+
+    mock_intrinsic.assert_not_awaited()
+    mock_standard.assert_awaited_once()
+
+
 async def test_plain_requirement_over_empty_view_falls_back_to_llmaj(caplog):
     """Auto-rerouting is an optimisation, so a plain `Requirement` degrades instead.
 
