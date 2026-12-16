@@ -144,7 +144,13 @@ and aLoRA libraries as is. A custom invocation prompt should follow these guidel
 - **It is found by its token ids.** Training tokenizes the invocation prompt on its own
   and searches each example for those exact token ids. An example where they are not
   found is left out of the loss, with a warning, so check that no such warning appears
-  during training.
+  during training. Plain text or whitespace at either end can merge with adjacent text,
+  such as a leading newline with the previous newline or the final characters with the
+  start of the label, so the ids differ inside the example. Special tokens at both ends,
+  as in the default, avoid this. The prompt must not contain the tokenizer's
+  end-of-sequence token (`<|end_of_text|>` for Granite), because training masks that
+  token before searching. An item long enough for `--max-length` to cut off the prompt
+  is also left out.
 - **It is unique.** Training and activation both use the last match, so a copy inside an
   `item` does not move them, but a copy later in the prompt does. If you set
   `invocation_text` in your `io.yaml` to the invocation prompt, a copy inside the item
@@ -152,6 +158,27 @@ and aLoRA libraries as is. A custom invocation prompt should follow these guidel
 - **For an aLoRA, it is used again at inference.** The adapter activates only when the
   same token sequence appears in the prompt, so the same string has to go into
   `instruction` in your `io.yaml`.
+
+To check a custom invocation prompt before a training job, run this example script on your
+longest row, with the tokenizer of your `--basemodel`. It prints `True`, then `True True`,
+when the prompt is safe:
+
+```python
+from transformers import AutoTokenizer
+
+tok = AutoTokenizer.from_pretrained("ibm-granite/granite-4.1-3b")  # your --basemodel
+invocation = "<|start_of_role|>check_requirement<|end_of_role|>"  # your invocation prompt
+item, label = "Combustion misfire traced to a cracked mini-carburetor flange.", "mini_carburetor"
+
+inv = tok.encode(invocation, add_special_tokens=False)
+ids = tok(f"{item}\nRequirement: <|end_of_text|>\n{invocation}{label}{tok.eos_token}").input_ids
+print(any(ids[i : i + len(inv)] == inv for i in range(len(ids))))  # must be True
+print(tok.eos_token_id not in inv, len(ids) <= 1024)  # both must be True
+```
+
+This checks tokenization and length only, against the default `--max-length` of 1024
+(use your own value if you changed it). It does not run the trainer, so a warning during
+training is still the final word.
 
 ## How training maps to `io.yaml`
 
