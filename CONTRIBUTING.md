@@ -111,7 +111,7 @@ uv run pytest -m "not qualitative"
 | `mellea/formatters` | Output formatters and parsers |
 | `mellea/helpers` | Utilities, logging, model ID tables |
 | `mellea/templates` | Jinja2 templates for prompts |
-| `cli/` | CLI commands (`m serve`, `m alora`, `m decompose`, `m eval`) |
+| `cli/` | CLI commands (`m serve`, `m adapter`, `m decompose`, `m eval`) |
 | `test/` | All tests (run from repo root) |
 | `docs/` | Documentation, examples, tutorials |
 

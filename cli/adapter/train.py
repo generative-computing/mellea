@@ -32,7 +32,7 @@ try:
     from trl import DataCollatorForCompletionOnlyLM, SFTConfig, SFTTrainer
 except ImportError as e:
     raise ImportError(
-        "The 'm alora' command requires extra dependencies. "
+        "The 'm adapter' command requires extra dependencies. "
         'Please install them with: pip install "mellea[hf]"'
     ) from e
 
@@ -182,7 +182,7 @@ def train_model(
     base_model: str,
     output_file: str,
     prompt_file: str | None = None,
-    adapter: str = "alora",
+    adapter_type: str = "alora",
     device: str = "auto",
     run_name: str = "multiclass_run",
     epochs: int = 6,
@@ -204,7 +204,7 @@ def train_model(
         output_file: Destination path for the trained adapter weights.
         prompt_file: Optional path to a JSON config file with an
             `"invocation_prompt"` key. Defaults to the aLoRA invocation token.
-        adapter: Adapter type to train -- `"alora"` (default) or `"lora"`.
+        adapter_type: Adapter type to train -- `"alora"` (default) or `"lora"`.
         device: Device selection -- `"auto"`, `"cpu"`, `"cuda"`, or
             `"mps"`.
         run_name: Name of the training run (passed to `SFTConfig`).
@@ -290,7 +290,7 @@ def train_model(
 
     os.makedirs(output_dir, exist_ok=True)
 
-    if adapter == "alora":
+    if adapter_type == "alora":
         # Tokenize the invocation string for PEFT 0.18.0 native aLoRA
         invocation_token_ids = tokenizer.encode(
             invocation_prompt, add_special_tokens=False

@@ -27,7 +27,7 @@ try:
     )
 except ImportError as e:
     raise ImportError(
-        "The 'm alora upload' command requires extra dependencies. "
+        "The 'm adapter upload' command requires extra dependencies. "
         'Please install them with: pip install "mellea[hf]"'
     ) from e
 

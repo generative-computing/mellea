@@ -1,7 +1,7 @@
 # Copyright IBM Corp. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for what `m alora upload` tells the user about the layout it wrote.
+"""Tests for what `m adapter upload` tells the user about the layout it wrote.
 
 The upload itself is replaced, so these exercise only the command's messaging
 and which uploader it chooses.
@@ -25,11 +25,11 @@ def test_flat_upload_warns_that_mellea_cannot_load_it_as_an_adapter_function(
     """A plain upload is allowed, but must not be silent about what it cannot do."""
     uploaded: dict = {}
     monkeypatch.setattr(
-        "cli.alora.upload.upload_model", lambda **kwargs: uploaded.update(kwargs)
+        "cli.adapter.upload.upload_model", lambda **kwargs: uploaded.update(kwargs)
     )
 
     result = runner.invoke(
-        cli, ["alora", "upload", str(tmp_path), "--name", "acme/stembolts"]
+        cli, ["adapter", "upload", str(tmp_path), "--name", "acme/stembolts"]
     )
 
     assert result.exit_code == 0, result.output
@@ -53,14 +53,14 @@ def test_intrinsic_upload_does_not_warn_about_the_flat_layout(monkeypatch, tmp_p
     io_yaml.write_text("model: ~\n")
     uploaded: dict = {}
     monkeypatch.setattr(
-        "cli.alora.intrinsic_uploader.upload_intrinsic",
+        "cli.adapter.intrinsic_uploader.upload_intrinsic",
         lambda **kwargs: uploaded.update(kwargs),
     )
 
     result = runner.invoke(
         cli,
         [
-            "alora",
+            "adapter",
             "upload",
             str(tmp_path),
             "--name",
@@ -98,14 +98,14 @@ def test_plain_lora_intrinsic_upload_goes_to_the_lora_slot(monkeypatch, tmp_path
     io_yaml.write_text("model: ~\n")
     uploaded: dict = {}
     monkeypatch.setattr(
-        "cli.alora.intrinsic_uploader.upload_intrinsic",
+        "cli.adapter.intrinsic_uploader.upload_intrinsic",
         lambda **kwargs: uploaded.update(kwargs),
     )
 
     result = runner.invoke(
         cli,
         [
-            "alora",
+            "adapter",
             "upload",
             str(tmp_path),
             "--name",

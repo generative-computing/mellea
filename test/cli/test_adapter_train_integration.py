@@ -50,7 +50,7 @@ def test_alora_training_integration():
 
     Uses ibm-granite/granite-4.1-3b (smallest Granite model, 3B params).
     """
-    from cli.alora.train import train_model
+    from cli.adapter.train import train_model
 
     # Force CPU if MPS is available but PyTorch is too old
     if _mps_needs_cpu_fallback:
@@ -90,7 +90,7 @@ def test_alora_training_integration():
             dataset_path=str(dataset_path),
             base_model="ibm-granite/granite-4.1-3b",
             output_file=str(adapter_path),
-            adapter="alora",
+            adapter_type="alora",
             epochs=1,  # Just 1 epoch for speed
             learning_rate=6e-6,
             batch_size=1,  # Minimal batch size
@@ -318,7 +318,7 @@ def test_lora_training_integration():
 
     This test verifies standard LoRA (non-aLoRA) also works with the migration.
     """
-    from cli.alora.train import train_model
+    from cli.adapter.train import train_model
 
     # Force CPU if MPS is available but PyTorch is too old
     if _mps_needs_cpu_fallback:
@@ -353,7 +353,7 @@ def test_lora_training_integration():
             dataset_path=str(dataset_path),
             base_model="ibm-granite/granite-4.1-3b",
             output_file=str(adapter_path),
-            adapter="lora",  # Standard LoRA, not aLoRA
+            adapter_type="lora",  # Standard LoRA, not aLoRA
             epochs=1,
             batch_size=1,
             max_length=512,

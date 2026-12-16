@@ -33,13 +33,13 @@ Mellea expects training data in a `.jsonl` file, where each line contains:
 
 ## 🚀 Train a Model
 
-Use the `m alora train` command to fine-tune a LoRA or aLoRA adapter requirement validator.
+Use the `m adapter train` command to fine-tune a LoRA or aLoRA adapter requirement validator.
 
 ```bash
-m alora train path/to/data.jsonl \
+m adapter train path/to/data.jsonl \
   --basemodel ibm-granite/granite-4.1-3b \
   --outfile ./checkpoints/alora_adapter \
-  --adapter alora \
+  --type alora \
   --device auto \
   --epochs 6 \
   --learning-rate 6e-6 \
@@ -59,7 +59,7 @@ m alora train path/to/data.jsonl \
 |-------------------|---------|-----------|--------------------------------------------------|
 | `--basemodel`     | `str`   | *required*| Hugging Face model ID or local path              |
 | `--outfile`       | `str`   | *required*| Directory to save the adapter weights            |
-| `--adapter`       | `str`   | `"alora"` | Choose between `alora` or standard `lora`        |
+| `--type`        | `str`   | `"alora"` | Choose between `alora` or standard `lora`        |
 | `--device`        | `str`   | `"auto"`  | Device: `auto`, `cpu`, `cuda`, or `mps`          |
 | `--epochs`        | `int`   | `6`       | Number of training epochs                        |
 | `--learning-rate` | `float` | `6e-6`    | Learning rate                                    |
@@ -71,10 +71,10 @@ m alora train path/to/data.jsonl \
 
 ## ⬆️ Upload to Hugging Face
 
-Use the `m alora upload` command to publish your trained adapter:
+Use the `m adapter upload` command to publish your trained adapter:
 
 ```bash
-m alora upload ./checkpoints/alora_adapter \
+m adapter upload ./checkpoints/alora_adapter \
   --name acme/carbchecker-alora
 ```
 

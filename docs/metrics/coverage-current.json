@@ -1931,16 +1931,16 @@
       "Message"
     ],
     "cli.m": [
-      "alora_app",
+      "adapter_app",
       "decompose_app",
       "eval_app",
       "cli"
     ],
-    "cli.alora.train": [
+    "cli.adapter.train": [
       "pytorch_version"
     ],
-    "cli.alora.commands": [
-      "alora_app"
+    "cli.adapter.commands": [
+      "adapter_app"
     ],
     "cli.eval.runner": [
       "console"

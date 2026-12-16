@@ -535,6 +535,11 @@ def generate_cli_reference(
     for cmd_name in sorted(click_app.commands):
         cmd = click_app.commands[cmd_name]
 
+        # Hidden commands (e.g. deprecated aliases like `m alora`) are
+        # intentionally undiscoverable and must not be documented.
+        if getattr(cmd, "hidden", False):
+            continue
+
         if hasattr(cmd, "commands") and cmd.commands:
             # Command group — render group heading then subcommands
             group_summary = ""
@@ -549,6 +554,8 @@ def generate_cli_reference(
 
             for sub_name in sorted(cmd.commands):
                 sub_cmd = cmd.commands[sub_name]
+                if getattr(sub_cmd, "hidden", False):
+                    continue
                 lines.extend(
                     _render_command(
                         f"m {cmd_name} {sub_name}",

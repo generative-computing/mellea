@@ -19,23 +19,23 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from cli.alora.layout import AdapterTypeName
+from cli.adapter.layout import AdapterTypeName
 from mellea import start_session
 from mellea.stdlib.requirements.requirement import check, req, simple_validate
 from mellea.stdlib.sampling import RejectionSamplingStrategy
 from mellea.stdlib.session import MelleaSession
 
 DEFAULT_INVOCATION_PROMPT = "<|start_of_role|>check_requirement<|end_of_role|>"
-"""Invocation string `m alora train` uses when no `--promptfile` is given.
+"""Invocation string `m adapter train` uses when no `--promptfile` is given.
 
-Must match the default in `cli/alora/train.py`; a test checks that it does.
+Must match the default in `cli/adapter/train.py`; a test checks that it does.
 """
 
 
 def load_invocation_prompt(prompt_file: str | None) -> str:
     """Return the invocation string the adapter was trained with.
 
-    Reads the file the same way `m alora train` does: a JSON object with an
+    Reads the file the same way `m adapter train` does: a JSON object with an
     `invocation_prompt` key. Without a file, returns the training default.
 
     Args:

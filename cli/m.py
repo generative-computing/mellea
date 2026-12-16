@@ -4,7 +4,7 @@
 """Entrypoint for the `m` command-line tool.
 
 Wires together all CLI sub-applications into a single Typer root command: `m serve`
-(start a model-serving endpoint), `m alora` (train and upload LoRA/aLoRA adapters),
+(start a model-serving endpoint), `m adapter` (train and upload LoRA/aLoRA adapters),
 `m decompose` (LLM-driven task decomposition), and `m eval` (test-based model
 evaluation). Run `m --help` to see all available sub-commands.
 """
@@ -17,7 +17,7 @@ except ImportError as e:
         'Please install them with: pip install "mellea[cli]"'
     ) from e
 
-from cli.alora.commands import alora_app
+from cli.adapter.commands import adapter_app, alora_app
 from cli.decompose import app as decompose_app
 from cli.eval.commands import eval_app
 from cli.fix import fix_app
@@ -32,7 +32,7 @@ def callback() -> None:
     """Mellea command-line tool for LLM-powered workflows.
 
     Provides sub-commands for serving models (`m serve`), training and uploading
-    adapters (`m alora`), decomposing tasks into subtasks (`m decompose`),
+    adapters (`m adapter`), decomposing tasks into subtasks (`m decompose`),
     running test-based evaluation pipelines (`m eval`), and applying automated
     code migrations (`m fix`).
 
@@ -52,6 +52,8 @@ cli.command(name="serve")(serve)
 
 # Add new subcommand groups by importing and adding with `cli.add_typer()`
 # as documented: https://typer.tiangolo.com/tutorial/subcommands/add-typer/#put-them-together.
+# `alora_app` is the hidden deprecated pre-rename spelling of `m adapter`.
+cli.add_typer(adapter_app)
 cli.add_typer(alora_app)
 cli.add_typer(decompose_app)
 

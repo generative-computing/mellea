@@ -40,7 +40,7 @@ uv run mypy .                         # Type check
 | `mellea/formatters/` | Output formatters for different types |
 | `mellea/templates/` | Jinja2 templates |
 | `mellea/helpers/` | Utilities, logging, model ID tables |
-| `cli/` | CLI commands (`m serve`, `m alora`, `m decompose`, `m eval`) |
+| `cli/` | CLI commands (`m serve`, `m adapter`, `m decompose`, `m eval`) |
 | `test/` | All tests (run from repo root) |
 | `docs/examples/` | Example code (run as tests via pytest) |
 | `.agents/skills/` | Agent skills ([agentskills.io](https://agentskills.io) standard) |

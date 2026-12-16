@@ -47,9 +47,9 @@ where the trained weights are stored, and the intrinsic wraps it as a composable
 component that can be used with any compatible backend.
 
 > **Repo layout:** the code below only works if `{{ userid }}/{{ intrinsic_name }}`
-> was uploaded with `m alora upload ... --intrinsic --io-yaml ./io.yaml` — that
+> was uploaded with `m adapter upload ... --intrinsic --io-yaml ./io.yaml` — that
 > command places weights at `{{ intrinsic_name }}/<base-model>/{{ adapter_type }}/`, which is
-> where `LocalFileBinding` looks for them. The plain `m alora upload` (without
+> where `LocalFileBinding` looks for them. The plain `m adapter upload` (without
 > `--intrinsic`) pushes weights to the repo root instead, and this code will
 > fail with `ValueError: Intrinsic '{{ intrinsic_name }}' ... not found`.
 
@@ -182,8 +182,8 @@ at the repository root.
 > loading expect weights at `<adapter-name>/<base-model>/<lora|alora>/`, so they
 > cannot load this repository as an intrinsic. To use this adapter as a Mellea
 > adapter function, re-upload it with
-> `m alora upload ... --intrinsic --io-yaml ./io.yaml`, then regenerate this
-> README with `m alora add-readme`.
+> `m adapter upload ... --intrinsic --io-yaml ./io.yaml`, then regenerate this
+> README with `m adapter add-readme`.
 
 {% if adapter_type == "alora" -%}
 This is an activated LoRA (aLoRA) adapter. It only activates from its invocation

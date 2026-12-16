@@ -21,14 +21,14 @@ _MISSING_TOKEN_MESSAGE = (
 
 def test_upload_modules_import_without_hf_folder():
     """Upload modules must import against Hub 1.x, without the removed HfFolder."""
-    for name in ("cli.alora.upload", "cli.alora.intrinsic_uploader"):
+    for name in ("cli.adapter.upload", "cli.adapter.intrinsic_uploader"):
         importlib.import_module(name)
 
 
 @pytest.mark.parametrize("token", [None, "test-token-not-a-real-credential"])
 def test_upload_model_token_lookup(monkeypatch, tmp_path, token):
     """Plain uploads use the public token API and reject missing credentials."""
-    from cli.alora import upload
+    from cli.adapter import upload
 
     get_token = Mock(return_value=token)
     create_repo = Mock()
@@ -55,7 +55,7 @@ def test_upload_model_token_lookup(monkeypatch, tmp_path, token):
 @pytest.mark.parametrize("token", [None, "test-token-not-a-real-credential"])
 def test_upload_intrinsic_token_lookup(monkeypatch, tmp_path, token):
     """Intrinsic uploads preserve auth errors and clean up staged files."""
-    from cli.alora import intrinsic_uploader
+    from cli.adapter import intrinsic_uploader
 
     weights = tmp_path / "weights"
     weights.mkdir()
@@ -97,7 +97,7 @@ def test_upload_intrinsic_token_lookup(monkeypatch, tmp_path, token):
 
 def test_upload_intrinsic_leaves_source_directory_untouched(monkeypatch, tmp_path):
     """Staging must not modify the adapter directory (issue #1812)."""
-    from cli.alora import intrinsic_uploader
+    from cli.adapter import intrinsic_uploader
 
     weights = tmp_path / "weights"
     weights.mkdir()
@@ -139,16 +139,16 @@ def test_add_readme_token_lookup(monkeypatch, token):
     """README orchestration uses Hub token lookup, with generation isolated."""
     import huggingface_hub
 
-    from cli.alora.commands import alora_add_readme
+    from cli.adapter.commands import adapter_add_readme
 
     # Isolate LLM generation: this test exercises upload orchestration, not a model.
-    generator = ModuleType("cli.alora.readme_generator")
+    generator = ModuleType("cli.adapter.readme_generator")
 
     def generate_readme(**kwargs):
         Path(kwargs["output_path"]).write_text("# Synthetic adapter\n")
 
     monkeypatch.setattr(generator, "generate_readme", generate_readme, raising=False)
-    monkeypatch.setitem(sys.modules, "cli.alora.readme_generator", generator)
+    monkeypatch.setitem(sys.modules, "cli.adapter.readme_generator", generator)
     monkeypatch.setattr("builtins.input", lambda _: "yes")
     get_token = Mock(return_value=token)
     create_repo = Mock()
@@ -169,12 +169,12 @@ def test_add_readme_token_lookup(monkeypatch, token):
     )
     if token is None:
         with pytest.raises(OSError) as exc_info:
-            alora_add_readme(**args)
+            adapter_add_readme(**args)
         assert str(exc_info.value) == _MISSING_TOKEN_MESSAGE
         create_repo.assert_not_called()
         upload_file.assert_not_called()
     else:
-        alora_add_readme(**args)
+        adapter_add_readme(**args)
         create_repo.assert_called_once_with(
             repo_id="example/adapter", token=token, private=True, exist_ok=True
         )

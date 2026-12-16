@@ -6,7 +6,7 @@
 Compiling the generated sample proves it parses; it does not prove it works. These
 tests build a tiny Llama and tokenizer on the fly (no downloads), save genuine
 LoRA and aLoRA adapters with PEFT, then execute the rendered sample against them
-and compare the prompt it builds with the one `m alora train` formats.
+and compare the prompt it builds with the one `m adapter train` formats.
 """
 
 import json
@@ -24,9 +24,9 @@ from peft import LoraConfig, get_peft_model
 from tokenizers import Tokenizer, models, pre_tokenizers, trainers
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
-from cli.alora.layout import adapter_type_from_config
-from cli.alora.readme_generator import make_readme_jinja_dict
-from cli.alora.train import load_dataset_from_json
+from cli.adapter.layout import adapter_type_from_config
+from cli.adapter.readme_generator import make_readme_jinja_dict
+from cli.adapter.train import load_dataset_from_json
 
 pytestmark = pytest.mark.integration
 
@@ -34,7 +34,7 @@ _SPECIAL_TOKENS = ["<|end_of_text|>", "<|start_of_role|>", "<|end_of_role|>"]
 # Braces, quotes, and a newline: the characters that break a naively embedded literal.
 _INVOCATION = "<|start_of_role|>check {x}<|end_of_role|>"
 _ITEM = 'Flywheel "imbalance" {detected}\nsecond line'
-_TEMPLATE_DIR = Path(__file__).parents[2] / "cli" / "alora"
+_TEMPLATE_DIR = Path(__file__).parents[2] / "cli" / "adapter"
 
 
 class _FakeSession:
@@ -92,7 +92,7 @@ def tiny_base(tmp_path_factory):
 
 
 def _save_adapter(base_dir: Path, tokenizer, adapter_type: str, adapter_dir: Path):
-    """Save a freshly initialised adapter the way `m alora train` configures it."""
+    """Save a freshly initialised adapter the way `m adapter train` configures it."""
     activation = (
         {
             "alora_invocation_tokens": tokenizer.encode(

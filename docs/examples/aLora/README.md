@@ -3,7 +3,7 @@
 This directory contains examples demonstrating how to tune and use your own (Activated)
 Low-Rank Adapters. For the full CLI reference and a conceptual overview, see
 [LoRA and aLoRA adapters](../../docs/advanced/lora-and-alora-adapters.md),
-[`m alora` CLI reference](../../docs/reference/cli.md), and the
+[`m adapter` CLI reference](../../docs/reference/cli.md), and the
 [custom adapter function tutorial](../../docs/tutorials/07-custom-adapter-function.md).
 For the built-in catalog adapters, see [`intrinsics/`](../intrinsics/README.md).
 
@@ -16,10 +16,10 @@ For the built-in catalog adapters, see [`intrinsics/`](../intrinsics/README.md).
 | [`stembolts_intrinsic.py`](./stembolts_intrinsic.py) | Helper module for loading and calling the fully custom `stembolts` adapter (no standalone entry point — `102_example.py` consumes it). |
 | [`make_training_data.py`](./make_training_data.py) | Converts raw JSONL into `{item, label}` training data, validating labels against a JSON schema (`jsonschema`). |
 | [`example_readme_generator.py`](./example_readme_generator.py) | Programmatic README generation for adapters. |
-| [`stembolt_failure_dataset.jsonl`](./stembolt_failure_dataset.jsonl) | Training data in the `{item, label}` format that `m alora train` expects. |
+| [`stembolt_failure_dataset.jsonl`](./stembolt_failure_dataset.jsonl) | Training data in the `{item, label}` format that `m adapter train` expects. |
 | [`stembolt_customer_data.jsonl`](./stembolt_customer_data.jsonl) | Raw data used as input to `make_training_data.py`. |
-| [`io.yaml`](./io.yaml) | Output contract for the `stembolts` adapter, passed to `m alora upload --io-yaml`. |
-| [`hints.txt`](./hints.txt) | Domain hints passed to `m alora add-readme --hints`. |
+| [`io.yaml`](./io.yaml) | Output contract for the `stembolts` adapter, passed to `m adapter upload --io-yaml`. |
+| [`hints.txt`](./hints.txt) | Domain hints passed to `m adapter add-readme --hints`. |
 
 ## Training Models
 
@@ -37,10 +37,10 @@ pushd docs/examples/aLora/
 Now let's train a model:
 
 ```bash
-m alora train \
+m adapter train \
     --basemodel ibm-granite/granite-4.1-3b \
     --outfile stembolts_model \
-    --adapter alora \
+    --type alora \
     stembolt_failure_dataset.jsonl
 ```
 
@@ -58,7 +58,7 @@ Uploading requires a Hugging Face account; set `HF_TOKEN` or run `hf auth login`
 # WARNING: running this command will upload your model weights to huggingface.co !!!
 # The model will be private.
 # replace $HF_USERNAME with your Hugging Face username.
-m alora upload \
+m adapter upload \
     --intrinsic \
     --name "$HF_USERNAME/stembolts" \
     --io-yaml io.yaml \
@@ -69,12 +69,12 @@ You can also train and upload the same adapter for multiple model families:
 
 ```bash
 # CHANGE $HF_USERNAME to your username, or set envvar.
-m alora train \
+m adapter train \
     --basemodel ibm-granite/granite-3.3-2b-instruct \
     --outfile stembolts_model_3.3_2b \
-    --adapter alora \
+    --type alora \
     stembolt_failure_dataset.jsonl &&
-m alora upload \
+m adapter upload \
     --intrinsic \
     --name "$HF_USERNAME/stembolts" \
     --io-yaml io.yaml \
@@ -83,10 +83,10 @@ m alora upload \
 
 ## Generate a README
 
-After uploading your adapter, you can auto-generate a README for the Hugging Face model repository using `m alora add-readme`. This command uses Mellea to analyze your training dataset and produce documentation with a description, data examples, and integration code. It needs a running model backend (the default session backend, so `ollama serve`):
+After uploading your adapter, you can auto-generate a README for the Hugging Face model repository using `m adapter add-readme`. This command uses Mellea to analyze your training dataset and produce documentation with a description, data examples, and integration code. It needs a running model backend (the default session backend, so `ollama serve`):
 
 ```bash
-m alora add-readme \
+m adapter add-readme \
     --name $HF_USERNAME/stembolts \
     --io-yaml io.yaml \
     --basemodel granite-4.1-3b \
@@ -96,7 +96,7 @@ m alora add-readme \
 You can provide a `--hints` file with additional domain context to improve the generated descriptions:
 
 ```bash
-m alora add-readme \
+m adapter add-readme \
     --name $HF_USERNAME/stembolts \
     --io-yaml io.yaml \
     --basemodel granite-4.1-3b \

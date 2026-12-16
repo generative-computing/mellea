@@ -1,11 +1,11 @@
 # Copyright IBM Corp. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the adapter-layout detection helpers in `cli/alora/layout.py`."""
+"""Tests for the adapter-layout detection helpers in `cli/adapter/layout.py`."""
 
 import pytest
 
-from cli.alora.layout import (
+from cli.adapter.layout import (
     adapter_type_from_config,
     adapter_weight_dirs,
     detect_repo_layout,
@@ -16,7 +16,7 @@ from cli.alora.layout import (
 @pytest.mark.parametrize(
     ("repo_files", "expected"),
     [
-        # Layout written by `m alora upload --intrinsic`.
+        # Layout written by `m adapter upload --intrinsic`.
         (
             [
                 "stembolts/granite-4.1-3b/alora/adapter_config.json",
@@ -26,7 +26,7 @@ from cli.alora.layout import (
         ),
         # Classification only looks at the intrinsic's directory, not the subpath.
         (["stembolts/anything/else/adapter_config.json"], "intrinsic"),
-        # Plain `m alora upload`: weights at the repository root.
+        # Plain `m adapter upload`: weights at the repository root.
         (["adapter_config.json", "adapter_model.safetensors", "README.md"], "flat"),
         # A repository with only a README cannot be classified.
         (["README.md"], "unknown"),
@@ -132,7 +132,7 @@ def test_adapter_weight_dirs_use_the_base_model_name_the_backend_uses(base_model
     """A base model outside the canonical-name table resolves by its last path part.
 
     `LocalHFBackend.base_model_name` is `PurePath(model_id).name`, and
-    `m alora upload --intrinsic` writes the same directory, so `myorg/my-finetune`
+    `m adapter upload --intrinsic` writes the same directory, so `myorg/my-finetune`
     is looked up as `my-finetune`. Passing the full ID to `adapter_subpath` would
     look in `stembolts/myorg/my-finetune/...` and report weights missing from a
     correctly uploaded adapter.

@@ -1,7 +1,7 @@
 # Copyright IBM Corp. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Typer sub-application for the `m alora` command group.
+"""Typer sub-application for the `m adapter` command group.
 
 Provides three commands: `train` (fine-tune a base causal language model on a JSONL
 dataset to produce a LoRA or aLoRA adapter), `upload` (push adapter weights to
@@ -9,6 +9,9 @@ Hugging Face Hub, optionally packaging the adapter as an intrinsic with an
 `io.yaml` configuration), and `add-readme` (use an LLM to auto-generate and
 upload an `INTRINSIC_README.md` for the trained adapter, with usage code matched
 to the repository's detected adapter layout).
+
+The group was previously named `m alora`; that spelling is kept as a hidden
+deprecated alias that will be removed in a later major release.
 """
 
 import json
@@ -18,7 +21,7 @@ from typing import Literal
 
 import typer
 
-from cli.alora.layout import (
+from cli.adapter.layout import (
     AdapterTypeName,
     RepoLayout,
     adapter_type_from_config,
@@ -27,17 +30,37 @@ from cli.alora.layout import (
     find_adapter_types,
 )
 
+adapter_app = typer.Typer(name="adapter", help="Train or upload LoRA/aLoRA adapters.")
+
+# Hidden deprecated alias for the pre-rename `m alora` spellings. The commands
+# themselves are registered on both apps at the bottom of this module.
 alora_app = typer.Typer(
-    name="alora", help="Train or upload aLoRAs for requirement validation."
+    name="alora",
+    help="Deprecated alias for `m adapter`.",
+    hidden=True,
+    deprecated=True,
+    no_args_is_help=True,
 )
 
 
-def alora_train(
+@alora_app.callback()
+def _alora_deprecation_notice() -> None:
+    """Warn that the `alora` group name is deprecated."""
+    typer.echo(
+        "Warning: `m alora` is deprecated and will be removed in a future "
+        "release; use `m adapter` instead.",
+        err=True,
+    )
+
+
+def adapter_train(
     datafile: str = typer.Argument(..., help="JSONL file with item/label pairs"),
     basemodel: str = typer.Option(..., help="Base model ID or path"),
     outfile: str = typer.Option(..., help="Path to save adapter weights"),
     promptfile: str = typer.Option(None, help="Path to load the prompt format file"),
-    adapter: str = typer.Option("alora", help="Adapter type: alora or lora"),
+    adapter_type: str = typer.Option(
+        "alora", "--type", help="Adapter type: alora or lora"
+    ),
     device: str = typer.Option("auto", help="Device: auto, cpu, cuda, or mps"),
     epochs: int = typer.Option(6, help="Number of training epochs"),
     learning_rate: float = typer.Option(6e-6, help="Learning rate"),
@@ -60,7 +83,7 @@ def alora_train(
         files, ready for upload or local inference.
 
     Examples:
-        m alora train data.jsonl --basemodel ibm-granite/granite-3.3-2b-instruct --outfile ./adapter
+        m adapter train data.jsonl --basemodel ibm-granite/granite-3.3-2b-instruct --outfile ./adapter
 
     See Also:
         guide: advanced/lora-and-alora-adapters
@@ -70,7 +93,7 @@ def alora_train(
         basemodel: Base model ID or path.
         outfile: Path to save adapter weights.
         promptfile: Path to load the prompt format file.
-        adapter: Adapter type; `"alora"` or `"lora"`.
+        adapter_type: Adapter type; `"alora"` or `"lora"`.
         device: Device to train on: `"auto"`, `"cpu"`, `"cuda"`, or `"mps"`.
         epochs: Number of training epochs.
         learning_rate: Learning rate for the optimizer.
@@ -78,13 +101,13 @@ def alora_train(
         max_length: Maximum sequence length.
         grad_accum: Number of gradient accumulation steps.
     """
-    from cli.alora.train import train_model
+    from cli.adapter.train import train_model
 
     train_model(
         dataset_path=datafile,
         base_model=basemodel,
         output_file=outfile,
-        adapter=adapter,
+        adapter_type=adapter_type,
         device=device,
         epochs=epochs,
         learning_rate=learning_rate,
@@ -95,7 +118,7 @@ def alora_train(
     )
 
 
-def alora_upload(
+def adapter_upload(
     weight_path: str = typer.Argument(..., help="Path to saved adapter weights"),
     name: str = typer.Option(
         ..., help="Destination model name (e.g., acme/carbchecker-alora)"
@@ -127,7 +150,7 @@ def alora_upload(
         `<name>/<base-model>/<lora|alora>/` instead.
 
     Examples:
-        m alora upload ./adapter --name acme/my-alora
+        m adapter upload ./adapter --name acme/my-alora
 
     See Also:
         guide: advanced/lora-and-alora-adapters
@@ -141,8 +164,8 @@ def alora_upload(
         io_yaml: Path to the `io.yaml` file configuring input/output processing
             when the model is invoked as an intrinsic.
     """
-    from cli.alora.intrinsic_uploader import upload_intrinsic
-    from cli.alora.upload import upload_model
+    from cli.adapter.intrinsic_uploader import upload_intrinsic
+    from cli.adapter.upload import upload_model
 
     assert not intrinsic or io_yaml, (
         "If --intrinsic is set then you must provide an io.yaml"
@@ -213,7 +236,7 @@ def _ask_adapter_layout(model_name: str) -> Literal["intrinsic", "flat"]:
         answer = (
             input(
                 f"Will {model_name} be uploaded with "
-                "`m alora upload ... --intrinsic --io-yaml ./io.yaml`? (yes/no) "
+                "`m adapter upload ... --intrinsic --io-yaml ./io.yaml`? (yes/no) "
             )
             .strip()
             .lower()
@@ -345,7 +368,7 @@ def _inspect_repo(
     Raises:
         typer.BadParameter: If a listed io.yaml cannot be downloaded or validated.
     """
-    # `alora_add_readme`, the only caller, has already imported `huggingface_hub`
+    # `adapter_add_readme`, the only caller, has already imported `huggingface_hub`
     # and raised the friendly missing-extra error if it is absent.
     import httpx
     from huggingface_hub import HfApi
@@ -421,7 +444,7 @@ def _inspect_repo(
     return detected, selected_type, _read_response_schema(model_name, token, filename)
 
 
-def alora_add_readme(
+def adapter_add_readme(
     datafile: str = typer.Argument(..., help="JSONL file with item/label pairs"),
     basemodel: str = typer.Option(..., help="Base model ID or path"),
     promptfile: str = typer.Option(None, help="Path to load the prompt format file"),
@@ -478,7 +501,7 @@ def alora_add_readme(
         it to the Hugging Face Hub repository specified by `--name`.
 
     Examples:
-        m alora add-readme data.jsonl --basemodel ibm-granite/granite-3.3-2b-instruct --name acme/my-alora
+        m adapter add-readme data.jsonl --basemodel ibm-granite/granite-3.3-2b-instruct --name acme/my-alora
 
     See Also:
         guide: advanced/lora-and-alora-adapters
@@ -504,11 +527,11 @@ def alora_add_readme(
         from huggingface_hub import create_repo, get_token, upload_file
     except ImportError as e:
         raise ImportError(
-            "The 'm alora' command requires extra dependencies. "
+            "The 'm adapter' command requires extra dependencies. "
             'Please install them with: pip install "mellea[hf]"'
         ) from e
 
-    from cli.alora.readme_generator import generate_readme
+    from cli.adapter.readme_generator import generate_readme
 
     if layout not in ("auto", "intrinsic", "flat"):
         raise typer.BadParameter(
@@ -596,6 +619,12 @@ def alora_add_readme(
     print(f"README uploaded to {name}")
 
 
-alora_app.command("train")(alora_train)
-alora_app.command("upload")(alora_upload)
-alora_app.command("add-readme")(alora_add_readme)
+adapter_app.command("train")(adapter_train)
+adapter_app.command("upload")(adapter_upload)
+adapter_app.command("add-readme")(adapter_add_readme)
+
+# Deprecated `m alora` spellings: the same command functions, so the alias can
+# never drift from the canonical group.
+alora_app.command("train")(adapter_train)
+alora_app.command("upload")(adapter_upload)
+alora_app.command("add-readme")(adapter_add_readme)

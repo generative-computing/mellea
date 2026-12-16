@@ -1,10 +1,10 @@
 # Copyright IBM Corp. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for `m alora add-readme` layout detection wiring.
+"""Tests for `m adapter add-readme` layout detection wiring.
 
 The README generator's LLM and the Hugging Face upload are replaced so these
-tests exercise only the layout resolution in `cli/alora/commands.py`.
+tests exercise only the layout resolution in `cli/adapter/commands.py`.
 """
 
 import json
@@ -87,7 +87,7 @@ def _invoke_add_readme(
 
     if interactive is not None:
         monkeypatch.setattr(
-            "cli.alora.commands._stdin_is_interactive", lambda: interactive
+            "cli.adapter.commands._stdin_is_interactive", lambda: interactive
         )
     monkeypatch.setattr("huggingface_hub.get_token", lambda: token)
     monkeypatch.setattr(
@@ -99,7 +99,7 @@ def _invoke_add_readme(
         lambda **kwargs: captured.setdefault("upload_file", kwargs),
     )
     monkeypatch.setattr(
-        "cli.alora.readme_generator.generate_readme", fake_generate_readme
+        "cli.adapter.readme_generator.generate_readme", fake_generate_readme
     )
     replies = iter(answers) if answers is not None else None
     monkeypatch.setattr(
@@ -110,7 +110,7 @@ def _invoke_add_readme(
     result = runner.invoke(
         cli,
         [
-            "alora",
+            "adapter",
             "add-readme",
             "data.jsonl",
             "--basemodel",
@@ -340,7 +340,7 @@ def test_unmapped_org_qualified_base_model_is_found_without_a_false_warning(
 ):
     """Weights uploaded for `myorg/my-finetune` live under `my-finetune/`.
 
-    The backend and `m alora upload --intrinsic` both drop the org, so checking
+    The backend and `m adapter upload --intrinsic` both drop the org, so checking
     the full ID would warn that a correctly uploaded adapter has no weights.
     """
     repo_files = ["stembolts/my-finetune/lora/adapter_config.json"]

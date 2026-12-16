@@ -6,10 +6,10 @@
 A trained adapter can be published in two layouts:
 
 - **intrinsic**: weights live under `<intrinsic-name>/<base-model>/<lora|alora>/`,
-  written by `m alora upload --intrinsic`. Mellea's `LocalFileBinding` and
+  written by `m adapter upload --intrinsic`. Mellea's `LocalFileBinding` and
   adapter-function loading look here.
 - **flat**: weights sit at the repository root, written by plain
-  `m alora upload`. PEFT can load this directly, but Mellea's intrinsic
+  `m adapter upload`. PEFT can load this directly, but Mellea's intrinsic
   loading cannot find it.
 """
 
@@ -73,7 +73,7 @@ def adapter_weight_dirs(
     Delegates to `adapter_subpath`, the same function the loader uses. Like
     `LocalHFBackend.base_model_name`, it looks the base model up by its last path
     component only, so `ibm-granite/granite-4.1-3b` and `granite-4.1-3b` resolve
-    alike. That is also how `m alora upload --intrinsic` names the directory.
+    alike. That is also how `m adapter upload --intrinsic` names the directory.
 
     Args:
         intrinsic_name: Adapter/intrinsic name — the leaf of the repository ID.

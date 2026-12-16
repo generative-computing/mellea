@@ -30,7 +30,7 @@ pip install "mellea[litellm]"    # LiteLLM multi-provider (Anthropic, Bedrock, e
 pip install "mellea[hf]"         # Hugging Face Transformers for local inference
 pip install "mellea[watsonx]"    # IBM WatsonX
 pip install "mellea[tools]"      # Tool and agent dependencies (LangChain, smolagents)
-pip install "mellea[cli]"        # m serve, m alora, m decompose CLI commands
+pip install "mellea[cli]"        # m serve, m adapter, m decompose CLI commands
 pip install "mellea[telemetry]"  # OpenTelemetry tracing and metrics
 ```
 
@@ -39,7 +39,7 @@ uv add "mellea[litellm]"        # LiteLLM multi-provider (Anthropic, Bedrock, et
 uv add "mellea[hf]"             # Hugging Face Transformers for local inference
 uv add "mellea[watsonx]"        # IBM WatsonX
 uv add "mellea[tools]"          # Tool and agent dependencies (LangChain, smolagents)
-uv add "mellea[cli]"            # m serve, m alora, m decompose CLI commands
+uv add "mellea[cli]"            # m serve, m adapter, m decompose CLI commands
 uv add "mellea[telemetry]"      # OpenTelemetry tracing and metrics
 ```
 

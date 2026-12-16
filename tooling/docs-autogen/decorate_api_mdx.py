@@ -273,8 +273,8 @@ def inject_preamble(
     """Inject preamble text after frontmatter.
 
     Uses the module docstring from source as the preamble, walking up the
-    dotted path until a docstring is found (e.g. cli.alora.commands falls back
-    to cli.alora). If nothing is found the file is returned unchanged.
+    dotted path until a docstring is found (e.g. cli.adapter.commands falls back
+    to cli.adapter). If nothing is found the file is returned unchanged.
 
     Args:
         content: MDX file content
@@ -287,7 +287,7 @@ def inject_preamble(
         Content with preamble injected
     """
     # Module docstring from source — walk up the dotted path so that
-    # cli.alora.commands falls back to cli.alora when the leaf has no docstring.
+    # cli.adapter.commands falls back to cli.adapter when the leaf has no docstring.
     preamble_text: str | None = None
     if docstring_cache:
         candidate = module_path
@@ -541,7 +541,7 @@ def build_module_docstring_cache(source_dir: Path) -> dict[str, str]:
 
     Loads mellea and cli (if present) with Griffe and returns a dict mapping
     each public module's dotted path to the first paragraph of its docstring,
-    e.g. {"cli.alora": "alora command group for training and uploading adapters."}.
+    e.g. {"cli.adapter": "adapter command group for training and uploading adapters."}.
 
     This is used by inject_preamble() to source per-module descriptions directly
     from the code rather than maintaining a hardcoded list — new modules are

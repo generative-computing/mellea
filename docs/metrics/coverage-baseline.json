@@ -107,7 +107,7 @@
       "wait_for_all_mots"
     ],
     "m": [
-      "alora_app",
+      "adapter_app",
       "callback",
       "cli",
       "decompose_app",

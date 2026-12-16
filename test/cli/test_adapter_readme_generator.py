@@ -1,7 +1,7 @@
 # Copyright IBM Corp. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the template variables `cli/alora/readme_generator.py` computes.
+"""Tests for the template variables `cli/adapter/readme_generator.py` computes.
 
 The LLM call is replaced with a canned answer, so these exercise only the
 deterministic variables the README template depends on.
@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from cli.alora.readme_generator import (
+from cli.adapter.readme_generator import (
     DEFAULT_INVOCATION_PROMPT,
     generate_readme,
     load_invocation_prompt,
@@ -64,13 +64,13 @@ def _template_vars(tmp_path, item, session=None, **kwargs):
 
 
 def test_default_invocation_prompt_matches_training():
-    """The default must stay in step with what `m alora train` falls back to.
+    """The default must stay in step with what `m adapter train` falls back to.
 
     Read as text rather than imported: importing `train` needs the full training
     stack, and only the literal matters here.
     """
     train_source = (
-        Path(__file__).parents[2] / "cli" / "alora" / "train.py"
+        Path(__file__).parents[2] / "cli" / "adapter" / "train.py"
     ).read_text()
 
     assert f'invocation_prompt = "{DEFAULT_INVOCATION_PROMPT}"' in train_source
@@ -82,7 +82,7 @@ def test_load_invocation_prompt_defaults_without_a_file():
 
 
 def test_load_invocation_prompt_reads_the_training_prompt_file(tmp_path):
-    """Same file shape as `m alora train --promptfile`."""
+    """Same file shape as `m adapter train --promptfile`."""
     prompt_file = tmp_path / "prompt.json"
     prompt_file.write_text(json.dumps({"invocation_prompt": "<|go|>"}))
 
@@ -186,7 +186,7 @@ def test_llm_prompt_keeps_the_field_names_the_model_must_fill(tmp_path, layout):
 def _generate(monkeypatch, tmp_path, **kwargs):
     """Run `generate_readme` with the LLM session replaced; return (text, session)."""
     session = _FakeSession()
-    monkeypatch.setattr("cli.alora.readme_generator.start_session", lambda: session)
+    monkeypatch.setattr("cli.adapter.readme_generator.start_session", lambda: session)
     data = tmp_path / "data.jsonl"
     data.write_text(
         json.dumps({"item": "a cracked stembolt", "label": "stembolt"}) + "\n"
@@ -288,7 +288,7 @@ def test_generate_readme_cleans_up_the_session_when_generation_fails(
         raise RuntimeError("model unavailable")
 
     session.instruct = failing_instruct  # type: ignore[method-assign]
-    monkeypatch.setattr("cli.alora.readme_generator.start_session", lambda: session)
+    monkeypatch.setattr("cli.adapter.readme_generator.start_session", lambda: session)
     data = tmp_path / "data.jsonl"
     data.write_text(json.dumps({"item": "x", "label": "y"}) + "\n")
 

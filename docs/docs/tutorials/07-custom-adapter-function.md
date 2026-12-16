@@ -18,7 +18,7 @@ By the end you will have covered:
 
 **Prerequisites:** `pip install "mellea[hf]"`, a trained LoRA/aLoRA adapter
 uploaded to Hugging Face Hub with
-`m alora upload ... --intrinsic --io-yaml ./io.yaml` (see
+`m adapter upload ... --intrinsic --io-yaml ./io.yaml` (see
 [LoRA and aLoRA adapters](../advanced/lora-and-alora-adapters.md) for
 training and uploading), and a GPU or Apple Silicon Mac.
 
@@ -33,8 +33,8 @@ fields yourself:
 
 > **Repo layout matters:** `LocalFileBinding` only finds weights at
 > `<name>/<base-model>/<lora|alora>/` inside `repo_id` — the same layout
-> Mellea's own built-in adapter functions use, and the one `m alora upload
-> --intrinsic --io-yaml ./io.yaml` produces. The plain `m alora upload`
+> Mellea's own built-in adapter functions use, and the one `m adapter upload
+> --intrinsic --io-yaml ./io.yaml` produces. The plain `m adapter upload`
 > (no `--intrinsic`) pushes weights to the repo root instead, which
 > `LocalFileBinding` cannot find — if you used that command, re-upload with
 > `--intrinsic` before continuing.

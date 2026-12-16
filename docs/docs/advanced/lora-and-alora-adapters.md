@@ -39,7 +39,7 @@ Both adapter types fine-tune a base model on your data. The difference is infere
 | Training time | Similar | Similar |
 
 For requirement validation in Mellea (short binary checks inside a generation loop),
-aLoRA is the better choice. Use `--adapter lora` if you need a more general fine-tune
+aLoRA is the better choice. Use `--type lora` if you need a more general fine-tune
 and can absorb the inference cost.
 
 ## Data format
@@ -61,10 +61,10 @@ Labels can be any strings. The adapter learns to predict the label from the item
 ## Train an adapter
 
 ```bash
-m alora train data.jsonl \
+m adapter train data.jsonl \
   --basemodel ibm-granite/granite-3.2-8b-instruct \
   --outfile ./checkpoints/my_adapter \
-  --adapter alora \
+  --type alora \
   --epochs 6 \
   --learning-rate 6e-6 \
   --batch-size 2 \
@@ -81,7 +81,7 @@ The trained adapter weights are saved to `./checkpoints/my_adapter/`.
 | `datafile` | `str` | required | Path to `.jsonl` training file |
 | `--basemodel` | `str` | required | Hugging Face model ID or local path |
 | `--outfile` | `str` | required | Directory to save adapter weights |
-| `--adapter` | `str` | `alora` | Adapter type: `alora` or `lora` |
+| `--type` | `str` | `alora` | Adapter type: `alora` or `lora` |
 | `--device` | `str` | `auto` | Device: `auto`, `cpu`, `cuda`, or `mps` |
 | `--epochs` | `int` | `6` | Number of training epochs |
 | `--learning-rate` | `float` | `6e-6` | Learning rate |
@@ -99,7 +99,7 @@ must contain `{"invocation_prompt": "..."}`.
 ```bash
 hf auth login  # one-time setup (or set HF_TOKEN)
 
-m alora upload ./checkpoints/my_adapter \
+m adapter upload ./checkpoints/my_adapter \
   --name your-org/my-adapter
 ```
 
@@ -116,7 +116,7 @@ intend to use the adapter as a Mellea adapter function (so that it can be loaded
 model ID rather than local path), pass `--intrinsic` and provide an `io.yaml` file:
 
 ```bash
-m alora upload ./checkpoints/my_adapter \
+m adapter upload ./checkpoints/my_adapter \
   --name your-org/my-adapter \
   --intrinsic \
   --io-yaml ./io.yaml

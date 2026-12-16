@@ -14,17 +14,17 @@ from peft import LoraConfig
 @pytest.mark.integration
 def test_alora_config_creation():
     """Test that aLoRA config is created correctly with PEFT 0.18+."""
-    from cli.alora.train import train_model
+    from cli.adapter.train import train_model
 
     # Mock all the heavy dependencies
     with (
-        patch("cli.alora.train.AutoTokenizer") as mock_tokenizer_class,
-        patch("cli.alora.train.AutoModelForCausalLM") as mock_model_class,
-        patch("cli.alora.train.Dataset"),
-        patch("cli.alora.train.SafeSaveTrainer") as mock_trainer,
-        patch("cli.alora.train.get_peft_model") as mock_get_peft_model,
-        patch("cli.alora.train.load_dataset_from_json") as mock_load_dataset,
-        patch("cli.alora.train.DataCollatorForCompletionOnlyLM"),
+        patch("cli.adapter.train.AutoTokenizer") as mock_tokenizer_class,
+        patch("cli.adapter.train.AutoModelForCausalLM") as mock_model_class,
+        patch("cli.adapter.train.Dataset"),
+        patch("cli.adapter.train.SafeSaveTrainer") as mock_trainer,
+        patch("cli.adapter.train.get_peft_model") as mock_get_peft_model,
+        patch("cli.adapter.train.load_dataset_from_json") as mock_load_dataset,
+        patch("cli.adapter.train.DataCollatorForCompletionOnlyLM"),
     ):
         # Setup mocks
         mock_tokenizer = Mock()
@@ -57,7 +57,7 @@ def test_alora_config_creation():
             dataset_path="test.jsonl",
             base_model="test-model",
             output_file="./test_output/adapter",
-            adapter="alora",
+            adapter_type="alora",
             epochs=1,
         )
 
@@ -92,17 +92,17 @@ def test_alora_config_creation():
 @pytest.mark.integration
 def test_lora_config_creation():
     """Test that standard LoRA config is created correctly."""
-    from cli.alora.train import train_model
+    from cli.adapter.train import train_model
 
     # Mock all the heavy dependencies
     with (
-        patch("cli.alora.train.AutoTokenizer") as mock_tokenizer_class,
-        patch("cli.alora.train.AutoModelForCausalLM") as mock_model_class,
-        patch("cli.alora.train.Dataset"),
-        patch("cli.alora.train.SafeSaveTrainer") as mock_trainer,
-        patch("cli.alora.train.get_peft_model") as mock_get_peft_model,
-        patch("cli.alora.train.load_dataset_from_json") as mock_load_dataset,
-        patch("cli.alora.train.DataCollatorForCompletionOnlyLM"),
+        patch("cli.adapter.train.AutoTokenizer") as mock_tokenizer_class,
+        patch("cli.adapter.train.AutoModelForCausalLM") as mock_model_class,
+        patch("cli.adapter.train.Dataset"),
+        patch("cli.adapter.train.SafeSaveTrainer") as mock_trainer,
+        patch("cli.adapter.train.get_peft_model") as mock_get_peft_model,
+        patch("cli.adapter.train.load_dataset_from_json") as mock_load_dataset,
+        patch("cli.adapter.train.DataCollatorForCompletionOnlyLM"),
     ):
         # Setup mocks
         mock_tokenizer = Mock()
@@ -134,7 +134,7 @@ def test_lora_config_creation():
             dataset_path="test.jsonl",
             base_model="test-model",
             output_file="./test_output/adapter",
-            adapter="lora",  # Standard LoRA, not aLoRA
+            adapter_type="lora",  # Standard LoRA, not aLoRA
             epochs=1,
         )
 
@@ -167,16 +167,16 @@ def test_lora_config_creation():
 @pytest.mark.integration
 def test_invocation_prompt_tokenization():
     """Test that invocation prompt is correctly tokenized for aLoRA."""
-    from cli.alora.train import train_model
+    from cli.adapter.train import train_model
 
     with (
-        patch("cli.alora.train.AutoTokenizer") as mock_tokenizer_class,
-        patch("cli.alora.train.AutoModelForCausalLM") as mock_model_class,
-        patch("cli.alora.train.get_peft_model") as mock_get_peft_model,
-        patch("cli.alora.train.load_dataset_from_json") as mock_load_dataset,
-        patch("cli.alora.train.SafeSaveTrainer"),
-        patch("cli.alora.train.DataCollatorForCompletionOnlyLM"),
-        patch("cli.alora.train.os.makedirs"),
+        patch("cli.adapter.train.AutoTokenizer") as mock_tokenizer_class,
+        patch("cli.adapter.train.AutoModelForCausalLM") as mock_model_class,
+        patch("cli.adapter.train.get_peft_model") as mock_get_peft_model,
+        patch("cli.adapter.train.load_dataset_from_json") as mock_load_dataset,
+        patch("cli.adapter.train.SafeSaveTrainer"),
+        patch("cli.adapter.train.DataCollatorForCompletionOnlyLM"),
+        patch("cli.adapter.train.os.makedirs"),
     ):
         # Setup tokenizer mock
         mock_tokenizer = Mock()
@@ -204,7 +204,7 @@ def test_invocation_prompt_tokenization():
             dataset_path="test.jsonl",
             base_model="test-model",
             output_file="./test_output/adapter",
-            adapter="alora",
+            adapter_type="alora",
             epochs=1,
         )
 
@@ -221,19 +221,19 @@ def test_invocation_prompt_tokenization():
 @pytest.mark.integration
 def test_device_auto_selects_mps_when_cuda_unavailable():
     """Test that --device auto picks MPS on Apple Silicon when CUDA is absent."""
-    from cli.alora.train import train_model
+    from cli.adapter.train import train_model
 
     with (
-        patch("cli.alora.train.AutoTokenizer") as mock_tokenizer_class,
-        patch("cli.alora.train.AutoModelForCausalLM") as mock_model_class,
-        patch("cli.alora.train.Dataset"),
-        patch("cli.alora.train.SafeSaveTrainer") as mock_trainer,
-        patch("cli.alora.train.get_peft_model") as mock_get_peft_model,
-        patch("cli.alora.train.load_dataset_from_json") as mock_load_dataset,
-        patch("cli.alora.train.DataCollatorForCompletionOnlyLM"),
-        patch("cli.alora.train.SFTConfig"),
-        patch("cli.alora.train.torch.cuda.is_available", return_value=False),
-        patch("cli.alora.train.torch.backends.mps.is_available", return_value=True),
+        patch("cli.adapter.train.AutoTokenizer") as mock_tokenizer_class,
+        patch("cli.adapter.train.AutoModelForCausalLM") as mock_model_class,
+        patch("cli.adapter.train.Dataset"),
+        patch("cli.adapter.train.SafeSaveTrainer") as mock_trainer,
+        patch("cli.adapter.train.get_peft_model") as mock_get_peft_model,
+        patch("cli.adapter.train.load_dataset_from_json") as mock_load_dataset,
+        patch("cli.adapter.train.DataCollatorForCompletionOnlyLM"),
+        patch("cli.adapter.train.SFTConfig"),
+        patch("cli.adapter.train.torch.cuda.is_available", return_value=False),
+        patch("cli.adapter.train.torch.backends.mps.is_available", return_value=True),
     ):
         mock_tokenizer = Mock()
         mock_tokenizer.eos_token = "<eos>"
@@ -257,7 +257,7 @@ def test_device_auto_selects_mps_when_cuda_unavailable():
             dataset_path="test.jsonl",
             base_model="test-model",
             output_file="./test_output/adapter",
-            adapter="lora",
+            adapter_type="lora",
             epochs=1,
         )
 

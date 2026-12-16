@@ -1,7 +1,7 @@
 # Copyright IBM Corp. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for the generated `cli/alora/README_TEMPLATE.jinja` code sample.
+"""Regression tests for the generated `cli/adapter/README_TEMPLATE.jinja` code sample.
 
 Nothing renders or executes this template today outside the LLM-assisted
 `readme_generator.py` flow, so a construction bug in it (e.g. a missing
@@ -51,7 +51,7 @@ _FLAT_TEMPLATE_VARS = {
 def _render_template(vars_dict: dict | None = None) -> str:
     from jinja2 import Environment, FileSystemLoader
 
-    template_dir = os.path.join(os.path.dirname(__file__), "..", "..", "cli", "alora")
+    template_dir = os.path.join(os.path.dirname(__file__), "..", "..", "cli", "adapter")
     env = Environment(loader=FileSystemLoader(template_dir))
     template = env.get_template("README_TEMPLATE.jinja")
     return template.render(**(vars_dict or _TEMPLATE_VARS))
@@ -83,7 +83,7 @@ def test_readme_template_flat_layout_documents_peft_not_intrinsic_loading():
     """A flat upload must get a PEFT sample, not intrinsic code that cannot find it.
 
     Regression guard: `add-readme` used to always render the intrinsic sample,
-    which fails against a repository uploaded with plain `m alora upload`
+    which fails against a repository uploaded with plain `m adapter upload`
     (weights at the root, not under `<name>/<base-model>/<lora|alora>/`).
     """
     content = _render_template(_FLAT_TEMPLATE_VARS)

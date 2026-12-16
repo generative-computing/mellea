@@ -5,7 +5,7 @@ r"""Converting raw JSONL into the `{item, label}` training format for aLoRA trai
 Reads a JSONL file whose rows carry `item`, `defective_part`, and `diag_likelihood`
 (such as `stembolt_customer_data.jsonl`), validates each label against the
 stembolt response schema, and writes rows of the form
-`{"item": ..., "label": "<json string>"}` — the format `m alora train` expects (see
+`{"item": ..., "label": "<json string>"}` — the format `m adapter train` expects (see
 `stembolt_failure_dataset.jsonl`). Output goes to stdout unless `-o` is given.
 
 Usage:

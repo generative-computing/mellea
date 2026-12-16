@@ -47,7 +47,7 @@ def test_click_app_is_group(click_app):
     assert len(click_app.commands) > 0
 
 
-EXPECTED_TOP_LEVEL = {"serve", "alora", "decompose", "eval", "fix"}
+EXPECTED_TOP_LEVEL = {"serve", "adapter", "alora", "decompose", "eval", "fix"}
 
 
 def test_all_top_level_commands_present(click_app):
@@ -56,6 +56,7 @@ def test_all_top_level_commands_present(click_app):
 
 
 EXPECTED_SUBCOMMANDS = {
+    "adapter": {"train", "upload", "add-readme"},
     "alora": {"train", "upload", "add-readme"},
     "decompose": {"run"},
     "eval": {"run"},
@@ -77,6 +78,18 @@ def test_serve_is_not_a_group(click_app):
     """serve is a direct command, not a group."""
     serve = click_app.commands["serve"]
     assert not hasattr(serve, "commands")
+
+
+def test_alora_alias_is_hidden(click_app):
+    """The deprecated `m alora` alias must stay in the tree but be hidden."""
+    alora = click_app.commands["alora"]
+    assert getattr(alora, "hidden", False), "m alora must be hidden from help"
+
+
+def test_generated_reference_excludes_hidden_alias(generated_md):
+    """Hidden deprecated aliases are not documented."""
+    assert "## `m adapter`" in generated_md
+    assert "## `m alora`" not in generated_md
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +162,7 @@ def test_frontmatter_present(generated_md):
 def test_all_commands_in_output(generated_md):
     """Every expected command should appear as a heading in the output."""
     assert "## `m serve`" in generated_md
-    assert "## `m alora`" in generated_md
+    assert "## `m adapter`" in generated_md
     assert "## `m decompose`" in generated_md
     assert "## `m eval`" in generated_md
     assert "## `m fix`" in generated_md
@@ -157,8 +170,8 @@ def test_all_commands_in_output(generated_md):
 
 def test_subcommands_in_output(generated_md):
     """Subcommands should appear as H3 headings."""
-    assert "### `m alora train`" in generated_md
-    assert "### `m alora upload`" in generated_md
+    assert "### `m adapter train`" in generated_md
+    assert "### `m adapter upload`" in generated_md
     assert "### `m decompose run`" in generated_md
     assert "### `m eval run`" in generated_md
     assert "### `m fix genslots`" in generated_md
@@ -241,7 +254,7 @@ def test_see_also_link_extensions_resolve(generated_md):
 def test_synopsis_present(generated_md):
     """Each command should have a code-fenced synopsis."""
     assert "```bash\nm serve" in generated_md
-    assert "```bash\nm alora train" in generated_md
+    assert "```bash\nm adapter train" in generated_md
 
 
 def test_output_sections_rendered(generated_md):
