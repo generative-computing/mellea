@@ -214,7 +214,9 @@ runs on every `add()` call; pass one to `react()` and it runs once per agent tur
 
 Two compactors are built in:
 
-- **`WindowCompactor(size=N)`** — keeps the most recent `N` components. The default
+- **`WindowCompactor(size=N)`** — keeps the most recent `N` components. If the window
+  would start with tool results, it grows back to their tool call so the call and its
+  results stay together (chat APIs reject a tool result without its call). The default
   pin predicate (`pin_system`) preserves a leading system message outside the window.
   Use `pin_system_and_initial_user` to also keep the first user turn, or `pin_nothing`
   for a pure last-N sliding window.

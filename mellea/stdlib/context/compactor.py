@@ -27,7 +27,7 @@ from mellea.core import CBlock, Context, ModelOutputThunk, Span
 from mellea.core.backend import Backend
 from mellea.core.utils import MelleaLogger
 from mellea.stdlib.components.chat import Message, ToolMessage
-from mellea.stdlib.context.chat import _rebuild_chat_context
+from mellea.stdlib.context.chat import _is_tool_result, _rebuild_chat_context
 from mellea.stdlib.context.simple import SimpleContext
 
 if TYPE_CHECKING:
@@ -231,9 +231,12 @@ class WindowCompactor(InlineCompactor):
 
     Uses `pin_predicate` to decide which leading components to preserve as
     a protected prefix; the size limit is then applied to the body that
-    remains. The total context length after compaction is
-    `len(prefix) + min(size, body_len)`. `size` counts only body
-    components.
+    remains. `size` counts only body components, and the total context
+    length after compaction is normally `len(prefix) + min(size, body_len)`.
+    If the window would start with tool results whose tool call falls
+    outside it, the window is extended back to the tool-call turn, since
+    chat APIs reject a tool result without its call; the body can then be
+    longer than `size`.
 
     When the body is already at or below `size`, `ctx` is returned
     unchanged so the original linked-list and `previous_node` chain are
@@ -271,8 +274,9 @@ class WindowCompactor(InlineCompactor):
 
         Returns:
             A new `ChatContext` whose history is the pinned prefix plus the
-            last `size` body components, carrying `ctx`'s compactor.
-            Returns `ctx` itself if no truncation is required.
+            last `size` body components (plus the tool-call turn and tool
+            results the window would otherwise split), carrying `ctx`'s
+            compactor. Returns `ctx` itself if no truncation is required.
         """
         full = ctx.as_list()
         pin_end = self.pin_predicate(full)
@@ -281,8 +285,17 @@ class WindowCompactor(InlineCompactor):
         if body_len <= self.size:
             return ctx
 
-        keep_body = full[pin_end:][-self.size :] if self.size > 0 else []
-        compacted = full[:pin_end] + keep_body
+        body = full[pin_end:]
+        start = body_len - self.size if self.size > 0 else body_len
+        # A window that starts inside a tool exchange would keep tool results
+        # whose tool call was cut, and providers reject those. Move the start
+        # back over them to the turn before them (the tool call), so the
+        # exchange stays whole and the agent keeps the output it asked for.
+        while 0 < start < body_len and _is_tool_result(body[start]):
+            start -= 1
+        if start == 0:
+            return ctx
+        compacted = full[:pin_end] + body[start:]
         return _rebuild_chat_context(
             compacted,
             source=ctx,
@@ -510,9 +523,14 @@ class LLMSummarizeCompactor:
         Returns:
             A new `ChatContext` containing the prefix, a single summary
             `Message` produced by the backend, and the most-recent
-            `keep_n` body components verbatim. Returns `ctx` unchanged
-            when the body is already at or below `keep_n` in length, or
-            when the backend call fails (see Note).
+            `keep_n` body components verbatim. If those `keep_n` would
+            start with tool results whose tool call is being summarised,
+            the kept part is extended back to the tool call, since chat
+            APIs reject a tool result without its call; more than `keep_n`
+            components can then be kept. Returns `ctx` unchanged when the
+            body is already at or below `keep_n` in length, when nothing
+            would be left to summarise, or when the backend call fails
+            (see Note).
 
         Note:
             Compaction is best-effort: if the backend call raises (rate
@@ -533,8 +551,21 @@ class LLMSummarizeCompactor:
         if body_len <= self.keep_n:
             return ctx
 
+        body = full[pin_end:]
+        start = body_len - self.keep_n if self.keep_n > 0 else body_len
+        # The summary message goes right before the kept part, so tool
+        # results at its start would lose their tool call to the summary and
+        # be rejected by the provider. Move the start back to the tool call,
+        # as `WindowCompactor` does, so the exchange is kept whole.
+        while 0 < start < body_len and _is_tool_result(body[start]):
+            start -= 1
+        if start == 0:
+            return ctx
+
         try:
-            return _run_coro_blocking(self._async_compact(ctx, backend, full, pin_end))
+            return _run_coro_blocking(
+                self._async_compact(ctx, backend, full, pin_end, start)
+            )
         except (TypeError, AttributeError, AssertionError, LookupError):
             raise
         except Exception as exc:
@@ -548,13 +579,19 @@ class LLMSummarizeCompactor:
             return ctx
 
     async def _async_compact(
-        self, ctx: ChatContext, backend: Backend, full: list[Span], pin_end: int
+        self,
+        ctx: ChatContext,
+        backend: Backend,
+        full: list[Span],
+        pin_end: int,
+        start: int,
     ) -> ChatContext:
         """Async core — renders the body, calls the backend, rebuilds the context.
 
         `full` and `pin_end` are passed in by `compact()` to avoid re-running
         `ctx.as_list()` and `self.pin_predicate(full)` after the early-return
-        check.
+        check. `start` is the index in the body where the verbatim part
+        begins, already moved back so it does not split a tool exchange.
         """
         # mfuncs has to stay lazy: mellea.stdlib.functional imports SimpleContext
         # via the context package init, which re-exports from this module.
@@ -563,8 +600,7 @@ class LLMSummarizeCompactor:
         prefix = full[:pin_end]
         body = full[pin_end:]
 
-        old = body[: -self.keep_n] if self.keep_n > 0 else body
-        recent = body[-self.keep_n :] if self.keep_n > 0 else []
+        old, recent = body[:start], body[start:]
 
         # Render `old` to text the LLM can consume. This is intentionally a
         # text-only rendering: image and document attachments on Messages are
