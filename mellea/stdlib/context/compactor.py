@@ -231,13 +231,12 @@ class WindowCompactor(InlineCompactor):
 
     Uses `pin_predicate` to decide which leading components to preserve as
     a protected prefix; the size limit is then applied to the body that
-    remains. The total context length after compaction is normally
-    `len(prefix) + min(size, body_len)`; the window grows past `size`
-    only to keep a tool call together with its results (see below).
-    `size` counts only body components. If the window would start with tool results whose tool
-    call falls outside it, the window is extended back to the turn before
-    those results (the tool call), since chat APIs reject a tool result
-    without its call; the body can then be longer than `size`.
+    remains. `size` counts only body components, and the total context
+    length after compaction is normally `len(prefix) + min(size, body_len)`.
+    If the window would start with tool results whose tool call falls
+    outside it, the window is extended back to the tool-call turn, since
+    chat APIs reject a tool result without its call; the body can then be
+    longer than `size`.
 
     When the body is already at or below `size`, `ctx` is returned
     unchanged so the original linked-list and `previous_node` chain are
