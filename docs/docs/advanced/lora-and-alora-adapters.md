@@ -131,27 +131,27 @@ The trained adapter weights are saved to `./checkpoints/my_adapter/`.
 | `--grad-accum` | `int` | `4` | Gradient accumulation steps |
 | `--promptfile` | `str` | None | JSON file overriding the invocation prompt |
 
-The default invocation prompt is `<|start_of_role|>check_requirement<|end_of_role|>`.
-You can use it for any adapter, because what the adapter learns comes from your `item`
-and `label` pairs, not from the invocation prompt. Provide `--promptfile` only if you
-need a different invocation prompt, for example to match an existing adapter's
-invocation sequence, or because the default already appears in your data or prompts.
-The file must contain `{"invocation_prompt": "..."}`. `m alora train` does not validate
-it: it passes your string to the underlying training and aLoRA libraries as is. A custom
-invocation prompt should follow these guidelines:
+You can use the default invocation prompt for any adapter, because what the adapter
+learns comes from your `item` and `label` pairs, not from the invocation prompt.
+Provide `--promptfile` only if you need a different invocation prompt, for example to
+match an existing adapter's invocation sequence, or because the default already appears
+in your data or prompts. The file must contain `{"invocation_prompt": "..."}`.
+`m alora train` does not validate it: it passes your string to the underlying training
+and aLoRA libraries as is. A custom invocation prompt should follow these guidelines:
 
 - **It comes last.** It sits directly before the label, after the item and the fixed
   `Requirement:` line. Nothing follows it except the label.
 - **It is found by its token ids.** Training tokenizes the invocation prompt on its own
   and searches each example for those exact token ids. An example where they are not
   found is left out of the loss, with a warning, so check that no such warning appears
-  during training. The published `requirement-check` adapter uses a plain-text
-  invocation prompt rather than special tokens.
-- **It is unique.** It should not occur inside any `item`. Activation starts at the last
-  match, so a copy earlier in the prompt makes the adapter activate at the wrong place.
-- **It is used again at inference.** The adapter activates only when the same token
-  sequence appears in the prompt, so the same string has to go into `instruction` in
-  your `io.yaml`.
+  during training.
+- **It is unique.** Training and activation both use the last match, so a copy inside an
+  `item` does not move them, but a copy later in the prompt does. If you set
+  `invocation_text` in your `io.yaml` to the invocation prompt, a copy inside the item
+  also makes the rewriter raise, because that check requires exactly one occurrence.
+- **For an aLoRA, it is used again at inference.** The adapter activates only when the
+  same token sequence appears in the prompt, so the same string has to go into
+  `instruction` in your `io.yaml`.
 
 ## How training maps to `io.yaml`
 
