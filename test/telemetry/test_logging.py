@@ -205,20 +205,6 @@ def test_otlp_enabled_warns_when_imports_unavailable(monkeypatch, enable_otlp_lo
     assert "mellea[telemetry]" in messages[0]
 
 
-def test_import_warning_names_stable_path_error_behind_failed_fallback(
-    monkeypatch, enable_otlp_logging
-):
-    """When both import paths fail, the warning names the stable-path error too."""
-    stable = ModuleNotFoundError("No module named 'opentelemetry.logs'")
-    fallback = ModuleNotFoundError("No module named 'opentelemetry._logs'")
-    fallback.__context__ = stable
-    monkeypatch.setattr(mlogging, "_OTEL_AVAILABLE", False)
-    monkeypatch.setattr(mlogging, "_OTEL_IMPORT_ERROR", fallback, raising=False)
-
-    with pytest.warns(UserWarning, match=r"opentelemetry\.logs.*opentelemetry\._logs"):
-        mlogging.get_otlp_log_handler()
-
-
 def test_otlp_disabled_does_not_warn_when_imports_unavailable(
     monkeypatch, clean_logging_env, recwarn
 ):
@@ -232,22 +218,6 @@ def test_otlp_disabled_does_not_warn_when_imports_unavailable(
 # Auto-instrumentation Tests
 
 
-def _sdk_logs():
-    try:
-        from opentelemetry.sdk.logs import LoggerProvider
-        from opentelemetry.sdk.logs.export import (
-            InMemoryLogRecordExporter,
-            SimpleLogRecordProcessor,
-        )
-    except ImportError:  # opentelemetry-sdk < 1.46
-        from opentelemetry.sdk._logs import LoggerProvider
-        from opentelemetry.sdk._logs.export import (
-            InMemoryLogRecordExporter,
-            SimpleLogRecordProcessor,
-        )
-    return LoggerProvider, InMemoryLogRecordExporter, SimpleLogRecordProcessor
-
-
 @pytest.fixture
 def otel_sink():
     """One in-memory sink for both mellea's exporter and a root OpenTelemetry handler.
@@ -255,7 +225,12 @@ def otel_sink():
     Yields the exporter and a function that puts a `LoggingHandler` on the root
     logger, as `opentelemetry-instrument` does.
     """
-    LoggerProvider, InMemoryLogRecordExporter, SimpleLogRecordProcessor = _sdk_logs()
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import (
+        InMemoryLogRecordExporter,
+        SimpleLogRecordProcessor,
+    )
+
     exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
@@ -277,7 +252,7 @@ def otel_sink():
 def _exported_count(exporter, body):
     if mlogging._logger_provider is not None:
         mlogging._logger_provider.force_flush()
-    bodies = [getattr(r, "log_record", r).body for r in exporter.get_finished_logs()]
+    bodies = [r.log_record.body for r in exporter.get_finished_logs()]
     return bodies.count(body)
 
 
@@ -339,7 +314,8 @@ def test_logger_provider_not_installed_over_existing_sdk_provider(
     monkeypatch, enable_otlp_logging
 ):
     """An SDK provider already set globally (as by opentelemetry-instrument) is left alone."""
-    LoggerProvider, _, _ = _sdk_logs()
+    from opentelemetry.sdk.logs import LoggerProvider
+
     monkeypatch.setattr(mlogging, "get_logger_provider", lambda: LoggerProvider())
     with patch.object(mlogging, "set_logger_provider") as set_provider:
         assert mlogging.get_otlp_log_handler() is not None

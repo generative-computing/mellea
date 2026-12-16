@@ -149,12 +149,20 @@ for efficiency.
 
 ### Running under `opentelemetry-instrument`
 
-OpenTelemetry auto-instrumentation (`opentelemetry-instrument python app.py`)
-puts its own `LoggingHandler` on the root logger. The `mellea` logger
-propagates to the root logger, so that handler already exports every Mellea
-record. While an OpenTelemetry handler is on the root logger, Mellea's own
-OTLP handler stands aside, so each record is exported once, through the
-auto-instrumentation's logs pipeline (`OTEL_LOGS_EXPORTER`, default `otlp`).
+> **Warning:** The `[telemetry]` extra includes
+> `opentelemetry-instrumentation-logging`, so OpenTelemetry auto-instrumentation
+> (`opentelemetry-instrument python app.py`) puts a `LoggingHandler` on the root
+> logger by default. Every record that propagates to the root logger is then
+> exported over OTLP: your application's logs, and Mellea's even when
+> `MELLEA_LOGS_OTLP` is unset. Earlier Mellea releases left that root handler
+> off unless you opted in. To keep the old behaviour, set
+> `OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION=false`.
+
+The `mellea` logger propagates to the root logger, so that root handler
+already exports every Mellea record. While an OpenTelemetry handler is on the
+root logger, Mellea's own OTLP handler stands aside, so each record is exported
+once, through the auto-instrumentation's logs pipeline (`OTEL_LOGS_EXPORTER`,
+default `otlp`).
 Mellea checks for each record, so this also holds when the root handler is
 added later, for example by calling `LoggingInstrumentor().instrument()` in
 application code. Mellea emits one `UserWarning` the first time it stands aside.

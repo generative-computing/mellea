@@ -38,20 +38,14 @@ from typing import Any
 # Try to import OpenTelemetry, but make it optional
 _OTEL_IMPORT_ERROR: ImportError | None = None
 try:
+    from opentelemetry.exporter.otlp.proto.grpc.log_exporter import OTLPLogExporter
+
     # opentelemetry-sdk 1.46 removed its LoggingHandler; this package now provides it.
     from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    from opentelemetry.logs import get_logger_provider, set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
     from opentelemetry.sdk.resources import Resource
-
-    try:  # Stable module paths, opentelemetry-sdk >= 1.46
-        from opentelemetry.exporter.otlp.proto.grpc.log_exporter import OTLPLogExporter
-        from opentelemetry.logs import get_logger_provider, set_logger_provider
-        from opentelemetry.sdk.logs import LoggerProvider
-        from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
-    except ImportError:  # opentelemetry-sdk 1.41-1.45
-        from opentelemetry._logs import get_logger_provider, set_logger_provider
-        from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
-        from opentelemetry.sdk._logs import LoggerProvider
-        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
     _OTEL_AVAILABLE = True
 except ImportError as e:
@@ -59,25 +53,12 @@ except ImportError as e:
     _OTEL_IMPORT_ERROR = e
 
 
-def _describe_import_error() -> str:
-    """Describe the failed import, including the stable-path error behind a failed fallback."""
-    err = _OTEL_IMPORT_ERROR
-    if err is not None and isinstance(err.__context__, ImportError):
-        return f"{err.__context__} (fallback: {err})"
-    return str(err)
-
-
 def _root_has_otel_handler() -> bool:
     """Return whether an OpenTelemetry `LoggingHandler` is on the root logger.
 
-    `opentelemetry-instrument` puts one there. Matched by name and module so the
-    SDK's deprecated handler counts too, without importing it.
+    `opentelemetry-instrument` puts one there.
     """
-    return any(
-        type(h).__name__ == "LoggingHandler"
-        and type(h).__module__.startswith("opentelemetry.")
-        for h in logging.getLogger().handlers
-    )
+    return any(isinstance(h, LoggingHandler) for h in logging.getLogger().handlers)
 
 
 class _DeferToRootOtelHandler(logging.Filter):
@@ -211,7 +192,7 @@ def get_otlp_log_handler() -> Any:
         if logs_otlp and not _OTEL_AVAILABLE:
             warnings.warn(
                 "OTLP logs exporter is enabled (MELLEA_LOGS_OTLP=true) but OpenTelemetry "
-                f"log export could not be imported: {_describe_import_error()}. "
+                f"log export could not be imported: {_OTEL_IMPORT_ERROR}. "
                 "Install it with: pip install 'mellea[telemetry]'. "
                 "Logs will not be exported via OTLP.",
                 UserWarning,

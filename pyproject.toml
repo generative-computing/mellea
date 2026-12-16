@@ -70,15 +70,16 @@ tools = [
 ]
 
 telemetry = [
-    # 1.41 is the floor opentelemetry-instrumentation-logging>=0.62b1 implies
-    # (it pins opentelemetry-semantic-conventions, which pins the API version).
-    "opentelemetry-api>=1.41.0",
-    "opentelemetry-sdk>=1.41.0",
-    "opentelemetry-exporter-otlp>=1.41.0",
+    # 1.46 moved the log API/SDK to stable module paths (opentelemetry.logs,
+    # opentelemetry.sdk.logs), which mellea.telemetry.logging imports.
+    "opentelemetry-api>=1.46.0",
+    "opentelemetry-sdk>=1.46.0",
+    "opentelemetry-exporter-otlp>=1.46.0",
     "opentelemetry-exporter-prometheus>=0.40b0",
     "opentelemetry-distro>=0.59b0",
-    # Provides LoggingHandler, which opentelemetry-sdk 1.46 removed.
-    "opentelemetry-instrumentation-logging>=0.62b1",
+    # Provides LoggingHandler, which opentelemetry-sdk 1.46 removed. 0.67b0 is
+    # the release paired with opentelemetry-sdk 1.46.0.
+    "opentelemetry-instrumentation-logging>=0.67b0",
     "mellea[hooks]",
 ]
 
@@ -350,17 +351,6 @@ module = "docs.*"
 disable_error_code = [
     "import-not-found",
 ]
-
-[[tool.mypy.overrides]]
-# The stable OpenTelemetry log modules only exist from 1.46; mellea.telemetry.logging
-# falls back to the underscore modules on 1.41-1.45.
-module = [
-    "opentelemetry.logs",
-    "opentelemetry.sdk.logs",
-    "opentelemetry.sdk.logs.export",
-    "opentelemetry.exporter.otlp.proto.grpc.log_exporter",
-]
-ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 # cpex is an optional dependency (the `hooks` extra), so it is absent from
