@@ -7,6 +7,12 @@ Low-Rank Adapters. For the full CLI reference and a conceptual overview, see
 [custom adapter function tutorial](../../docs/tutorials/07-custom-adapter-function.md).
 For the built-in catalog adapters, see [`intrinsics/`](../intrinsics/README.md).
 
+Training formats each row into a fixed prompt that ends in an invocation prompt.
+See [Training prompt][training-prompt] for the layout and the guidelines for a custom
+`--promptfile`.
+
+[training-prompt]: ../../docs/advanced/lora-and-alora-adapters.md#training-prompt
+
 ## Examples
 
 | File | Description |

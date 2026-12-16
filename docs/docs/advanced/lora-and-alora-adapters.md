@@ -58,6 +58,47 @@ Training data is a `.jsonl` file with one JSON object per line. Each object must
 
 Labels can be any strings. The adapter learns to predict the label from the item text.
 
+### Training prompt
+
+`m alora train` turns each row into one training example by joining the `item`, a fixed
+`Requirement:` line, and the invocation prompt, and then appending the `label`:
+
+```text
+{item}
+Requirement: <|end_of_text|>
+{invocation_prompt}{label}
+```
+
+During training, the `label` is the correct answer that follows the invocation prompt,
+and the model learns to predict it. At inference there is no label: the model generates
+one after the invocation prompt. The loss is computed only on what follows the
+invocation prompt, so the invocation prompt marks the boundary between the input the
+model reads and the answer it learns. The `Requirement:` line and the
+`<|end_of_text|>` token are fixed in `m alora train` and cannot be changed with
+`--promptfile`.
+
+For example, with the default invocation prompt, this row of the data file:
+
+```json
+{"item": "Combustion misfire traced to a cracked mini-carburetor flange.", "label": "mini_carburetor"}
+```
+
+becomes this training example:
+
+```text
+Combustion misfire traced to a cracked mini-carburetor flange.
+Requirement: <|end_of_text|>
+<|start_of_role|>check_requirement<|end_of_role|>mini_carburetor
+```
+
+The model reads everything up to and including the invocation prompt as context. Only
+`mini_carburetor` counts toward the loss. The invocation prompt is not part of the data
+file: `m alora train` adds the same one to every row.
+
+The default invocation prompt is `<|start_of_role|>check_requirement<|end_of_role|>`.
+At inference time the same prompt has to be present again: see
+[How training maps to `io.yaml`](#how-training-maps-to-ioyaml).
+
 ## Train an adapter
 
 ```bash
@@ -90,9 +131,54 @@ The trained adapter weights are saved to `./checkpoints/my_adapter/`.
 | `--grad-accum` | `int` | `4` | Gradient accumulation steps |
 | `--promptfile` | `str` | None | JSON file overriding the invocation prompt |
 
-The default invocation prompt is `<|start_of_role|>check_requirement<|end_of_role|>`.
-Provide `--promptfile` only if your adapter needs a different prompt format. The file
-must contain `{"invocation_prompt": "..."}`.
+You can use the default invocation prompt for any adapter, because what the adapter
+learns comes from your `item` and `label` pairs, not from the invocation prompt.
+Provide `--promptfile` only if you need a different invocation prompt, for example to
+match an existing adapter's invocation sequence, or because the default already appears
+in your data or prompts. The file must contain `{"invocation_prompt": "..."}`.
+`m alora train` does not validate it: it passes your string to the underlying training
+and aLoRA libraries as is. A custom invocation prompt should follow these guidelines:
+
+- **It comes last.** It sits directly before the label, after the item and the fixed
+  `Requirement:` line. Nothing follows it except the label.
+- **It is found by its token ids.** Training tokenizes the invocation prompt on its own
+  and searches each example for those exact token ids. An example where they are not
+  found is left out of the loss, with a warning, so check that no such warning appears
+  during training. Plain text or whitespace at either end can merge with adjacent text,
+  such as a leading newline with the previous newline or the final characters with the
+  start of the label, so the ids differ inside the example. Special tokens at both ends,
+  as in the default, avoid this. The prompt must not contain the tokenizer's
+  end-of-sequence token (`<|end_of_text|>` for Granite), because training masks that
+  token before searching. An item long enough for `--max-length` to cut off the prompt
+  is also left out.
+- **It is unique.** Training and activation both use the last match, so a copy inside an
+  `item` does not move them, but a copy later in the prompt does. If you set
+  `invocation_text` in your `io.yaml` to the invocation prompt, a copy inside the item
+  also makes the rewriter raise, because that check requires exactly one occurrence.
+- **For an aLoRA, it is used again at inference.** The adapter activates only when the
+  same token sequence appears in the prompt, so the same string has to go into
+  `instruction` in your `io.yaml`.
+
+To check a custom invocation prompt before a training job, run this example script on your
+longest row, with the tokenizer of your `--basemodel`. It prints `True`, then `True True`,
+when the prompt is safe:
+
+```python
+from transformers import AutoTokenizer
+
+tok = AutoTokenizer.from_pretrained("ibm-granite/granite-4.1-3b")  # your --basemodel
+invocation = "<|start_of_role|>check_requirement<|end_of_role|>"  # your invocation prompt
+item, label = "Combustion misfire traced to a cracked mini-carburetor flange.", "mini_carburetor"
+
+inv = tok.encode(invocation, add_special_tokens=False)
+ids = tok(f"{item}\nRequirement: <|end_of_text|>\n{invocation}{label}{tok.eos_token}").input_ids
+print(any(ids[i : i + len(inv)] == inv for i in range(len(ids))))  # must be True
+print(tok.eos_token_id not in inv, len(ids) <= 1024)  # both must be True
+```
+
+This checks tokenization and length only, against the default `--max-length` of 1024
+(use your own value if you changed it). It does not run the trainer, so a warning during
+training is still the final word.
 
 ## How training maps to `io.yaml`
 
