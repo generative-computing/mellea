@@ -75,8 +75,8 @@ telemetry = [
     "opentelemetry-api>=1.46.0",
     "opentelemetry-sdk>=1.46.0",
     "opentelemetry-exporter-otlp>=1.46.0",
-    "opentelemetry-exporter-prometheus>=0.40b0",
-    "opentelemetry-distro>=0.59b0",
+    "opentelemetry-exporter-prometheus>=0.67b0",
+    "opentelemetry-distro>=0.67b0",
     # Provides LoggingHandler, which opentelemetry-sdk 1.46 removed. 0.67b0 is
     # the release paired with opentelemetry-sdk 1.46.0.
     "opentelemetry-instrumentation-logging>=0.67b0",
