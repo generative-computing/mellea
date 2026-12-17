@@ -262,6 +262,8 @@ async def test_documents_folded_into_message_when_not_docs_as_message():
 
     messages = mock_chat.call_args.kwargs["messages"]
     assert any("4 is 2 squared." in m["content"] for m in messages)
+    # A tag's Granite chat template renders documents as `document <id>` roles.
+    assert any(m["role"].startswith("document ") for m in messages)
 
 
 async def test_instruction_appended_as_last_message():
@@ -1156,3 +1158,35 @@ async def test_prompt_generation_runs_the_base_model():
     kwargs = mock_chat.call_args.kwargs
     assert kwargs["model"] == "granite4.1:3b"
     assert kwargs["messages"][-1]["content"] == _PROMPT_CONFIG["instruction"]
+
+
+@pytest.mark.parametrize("with_docs", [True, False])
+async def test_prompt_generation_sends_documents_in_a_user_message(with_docs):
+    """A prompt runs on any model, so documents go in a user message, not roles."""
+    backend = _make_backend(adapter_models={})
+    backend.add_adapter(_prompt_adapter(), config=dict(_PROMPT_CONFIG))
+    documents = ["4 is 2 squared."] if with_docs else None
+    context = ChatContext().add(
+        Message("user", "What is the square root of 4?", documents=documents)
+    )
+    mock_chat = AsyncMock(return_value=_simple_chat_response())
+    mock_client = MagicMock()
+    mock_client.chat = mock_chat
+    with patch.object(
+        OllamaModelBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("uncertainty"), context, backend, strategy=None
+        )
+        await mot.avalue()
+
+    messages = mock_chat.call_args.kwargs["messages"]
+    assert not any(m["role"].startswith("document ") for m in messages)
+    if with_docs:
+        assert messages[0]["role"] == "user"
+        assert "4 is 2 squared." in messages[0]["content"]
+    else:
+        assert messages[0]["content"] == "What is the square root of 4?"

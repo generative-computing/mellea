@@ -509,8 +509,9 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         # hallucination_detection, context-attribution ship LoRA only).
         use_alora = AdapterType.ALORA in metadata.adapter_types
         adapter_type = AdapterType.ALORA if use_alora else AdapterType.LORA
-        # A configured tag always wins; without a usable one, fall back to the
-        # catalog's prompt (if `allowed` permits it).
+        # A configured tag wins unless `allowed` excludes the type Ollama assumes
+        # it serves. Without a usable tag, fall back to the catalog's prompt (if
+        # `allowed` permits it).
         fallback_to_prompt = allowed is None or AdapterType.PROMPT.value in allowed
         tag_error: ValueError | None = None
         if name not in self._adapter_models:
@@ -530,6 +531,10 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
             if tag_error is not None:
                 if not fallback_to_prompt:
                     raise tag_error
+                if name in self._adapter_models:
+                    MelleaLogger.get_logger().debug(
+                        f"{tag_error} Trying the prompt fallback."
+                    )
                 try:
                     _register_available_composed_adapter(
                         self,
@@ -899,21 +904,17 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
 
         # Ollama's chat API has no extra_body passthrough (unlike the OpenAI-
         # compatible endpoints this rewriter otherwise targets). If the
-        # io.yaml leaves `docs_as_message` unset, force "roles" here so the
+        # io.yaml leaves `docs_as_message` unset, force an encoding here so the
         # rewriter (encode) and result processor (decode) agree on where
         # documents live. Encoding them into the message without updating
         # this config would leave the result processor still looking for
         # documents in `extra_body`, where they no longer are — it would
         # silently decode zero document sentences instead of raising.
+        # A prompt runs on any model, whose chat template may drop the
+        # `document <id>` roles Granite templates render, so it gets "json".
         if not intrinsic_config.get("docs_as_message"):
-            intrinsic_config = {**intrinsic_config, "docs_as_message": "roles"}
-
-        rewriter = granite_formatters.IntrinsicsRewriter(
-            config_dict=intrinsic_config, model_name=adapter.identity.name
-        )
-        result_processor = granite_formatters.IntrinsicsResultProcessor(
-            config_dict=intrinsic_config
-        )
+            encoding = "json" if isinstance(adapter.weights, PromptBinding) else "roles"
+            intrinsic_config = {**intrinsic_config, "docs_as_message": encoding}
 
         linearized_context = ctx.view_for_generation()
         assert linearized_context is not None, (
@@ -933,10 +934,20 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         )
 
         docs = messages_to_docs(messages)
+        if not docs:
+            intrinsic_config = {**intrinsic_config, "docs_as_message": None}
 
+        rewriter = granite_formatters.IntrinsicsRewriter(
+            config_dict=intrinsic_config, model_name=adapter.identity.name
+        )
+        result_processor = granite_formatters.IntrinsicsResultProcessor(
+            config_dict=intrinsic_config
+        )
+
+        # `docs_as_message` would turn an empty list into an empty documents message.
         request_json: dict = {
             "messages": conversation,
-            "extra_body": {"documents": docs},
+            "extra_body": {"documents": docs} if docs else {},
         }
 
         rewritten = rewriter.transform(request_json, **action.intrinsic_kwargs)

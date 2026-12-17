@@ -18,6 +18,7 @@ import abc
 import contextlib
 import copy
 import hashlib
+import logging
 import pathlib
 import shutil
 import tempfile
@@ -1915,10 +1916,18 @@ class AdapterMixin(Backend, abc.ABC):
                     ):
                         raise discovery_error
                     if discovery_error is not None:
-                        MelleaLogger.get_logger().debug(
+                        # An explicit `adapter_source` names a Switch model, so
+                        # falling back from it likely means it is misconfigured.
+                        level = (
+                            logging.WARNING
+                            if getattr(self, "_adapter_source", None)
+                            else logging.DEBUG
+                        )
+                        MelleaLogger.get_logger().log(
+                            level,
                             f"No usable embedded adapter for {name!r} in "
                             f"{repo_id!r} ({discovery_error}); trying the prompt "
-                            "fallback."
+                            "fallback.",
                         )
                     try:
                         _register_available_composed_adapter(

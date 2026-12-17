@@ -767,10 +767,11 @@ prompt when there isn't one:
 3. a model-agnostic `any` prompt (Mellea logs a warning, since an `any` prompt is
    less accurate than a model-tuned one)
 
-A Granite Switch model whose Hugging Face repo Mellea can't read looks the same as one
-without the adapter, so resolution falls back to a prompt. For a private repo,
-authenticate first (`hf auth login`). If vLLM serves the model under another name
-(`--served-model-name`), pass its repo ID to `OpenAIBackend` as `adapter_source`.
+A Granite Switch model whose Hugging Face repo Mellea can't find looks the same as one
+without the adapter, so resolution falls back to a prompt. That includes a private repo
+you aren't authenticated for, so authenticate first (`hf auth login`). If vLLM serves
+the model under another name (`--served-model-name`), pass its repo ID to
+`OpenAIBackend` as `adapter_source`.
 
 The fallback is transparent: the same helper calls (`rag.check_answerability`,
 `core.requirement_check`, …) work unchanged — there is no adapter to register and
@@ -862,7 +863,7 @@ Weights-binding support by backend today:
 | --- | --- | --- | --- | --- |
 | `LocalHFBackend` | ✅ shipping — `add_adapter` accepts a composed `Adapter` or a bare `LocalFileBinding` directly | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when no catalog adapter exists for the model |
 | `OpenAIBackend` | — | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when no embedded adapter serves the capability |
-| `OllamaModelBackend` | — | — | ✅ model selection through `adapter_models` for catalogued adapter functions; lifecycle telemetry is tracked separately | ✅ shipping — registered by `resolve_adapter` when the capability has no `adapter_models` tag |
+| `OllamaModelBackend` | — | — | ✅ model selection through `adapter_models` for catalogued adapter functions; lifecycle telemetry is tracked separately | ✅ shipping — registered by `resolve_adapter` when the capability has no `adapter_models` tag, or when `adapter_types` excludes the type Ollama assumes the tag serves |
 
 `ServerMediatedBinding` currently supports Ollama's bundled-model path. A full
 server-mediated lifecycle and telemetry contract is tracked separately.

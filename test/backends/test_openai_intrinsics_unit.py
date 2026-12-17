@@ -949,6 +949,7 @@ async def test_user_extra_body_merges_into_intrinsic_extra_body():
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
     assert extra_body["chat_template_kwargs"]["enable_thinking"] is True
     assert extra_body["chat_template_kwargs"]["caller_key"] == "caller-value"
+    assert "documents" not in extra_body
     assert call_kwargs["reasoning_effort"] == "medium"
 
 
@@ -1342,6 +1343,7 @@ async def test_user_extra_body_without_thinking():
     extra_body = call_kwargs["extra_body"]
     assert extra_body["guided_json"] == {"type": "string"}
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
+    assert "documents" not in extra_body
     assert "reasoning_effort" not in call_kwargs
 
 
@@ -2419,6 +2421,39 @@ def test_resolve_adapter_falls_back_to_prompt_when_model_is_not_switch(tmp_path)
     assert backend.list_adapters() == ["answerability_prompt"]
 
 
+@pytest.mark.parametrize(
+    ("adapter_source", "level"),
+    [(None, logging.DEBUG), ("/nonexistent/dir/typo", logging.WARNING)],
+)
+def test_discovery_fallback_warns_only_for_explicit_adapter_source(
+    tmp_path, caplog, adapter_source, level
+):
+    """A fallback from an explicit `adapter_source` warns; from `model_id` it doesn't."""
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(yaml.safe_dump(_PROMPT_CONFIG))
+    backend = OpenAIBackend(
+        model_id="gpt-4o",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+        adapter_source=adapter_source,
+    )
+    with (
+        patch(
+            "mellea.backends.adapters.adapter._discover_embedded_adapters",
+            side_effect=FileNotFoundError("adapter_index.json was not found"),
+        ),
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+            return_value=(io_yaml, True),
+        ),
+        caplog.at_level(logging.DEBUG, logger="mellea"),
+    ):
+        backend.resolve_adapter("answerability")
+
+    [record] = [r for r in caplog.records if "No usable embedded adapter" in r.message]
+    assert record.levelno == level
+
+
 def test_add_adapter_prompt_self_fetches_config_when_none():
     backend = _plain_backend()
     with patch(
@@ -2480,6 +2515,40 @@ async def test_prompt_generation_moves_documents_into_messages(with_docs):
         assert kwargs["messages"][0]["role"] == "user"
     else:
         assert kwargs["messages"][0]["content"] == "What is the square root of 4?"
+
+
+async def test_prompt_decoding_document_sentences_without_documents():
+    """With no documents, decoding does not read the question as the documents JSON."""
+    config = {
+        **_PROMPT_CONFIG,
+        "response_format": None,
+        "docs_as_message": None,
+        "sentence_boundaries": {"documents": "c"},
+        "transformations": [
+            {
+                "type": "decode_sentences",
+                "input_path": [None, "c"],
+                "source": ["documents"],
+                "output_names": {"text": "citation_text"},
+            }
+        ],
+    }
+    backend = _make_backend_with_prompt(config)
+    backend._use_structured_output_for_raw = False
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock(
+        return_value=_simple_chat_completion("[]")
+    )
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), _make_context(), backend, strategy=None
+        )
+        assert json.loads(await mot.avalue()) == []
 
 
 async def test_prompt_generation_fires_invocation_complete():

@@ -1327,11 +1327,13 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             adapter
         )
 
+        linearized_context, messages = self._intrinsic_messages(ctx)
+        if intrinsic_config.get("docs_as_message") and not messages_to_docs(messages):
+            intrinsic_config = {**intrinsic_config, "docs_as_message": None}
+
         result_processor = granite_formatters.IntrinsicsResultProcessor(
             config_dict=intrinsic_config
         )
-
-        linearized_context, messages = self._intrinsic_messages(ctx)
 
         # Same off-thread resolution as the chat path below. The shared cache makes this
         # a hit whenever a prior generation touched the URL, but an intrinsic run against
