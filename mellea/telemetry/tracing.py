@@ -22,6 +22,8 @@ Configuration via environment variables:
   (OTel standard).
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: Trace-specific OTLP endpoint (optional).
 - `OTEL_EXPORTER_OTLP_ENDPOINT`: General OTLP endpoint (fallback).
+- `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL`: OTLP
+  transport, `grpc` or `http/protobuf` (default: `grpc`).
 - `OTEL_SERVICE_NAME`: Service name for traces (default: `mellea`).
 
 Consumption boundary:
@@ -40,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context, Token
+    from opentelemetry.sdk.trace.export import SpanExporter
 
     # NOTE: this is the OpenTelemetry tracing span, distinct from the unrelated
     # `mellea.core.Span` alias (the Component | CBlock | ModelOutputThunk union).
@@ -58,6 +61,7 @@ except ImportError:
     trace = None  # type: ignore
     otel_context = None  # type: ignore
 
+from mellea.telemetry._otlp import otlp_endpoint, otlp_protocol
 from mellea.telemetry._tracing_helpers import (
     _env_true,
     content_capture_enabled,
@@ -99,12 +103,21 @@ def _setup_tracer_provider() -> Any:
 
     otlp_enabled = _env_true("MELLEA_TRACES_OTLP")
     if otlp_enabled:
-        endpoint = os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv(
-            "OTEL_EXPORTER_OTLP_ENDPOINT"
-        )
+        protocol = otlp_protocol("traces")
+        endpoint = otlp_endpoint("traces", protocol)
         if endpoint:
             try:
-                otlp_exporter = OTLPSpanExporter(endpoint=endpoint)
+                if protocol == "http/protobuf":
+                    # Imported here so installs with only the gRPC exporter keep working.
+                    from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                        OTLPSpanExporter as OTLPHTTPSpanExporter,
+                    )
+
+                    otlp_exporter: SpanExporter = OTLPHTTPSpanExporter(
+                        endpoint=endpoint
+                    )
+                else:
+                    otlp_exporter = OTLPSpanExporter(endpoint=endpoint)
                 provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
             except Exception as e:
                 warnings.warn(

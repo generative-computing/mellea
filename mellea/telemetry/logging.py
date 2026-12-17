@@ -9,6 +9,8 @@ Configuration via environment variables:
 - MELLEA_LOGS_OTLP: Enable OTLP log exporter (default: false)
 - OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: Log-specific endpoint (optional, overrides general)
 - OTEL_EXPORTER_OTLP_ENDPOINT: General endpoint for all signals (fallback)
+- OTEL_EXPORTER_OTLP_LOGS_PROTOCOL / OTEL_EXPORTER_OTLP_PROTOCOL: OTLP transport,
+  grpc or http/protobuf (default: grpc)
 - OTEL_SERVICE_NAME: Service name for logs (default: mellea)
 
 Example:
@@ -34,6 +36,8 @@ import logging
 import os
 import warnings
 from typing import Any
+
+from mellea.telemetry._otlp import otlp_endpoint, otlp_protocol
 
 # Try to import OpenTelemetry, but make it optional
 _OTEL_IMPORT_ERROR: ImportError | None = None
@@ -115,9 +119,8 @@ def _setup_logger_provider() -> Any:
     if not _OTEL_AVAILABLE:
         return None
 
-    endpoint = os.getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
-    if not endpoint:
-        endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    protocol = otlp_protocol("logs")
+    endpoint = otlp_endpoint("logs", protocol)
     if not endpoint:
         warnings.warn(
             "OTLP logs exporter is enabled (MELLEA_LOGS_OTLP=true) but no endpoint is configured. "
@@ -132,7 +135,14 @@ def _setup_logger_provider() -> Any:
     logger_provider = LoggerProvider(resource=resource)  # type: ignore
 
     try:
-        otlp_exporter = OTLPLogExporter(endpoint=endpoint)  # type: ignore
+        if protocol == "http/protobuf":
+            from opentelemetry.exporter.otlp.proto.http.log_exporter import (
+                OTLPLogExporter as OTLPHTTPLogExporter,
+            )
+
+            otlp_exporter = OTLPHTTPLogExporter(endpoint=endpoint)
+        else:
+            otlp_exporter = OTLPLogExporter(endpoint=endpoint)  # type: ignore
         logger_provider.add_log_record_processor(
             BatchLogRecordProcessor(otlp_exporter)  # type: ignore
         )
