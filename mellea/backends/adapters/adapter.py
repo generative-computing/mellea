@@ -18,11 +18,15 @@ import abc
 import contextlib
 import copy
 import hashlib
+import json
+import os
 import pathlib
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, Literal, TypeAlias, TypeVar, cast
 
 import yaml
@@ -30,6 +34,11 @@ import yaml
 from ...core import Backend, MelleaLogger
 from ...formatters.granite import intrinsics as intrinsics
 from ...formatters.granite.intrinsics import AdapterNotFoundError
+from ...formatters.granite.intrinsics.decision_spec import (
+    NOUL_OPTIONS,
+    DecisionSpec,
+    render_question,
+)
 from ...formatters.granite.intrinsics.util import make_config_dict
 from ...helpers.event_loop_helper import _run_async_in_thread
 from ...plugins.manager import has_plugins, invoke_hook
@@ -260,6 +269,10 @@ def _validate_merged_decider_config(config: dict) -> str | None:
     return None
 
 
+_CARRIED_FALLBACK_LOGGED: set[tuple[str, str]] = set()
+"""`(source, revision)` pairs whose fall back to the carried decider config is logged."""
+
+
 def _check_decision_template_invocation(
     source: str,
     *,
@@ -408,6 +421,439 @@ def _check_decision_template_invocation(
         )
 
 
+def _read_chat_template_files(
+    source: str, revision: str, cache_dir: str | None
+) -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """Locate `chat_template.jinja` and `adapter_index.json` of a checkpoint.
+
+    Args:
+        source: Local model directory or Hub repo ID.
+        revision: Git revision (Hub only).
+        cache_dir: Cache directory (Hub only).
+
+    Returns:
+        `(template_path, index_path)`; each is `None` when it could not be
+        fetched (a WARNING is logged for a failed Hub fetch).
+    """
+    if pathlib.Path(source).is_dir():
+        return (
+            pathlib.Path(source) / "chat_template.jinja",
+            pathlib.Path(source) / "adapter_index.json",
+        )
+    try:
+        import huggingface_hub
+
+        return (
+            pathlib.Path(
+                huggingface_hub.hf_hub_download(
+                    repo_id=source,
+                    filename="chat_template.jinja",
+                    revision=revision,
+                    cache_dir=cache_dir,
+                )
+            ),
+            pathlib.Path(
+                huggingface_hub.hf_hub_download(
+                    repo_id=source,
+                    filename="adapter_index.json",
+                    revision=revision,
+                    cache_dir=cache_dir,
+                )
+            ),
+        )
+    except Exception:
+        MelleaLogger.get_logger().warning(
+            "Could not verify the decision adapter's activation: failed to "
+            "fetch chat_template.jinja or adapter_index.json from %r at "
+            "revision %r.",
+            source,
+            revision,
+            exc_info=True,
+        )
+        return None, None
+
+
+def _probe_messages(spec: DecisionSpec) -> list[dict[str, str]]:
+    """A question the spec renders, for probing the chat template (as Granite Switch does)."""
+    qtype = next(iter(spec.question_types))
+    names = list(NOUL_OPTIONS) if qtype == "noul" else ["first", "second"]
+    turns = render_question(
+        spec,
+        qtype=qtype,
+        state="probe state",
+        instructions="Is this a probe?",
+        options=[(n, None) for n in names],
+    )
+    return [{"role": role, "content": content} for role, content in turns]
+
+
+_TEMPLATE_PROBE_TIMEOUT_S = 10.0
+"""Wall-clock bound on rendering a checkpoint's chat template for the activation probe."""
+
+_TEMPLATE_PROBE_MAX_CHARS = 1_000_000
+"""Most characters one probe render may produce."""
+
+_TEMPLATE_PROBE_SCRIPT = r"""
+import json, sys, time
+import jinja2
+from jinja2.ext import Extension
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+request = json.load(sys.stdin)
+
+
+class GenerationTag(Extension):
+    # transformers' `{% generation %}` tag: the body renders as written.
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return jinja2.nodes.CallBlock(
+            self.call_method("_render", []), [], [], body
+        ).set_lineno(lineno)
+
+    def _render(self, caller):
+        return caller()
+
+
+def raise_exception(message):
+    raise jinja2.exceptions.TemplateError(message)
+
+
+env = ImmutableSandboxedEnvironment(
+    trim_blocks=True,
+    lstrip_blocks=True,
+    extensions=[jinja2.ext.loopcontrols, GenerationTag],
+)
+env.globals["raise_exception"] = raise_exception
+env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
+template = env.from_string(request["template"])
+out = {}
+for key, add_generation_prompt in (("full", True), ("inside", False)):
+    pieces, size = [], 0
+    for piece in template.generate(
+        messages=request["messages"],
+        add_generation_prompt=add_generation_prompt,
+        adapter_name=request["adapter_name"],
+        enable_thinking=False,
+        bos_token="",
+        eos_token="",
+    ):
+        size += len(piece)
+        if size > request["max_chars"]:
+            raise RuntimeError("the render exceeds %d characters" % request["max_chars"])
+        pieces.append(piece)
+    out[key] = "".join(pieces)
+json.dump(out, sys.stdout)
+"""
+"""Renders the probe in a child interpreter: the template is untrusted Hub content,
+so a hostile one can only burn the child's time, which the parent bounds."""
+
+
+def _probe_environment(
+    *, windows: bool = sys.platform == "win32", environ: Mapping[str, str] = os.environ
+) -> dict[str, str]:
+    """Environment for the template probe's child: nothing inherited but what Python needs.
+
+    The template is untrusted Hub content, so the child sees no secrets.
+
+    Args:
+        windows: Whether the child runs on Windows, which needs `SYSTEMROOT` to start.
+        environ: The environment to take it from.
+
+    Returns:
+        The child's environment, empty on other platforms.
+    """
+    if windows and "SYSTEMROOT" in environ:
+        return {"SYSTEMROOT": environ["SYSTEMROOT"]}
+    return {}
+
+
+def _render_chat_template(
+    template_source: str, messages: list[dict[str, str]]
+) -> tuple[str, str]:
+    """Render a chat template with and without the generation prompt, bounded.
+
+    Renders like `transformers` does (immutable sandbox, `loopcontrols` and the
+    `{% generation %}` tag), with the decision adapter named, in a child
+    interpreter limited to `_TEMPLATE_PROBE_TIMEOUT_S` seconds and
+    `_TEMPLATE_PROBE_MAX_CHARS` characters per render.
+
+    Args:
+        template_source: The chat template text.
+        messages: The probe question's turns.
+
+    Returns:
+        `(full, inside)`: the render with the generation prompt, and without.
+
+    Raises:
+        RuntimeError: When the template cannot be rendered within the bounds,
+            when the child interpreter cannot be started (including a frozen
+            application, whose `sys.executable` would relaunch the application),
+            with the reason.
+    """
+    if getattr(sys, "frozen", False):
+        raise RuntimeError(
+            "this is a frozen application, whose interpreter cannot run the probe"
+        )
+    request = json.dumps(
+        {
+            "template": template_source,
+            "messages": messages,
+            "adapter_name": DECISION_CAPABILITY,
+            "max_chars": _TEMPLATE_PROBE_MAX_CHARS,
+        }
+    )
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", _TEMPLATE_PROBE_SCRIPT],
+            input=request,
+            capture_output=True,
+            text=True,
+            timeout=_TEMPLATE_PROBE_TIMEOUT_S,
+            env=_probe_environment(),
+        )
+    except (OSError, TypeError, ValueError) as e:
+        raise RuntimeError(
+            f"the probe interpreter {sys.executable!r} could not be started ({e})"
+        ) from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"rendering took longer than {_TEMPLATE_PROBE_TIMEOUT_S:g} seconds"
+        ) from e
+    if done.returncode != 0:
+        lines = done.stderr.strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"exit code {done.returncode}")
+    rendered = json.loads(done.stdout)
+    return rendered["full"], rendered["inside"]
+
+
+def _check_decision_spec_activation(
+    source: str,
+    spec: DecisionSpec,
+    *,
+    revision: str = "main",
+    cache_dir: str | None = None,
+) -> None:
+    """Log a WARNING when the chat template would not activate the decision adapter.
+
+    Mirrors Granite Switch's `check_activation`: a probe question rendered from
+    the spec goes through the checkpoint's chat template with the adapter
+    named, and the adapter's control token must appear exactly once; for a
+    marker-activated adapter it must also sit inside the conversation, not
+    only in the generation prompt. That one rule covers marker, start and
+    generation placements, including a header-triggered or Shadow Residual
+    adapter. If the template cannot be rendered here, the `adapter_map` entry
+    is checked instead (present, token equal to `adapter_index.json`'s, and for a
+    marker adapter the same invocation text) and a WARNING says so. The
+    decision capability registers regardless: a false positive that disabled
+    registration would be worse than the mismatch it reports.
+
+    Args:
+        source: Local model directory or Hub repo ID, as passed to discovery.
+        spec: The checkpoint's decision spec.
+        revision: Git revision (only used for Hub lookups).
+        cache_dir: Cache directory (only used for Hub lookups).
+    """
+    logger = MelleaLogger.get_logger()
+    template_path, index_path = _read_chat_template_files(source, revision, cache_dir)
+    if template_path is None:
+        return
+    if not template_path.is_file():
+        logger.warning(
+            "Could not verify that the chat template activates the decision "
+            "adapter: no chat_template.jinja found at %r. If it does not, "
+            "decision calls will silently run on the base model.",
+            source,
+        )
+        return
+
+    control_token = f"<|{DECISION_CAPABILITY}|>"
+    if index_path is not None and index_path.is_file():
+        with open(index_path, encoding="utf-8") as f:
+            for entry in json.load(f).get("adapters", []):
+                if entry.get("adapter_name") == DECISION_CAPABILITY:
+                    control_token = (entry.get("control_token") or {}).get(
+                        "token", control_token
+                    )
+    template_source = template_path.read_text(encoding="utf-8")
+    try:
+        messages = _probe_messages(spec)
+        full, inside = _render_chat_template(template_source, messages)
+    except (RuntimeError, ValueError, KeyError) as e:
+        logger.warning(
+            "Could not render the chat template at %r to verify that it "
+            "activates the decision adapter (%s); checking its adapter_map "
+            "entry only.",
+            source,
+            e,
+        )
+        _check_adapter_map_entry(template_source, source, spec, control_token)
+        return
+
+    placed = full.count(control_token)
+    if placed != 1:
+        logger.warning(
+            "A probe question for the decision adapter renders %d %s control "
+            "tokens through the checkpoint's chat template, not one. Every "
+            "decision call will silently run on the base model. Pin the "
+            "checkpoint and mellea to the same revision, or report the "
+            "mismatch.",
+            placed,
+            control_token,
+        )
+    elif spec.activation == "marker" and not _inside_conversation(
+        inside, control_token
+    ):
+        logger.warning(
+            "The decision adapter's %s control token is not inside the probe "
+            "question's turns: the template does not place it at the marker %r. "
+            "Every decision call will silently run on the base model.",
+            control_token,
+            spec.invocation_marker,
+        )
+
+
+def _inside_conversation(rendered: str, control_token: str) -> bool:
+    """Whether `control_token` is in `rendered` other than as its final token.
+
+    Granite Switch's `check_activation` looks for the control token in
+    `ids[:-1]` of the render without a generation prompt: a fallback
+    placement can land as the very last token, which is outside the question.
+
+    Args:
+        rendered: The render without the generation prompt.
+        control_token: The adapter's control token.
+    """
+    if rendered.endswith(control_token):
+        rendered = rendered[: -len(control_token)]
+    return control_token in rendered
+
+
+def _check_adapter_map_entry(
+    template_source: str, source: str, spec: DecisionSpec, control_token: str
+) -> None:
+    """Static fallback of `_check_decision_spec_activation`: read the `adapter_map` entry.
+
+    Args:
+        template_source: The chat template text (parsed, never rendered).
+        source: Checkpoint location, for messages.
+        spec: The checkpoint's decision spec.
+        control_token: The control token `adapter_index.json` declares.
+    """
+    logger = MelleaLogger.get_logger()
+    try:
+        import jinja2
+
+        ast = jinja2.Environment().parse(template_source)
+        adapter_map = next(
+            (
+                n.node.as_const()  # type: ignore[attr-defined]  # Assign.node is Expr at runtime; stubs say Node
+                for n in ast.find_all(jinja2.nodes.Assign)
+                if isinstance(n.target, jinja2.nodes.Name)
+                and n.target.name == "adapter_map"
+            ),
+            None,
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not parse the chat template at %r (%s: %s), so the decision "
+            "adapter's activation is unverified.",
+            source,
+            type(e).__name__,
+            e,
+        )
+        return
+    entry = (
+        adapter_map.get(DECISION_CAPABILITY) if isinstance(adapter_map, dict) else None
+    )
+    if not isinstance(entry, dict):
+        logger.warning(
+            "The chat template at %r has no %r entry in its adapter_map. Every "
+            "decision call will silently run on the base model.",
+            source,
+            DECISION_CAPABILITY,
+        )
+    elif entry.get("token") != control_token:
+        logger.warning(
+            "The chat template names control token %r for the decision "
+            "adapter, but adapter_index.json declares %r. Every decision call "
+            "will silently run on the base model.",
+            entry.get("token"),
+            control_token,
+        )
+    elif (
+        spec.invocation_marker
+        and entry.get("invocation_text") != spec.invocation_marker
+    ):
+        logger.warning(
+            "The chat template activates the decision adapter at %r, but its "
+            "spec's marker is %r. Every decision call will silently run on the "
+            "base model.",
+            entry.get("invocation_text"),
+            spec.invocation_marker,
+        )
+
+
+def _merge_decider_parameters(
+    name: str, config: dict
+) -> tuple[dict | None, str | None]:
+    """Merge the carried request parameters under a decision config's published ones.
+
+    Published values win per key, `extra_body` included (merged per key too).
+
+    Args:
+        name (str): Adapter function name, for the log message.
+        config (dict): Parsed io.yaml configuration for that adapter.
+
+    Returns:
+        tuple[dict | None, str | None]: The merged parameters and None, or None
+        and the reason when the published `extra_body` is malformed.
+    """
+    logger = MelleaLogger.get_logger()
+    carried = _CARRIED_DECIDER_CONFIG
+    published_parameters = config.get("parameters") or {}
+    merged_parameters = {**carried["parameters"], **published_parameters}
+    # `extra_body` is a nested dict: a shallow merge would let a published
+    # `extra_body` replace the carried one wholesale and silently drop
+    # `chat_template_kwargs.enable_thinking`. Published wins per key.
+    published_extra_body = published_parameters.get("extra_body")
+    if published_extra_body is None:
+        # An explicit `extra_body: null` means "nothing published", not "clear
+        # the carried pin": the flat merge above would otherwise store None.
+        merged_parameters["extra_body"] = copy.deepcopy(
+            carried["parameters"]["extra_body"]
+        )
+    elif isinstance(published_extra_body, dict):
+        try:
+            merged_parameters["extra_body"] = ModelOption.merge_extra_body(
+                copy.deepcopy(carried["parameters"]["extra_body"]), published_extra_body
+            )
+        except TypeError as exc:
+            reason = f"published parameters.extra_body is malformed: {exc}"
+            logger.error(
+                "Adapter function '%s' (decision capability) not registered: "
+                "%s. Other adapters from this source are unaffected.",
+                name,
+                reason,
+            )
+            return None, reason
+    else:
+        reason = (
+            "published parameters.extra_body must be a mapping, got "
+            f"{type(published_extra_body).__name__}"
+        )
+        logger.error(
+            "Adapter function '%s' (decision capability) not registered: %s. "
+            "Other adapters from this source are unaffected.",
+            name,
+            reason,
+        )
+        return None, reason
+    return merged_parameters, None
+
+
 def _apply_carried_decider_config(
     name: str, config: dict
 ) -> tuple[dict | None, str | None]:
@@ -456,42 +902,10 @@ def _apply_carried_decider_config(
                 carried[field],
             )
 
-    published_parameters = config.get("parameters") or {}
-    merged_parameters = {**carried["parameters"], **published_parameters}
-    # `extra_body` is a nested dict: a shallow merge would let a published
-    # `extra_body` replace the carried one wholesale and silently drop
-    # `chat_template_kwargs.enable_thinking`. Published wins per key.
-    published_extra_body = published_parameters.get("extra_body")
-    if published_extra_body is None:
-        # An explicit `extra_body: null` means "nothing published", not "clear
-        # the carried pin": the flat merge above would otherwise store None.
-        merged_parameters["extra_body"] = carried["parameters"]["extra_body"]
-    elif isinstance(published_extra_body, dict):
-        try:
-            merged_parameters["extra_body"] = ModelOption.merge_extra_body(
-                carried["parameters"]["extra_body"], published_extra_body
-            )
-        except TypeError as exc:
-            reason = f"published parameters.extra_body is malformed: {exc}"
-            logger.error(
-                "Adapter function '%s' (decision capability) not registered: "
-                "%s. Other adapters from this source are unaffected.",
-                name,
-                reason,
-            )
-            return None, reason
-    else:
-        reason = (
-            "published parameters.extra_body must be a mapping, got "
-            f"{type(published_extra_body).__name__}"
-        )
-        logger.error(
-            "Adapter function '%s' (decision capability) not registered: %s. "
-            "Other adapters from this source are unaffected.",
-            name,
-            reason,
-        )
-        return None, reason
+    merged_parameters, parameters_reason = _merge_decider_parameters(name, config)
+    if merged_parameters is None:
+        assert parameters_reason is not None
+        return None, parameters_reason
     merged["parameters"] = merged_parameters
     if carried_fields_used:
         merged["provenance"] = (
@@ -516,6 +930,110 @@ def _apply_carried_decider_config(
         )
         return None, invalid_reason
     return merged, None
+
+
+def _apply_decision_spec(config: dict, spec: DecisionSpec) -> dict:
+    """Build the decision capability's config from its checkpoint `decision_specs` entry.
+
+    The prompt layout, label pool and activation marker come from the spec; the
+    request parameters (one token, greedy, no thinking) are the carried ones
+    under the published `parameters`. A published `decision:` block (the
+    unresolved form of the spec) is dropped: `config.json` holds the resolved
+    one. The carried decider fields do not apply and are not validated.
+
+    Args:
+        config (dict): Parsed io.yaml configuration of the decision adapter.
+        spec (DecisionSpec): The adapter's entry from the checkpoint's
+            `decision_specs`.
+
+    Returns:
+        dict: The configuration to register. Its `invocation_text` is the
+        spec's marker, or `None` for an adapter the chat template activates
+        from the role header, which then has no marker to check.
+
+    Raises:
+        ValueError: When the published `parameters.extra_body` is malformed.
+    """
+    merged = {k: v for k, v in config.items() if k != "decision"}
+    published = [f for f in _DECIDER_CONFIG_FIELDS if config.get(f) is not None]
+    if published:
+        MelleaLogger.get_logger().warning(
+            "Published io.yaml fields %s for the decision adapter are ignored: "
+            "the checkpoint's decision_specs define the prompt.",
+            published,
+        )
+    parameters, reason = _merge_decider_parameters(DECISION_CAPABILITY, config)
+    if parameters is None:
+        raise ValueError(f"decision adapter parameters: {reason}")
+    merged.update(
+        system_prompt=None,
+        state_template=None,
+        instruction=None,
+        transformations=[{"type": "first_token", "labels": spec.label_pool}],
+        # A one-token readout must never be constrained by guided decoding.
+        response_format=None,
+        parameters=parameters,
+        invocation_text=spec.invocation_marker or None,
+        decision_spec=spec.model_dump(),
+        provenance="prompt layout from the checkpoint's config.json decision_specs",
+    )
+    return merged
+
+
+def _checkpoint_decision_spec(
+    source: str, *, revision: str, cache_dir: str | None
+) -> tuple[DecisionSpec | None, str | None]:
+    """Read the decision adapter's `decision_specs` entry from a checkpoint's config.json.
+
+    Args:
+        source: Local model directory or Hub repo ID, as passed to discovery.
+        revision: Git revision (only used for Hub lookups).
+        cache_dir: Cache directory (only used for Hub lookups).
+
+    Returns:
+        `(spec, None)`, or `(None, reason)` when the checkpoint has no
+        `config.json` or no `decision_specs` entry for the decision capability
+        (an older checkpoint, which keeps the carried decider config).
+
+    Raises:
+        ValueError: When the entry is present but not a valid spec.
+    """
+    if pathlib.Path(source).is_dir():
+        path = pathlib.Path(source) / "config.json"
+        if not path.is_file():
+            return None, "the checkpoint has no config.json"
+    else:
+        import huggingface_hub
+        from huggingface_hub.errors import EntryNotFoundError
+
+        try:
+            path = pathlib.Path(
+                huggingface_hub.hf_hub_download(
+                    repo_id=source,
+                    filename="config.json",
+                    revision=revision,
+                    cache_dir=cache_dir,
+                )
+            )
+        except EntryNotFoundError:
+            return None, "the checkpoint has no config.json"
+    with open(path, encoding="utf-8") as f:
+        checkpoint_config = json.load(f)
+    specs = checkpoint_config.get("decision_specs") or {}
+    if not specs:
+        return None, "its config.json has no decision_specs"
+    if DECISION_CAPABILITY not in specs:
+        return None, (
+            f"its config.json has no decision_specs entry for "
+            f"{DECISION_CAPABILITY!r} (it has {sorted(specs)})"
+        )
+    try:
+        return DecisionSpec.model_validate(specs[DECISION_CAPABILITY]), None
+    except ValueError as e:
+        raise ValueError(
+            f"decision_specs[{DECISION_CAPABILITY!r}] in the config.json of "
+            f"{source!r} is not a valid decision spec: {e}"
+        ) from e
 
 
 def _io_config_root(model_path: pathlib.Path) -> pathlib.Path:
@@ -971,6 +1489,14 @@ def _discover_embedded_adapters(
     capability's merged `invocation_text` is checked against the served chat
     template (a WARNING, never a failure, on mismatch).
 
+    A checkpoint whose `config.json` carries `decision_specs` for the decision
+    capability replaces the carried config: the prompt is built from the spec
+    (see `_apply_decision_spec`), and `_check_decision_spec_activation` probes the
+    checkpoint's chat template (a WARNING when the adapter would not activate,
+    whatever its activation: marker, start, or generation, including a
+    header-triggered adapter). A checkpoint without a spec logs once, at INFO,
+    that the carried config is used and why.
+
     The raw parsed `io.yaml` config is returned alongside each adapter because
     a composed `Adapter` has no field for it and it cannot be cheaply
     re-derived later — callers that need it at generation time (see
@@ -997,7 +1523,30 @@ def _discover_embedded_adapters(
     results: list[tuple[_AdapterCore, dict]] = []
     skip_reasons: dict[str, str] = {}
     merged_invocation_text: str | None = None
+    decision_spec: DecisionSpec | None = None
+    if any(a.identity.name == DECISION_CAPABILITY for a, _ in discovered):
+        decision_spec, fallback_reason = _checkpoint_decision_spec(
+            source, revision=revision, cache_dir=cache_dir
+        )
+        if decision_spec is None and (source, revision) not in _CARRIED_FALLBACK_LOGGED:
+            _CARRIED_FALLBACK_LOGGED.add((source, revision))
+            MelleaLogger.get_logger().info(
+                "Using mellea's carried decider config for the decision adapter "
+                "of %r: %s.",
+                source,
+                fallback_reason,
+            )
     for adapter, config in discovered:
+        if adapter.identity.name == DECISION_CAPABILITY and decision_spec is not None:
+            results.append((adapter, _apply_decision_spec(config, decision_spec)))
+            _check_decision_spec_activation(
+                source, decision_spec, revision=revision, cache_dir=cache_dir
+            )
+            continue
+        if adapter.identity.name == DECISION_CAPABILITY:
+            # No decision_specs: the published `decision:` block, if any, is
+            # unresolved and the carried layout applies as before.
+            config = {k: v for k, v in config.items() if k != "decision"}
         merged_config, invalid_reason = _apply_carried_decider_config(
             adapter.identity.name, config
         )
