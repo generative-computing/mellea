@@ -50,6 +50,7 @@ const sidebars: SidebarsConfig = {
         'how-to/act-and-aact',
         'how-to/m-decompose',
         'how-to/use-async-and-streaming',
+        'how-to/process-long-documents',
         'how-to/use-context-and-sessions',
         'how-to/enforce-structured-output',
         'how-to/write-custom-verifiers',

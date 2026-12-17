@@ -17,6 +17,9 @@ re-exported here, alongside the full `StreamEvent` vocabulary for typed event
 observation.  Passing `as_events=True` to `stream()` yields an `EventStreamer` that
 iterates those events in place of chunks.
 
+The async helpers for running a model call over many items, `map_items` and
+`tree_combine_items`, live in `mellea.stdlib.mapreduce` and are re-exported here.
+
 Low-level primitives for tool execution are available in `mellea.stdlib.functional`:
 `call_tools` and `acall_tools` for executing model-requested tool calls with full
 hook and telemetry support. Higher-level APIs like `act()`, `instruct()`, or
@@ -24,6 +27,7 @@ hook and telemetry support. Higher-level APIs like `act()`, `instruct()`, or
 the generated tools. These primitives are rarely needed outside custom agentic loops.
 """
 
+from .mapreduce import map_items, tree_combine_items
 from .streaming import (
     ChunkEvent,
     CompletedEvent,
@@ -51,5 +55,7 @@ __all__ = [
     "StreamEvent",
     "Streamer",
     "StreamingDoneEvent",
+    "map_items",
     "stream",
+    "tree_combine_items",
 ]
