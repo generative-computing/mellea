@@ -35,7 +35,7 @@ Environment variables
     Number of rotated backup files to keep.  Defaults to `5`.
 `MELLEA_LOGS_OTLP`
     Set to `true` / `1` / `yes` to export logs via OpenTelemetry Logs
-    Protocol.  Requires `opentelemetry-sdk` and an OTLP endpoint configured
+    Protocol.  Requires the `telemetry` extra and an OTLP endpoint configured
     via `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`.
 `MELLEA_LOGS_WEBHOOK`
     HTTPS URL to forward log records to via HTTP POST.  Must use the
@@ -577,6 +577,7 @@ def configure_logging(logger: logging.Logger) -> None:
         logger: The `logging.Logger` to configure.
     """
     from ..telemetry import get_otlp_log_handler
+    from ..telemetry.logging import _DeferToRootOtelHandler
 
     enabled_raw = os.environ.get("MELLEA_LOGS_ENABLED")
     if not _parse_bool_env(enabled_raw or "", default=True):
@@ -638,6 +639,9 @@ def configure_logging(logger: logging.Logger) -> None:
     # --- Optional OTLP handler ---
     otlp_handler = get_otlp_log_handler()
     if otlp_handler:
+        # Stand aside for a root OpenTelemetry handler, which would export the
+        # same propagated records again.
+        otlp_handler.addFilter(_DeferToRootOtelHandler(logger))
         logger.addHandler(otlp_handler)
 
 

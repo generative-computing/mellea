@@ -15,6 +15,10 @@ Example:
     export MELLEA_LOGS_OTLP=true
     export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 
+Under `opentelemetry-instrument`, an OpenTelemetry `LoggingHandler` is already on
+the root logger and exports every record that propagates to it. Mellea's own handler
+then stands aside (`_DeferToRootOtelHandler`), so each record is exported once.
+
 Programmatic usage:
     from mellea.telemetry.logging import get_otlp_log_handler
     import logging
@@ -26,21 +30,76 @@ Programmatic usage:
         logger.info("This log will be exported via OTLP")
 """
 
+import logging
 import os
 import warnings
 from typing import Any
 
 # Try to import OpenTelemetry, but make it optional
+_OTEL_IMPORT_ERROR: ImportError | None = None
 try:
-    from opentelemetry._logs import set_logger_provider
-    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.exporter.otlp.proto.grpc.log_exporter import OTLPLogExporter
+
+    # opentelemetry-sdk 1.46 removed its LoggingHandler; this package now provides it.
+    from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    from opentelemetry.logs import get_logger_provider, set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
     from opentelemetry.sdk.resources import Resource
 
     _OTEL_AVAILABLE = True
-except ImportError:
+except ImportError as e:
     _OTEL_AVAILABLE = False
+    _OTEL_IMPORT_ERROR = e
+
+
+def _root_has_otel_handler() -> bool:
+    """Return whether an OpenTelemetry `LoggingHandler` is on the root logger.
+
+    `opentelemetry-instrument` puts one there.
+    """
+    return any(isinstance(h, LoggingHandler) for h in logging.getLogger().handlers)
+
+
+class _DeferToRootOtelHandler(logging.Filter):
+    """Drop records from Mellea's OTLP handler that a root OpenTelemetry handler exports.
+
+    Checked per record, so a root handler added after Mellea's (for example by
+    `LoggingInstrumentor().instrument()` in application code) is honoured too.
+    Warns once when it first stands aside.
+
+    Args:
+        logger: The logger the filtered handler is attached to.
+    """
+
+    def __init__(self, logger: logging.Logger) -> None:
+        """Bind the filter to the logger whose propagation decides deferral."""
+        super().__init__()
+        self._logger = logger
+        self._warned = False
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Return `False` when the record reaches a root OpenTelemetry handler.
+
+        Args:
+            record: The log record being handled.
+
+        Returns:
+            Whether Mellea's handler should export the record.
+        """
+        if not (self._logger.propagate and _root_has_otel_handler()):
+            return True
+        if not self._warned:
+            self._warned = True
+            warnings.warn(
+                "MELLEA_LOGS_OTLP is enabled, but an OpenTelemetry LoggingHandler is "
+                "already on the root logger (for example from opentelemetry-instrument). "
+                "Mellea's logs are exported through that handler and its configuration "
+                "(OTEL_LOGS_EXPORTER), not by Mellea. Set "
+                "OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION=false to have Mellea export them.",
+                UserWarning,
+            )
+        return False
 
 
 def _setup_logger_provider() -> Any:
@@ -86,7 +145,11 @@ def _setup_logger_provider() -> Any:
         )
         return None
 
-    set_logger_provider(logger_provider)  # type: ignore
+    # Install globally only if nothing real is installed yet: the API refuses to
+    # override a set provider, and a root handler bound to the proxy then
+    # exports through this one.
+    if not isinstance(get_logger_provider(), LoggerProvider):  # type: ignore
+        set_logger_provider(logger_provider)  # type: ignore
     return logger_provider
 
 
@@ -101,6 +164,11 @@ def get_otlp_log_handler() -> Any:
     The logger provider is initialised on the first call so that environment
     variables set after module import (e.g. `MELLEA_LOGS_OTLP`) are
     respected without requiring a module reload.
+
+    If your logger propagates to a root logger that already has an
+    OpenTelemetry `LoggingHandler` (as under `opentelemetry-instrument`),
+    records are exported by both handlers; attach this one only to loggers
+    that don't propagate there.
 
     Returns:
         LoggingHandler instance if OTLP logging is enabled and configured,
@@ -120,8 +188,17 @@ def get_otlp_log_handler() -> Any:
     if not _logger_provider_initialised:
         _logger_provider_initialised = True
         otlp_raw = os.getenv("MELLEA_LOGS_OTLP")
-        logs_otlp = _OTEL_AVAILABLE and (otlp_raw or "").lower() in ("true", "1", "yes")
-        if logs_otlp:
+        logs_otlp = (otlp_raw or "").lower() in ("true", "1", "yes")
+        if logs_otlp and not _OTEL_AVAILABLE:
+            warnings.warn(
+                "OTLP logs exporter is enabled (MELLEA_LOGS_OTLP=true) but OpenTelemetry "
+                f"log export could not be imported: {_OTEL_IMPORT_ERROR}. "
+                "Install it with: pip install 'mellea[telemetry]'. "
+                "Logs will not be exported via OTLP.",
+                UserWarning,
+                stacklevel=2,
+            )
+        elif logs_otlp:
             _logger_provider = _setup_logger_provider()
 
     if _logger_provider is None:
