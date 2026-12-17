@@ -113,6 +113,7 @@ from .adapters.adapter import (
     _dedupe_embedded_adapters,
     _discover_embedded_adapters,
     _fire_invocation_complete,
+    _obtain_prompt_io_yaml_config,
     validate_prompt_config,
 )
 from .adapters.catalog import AdapterType
@@ -1512,42 +1513,6 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         if not isinstance(loaded, dict):
             raise ValueError(
                 f"io.yaml for adapter {binding.name!r} at {io_yaml_path} "
-                f"did not parse to a mapping (got {type(loaded).__name__})."
-            )
-        return loaded
-
-    def _obtain_prompt_io_yaml_config(self, binding: PromptBinding) -> dict:
-        """Download and parse a prompt `binding`'s io.yaml.
-
-        The weightless counterpart to `_obtain_local_file_io_yaml_config`: a prompt
-        binding has no weights, so this fetch is the only I/O its registration does.
-        It reads from the binding's resolved model slot (`binding.target_model_name`,
-        a base model name or the literal `"any"`) under the `prompt` subdir. Only
-        used when a composed `Adapter` wrapping a `PromptBinding` is added without
-        `config=`; `resolve_adapter` passes the already-parsed config via `config=`
-        and this is never reached.
-
-        Args:
-            binding: The `PromptBinding` to load `io.yaml` for.
-
-        Returns:
-            dict: The parsed `io.yaml` mapping.
-
-        Raises:
-            ValueError: `io.yaml` did not parse to a mapping.
-        """
-        io_yaml_path = intrinsics.obtain_io_yaml(
-            binding.name,
-            binding.target_model_name,
-            binding.repo_id,
-            revision=binding.resolved_revision(),
-            adapter_type="prompt",
-        )
-        with open(io_yaml_path, encoding="utf-8") as f:
-            loaded = yaml.safe_load(f)
-        if not isinstance(loaded, dict):
-            raise ValueError(
-                f"io.yaml for prompt adapter {binding.name!r} at {io_yaml_path} "
                 f"did not parse to a mapping (got {type(loaded).__name__})."
             )
         return loaded
@@ -3579,7 +3544,7 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                     prompt_config = (
                         config
                         if config is not None
-                        else self._obtain_prompt_io_yaml_config(binding)
+                        else _obtain_prompt_io_yaml_config(binding)
                     )
                     validate_prompt_config(
                         prompt_config,

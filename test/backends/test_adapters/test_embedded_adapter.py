@@ -27,6 +27,7 @@ from mellea.backends.adapters.adapter import (
     _embedded_adapters_from_hub,
     _embedded_adapters_from_model_directory,
     _embedded_adapters_from_source,
+    _means_no_embedded_adapter,
 )
 from mellea.backends.adapters.catalog import AdapterType
 
@@ -250,6 +251,33 @@ class TestProbeSlots:
         assert "No adapter found for adapter function 'answerability'" in message
         assert "ibm-granite/granite-switch-mixed" in message
         assert "escapes" in message
+
+    def test_hub_missing_listed_io_config_is_not_a_missing_index(self, tmp_path):
+        """A listed io_config missing from the snapshot isn't a missing index."""
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        index = {
+            "adapters": [
+                {
+                    "adapter_name": "answerability",
+                    "technology": "lora",
+                    "io_config": "io_configs/answerability/io.yaml",
+                }
+            ]
+        }
+        (snapshot / "adapter_index.json").write_text(json.dumps(index))
+        with patch("huggingface_hub.snapshot_download", return_value=str(snapshot)):
+            with pytest.raises(ValueError) as exc:
+                _embedded_adapters_from_hub(
+                    "ibm-granite/granite-switch-mixed",
+                    cache_dir=str(tmp_path / "cache"),
+                    intrinsic_name="answerability",
+                )
+        message = str(exc.value)
+        assert "io_configs/answerability/io.yaml" in message
+        assert "ibm-granite/granite-switch-mixed" in message
+        assert str(tmp_path) not in message
+        assert not _means_no_embedded_adapter(exc.value)
 
     def test_resolve_adapter_reports_unsupported_technology(self, tmp_path):
         """The error a caller sees when resolving an unsupported slot by name."""

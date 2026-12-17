@@ -32,9 +32,20 @@ from openai.types.chat.chat_completion_token_logprob import (
 from openai.types.completion_usage import CompletionUsage
 
 from mellea.backends import ModelOption
-from mellea.backends.adapters.adapter import _embedded_adapter_from_entry
+from mellea.backends.adapters import AdapterType
+from mellea.backends.adapters._core import (
+    Adapter as _AdapterCore,
+    Identity,
+    PromptBinding,
+)
+from mellea.backends.adapters.adapter import (
+    _embedded_adapter_from_entry,
+    _NoEmbeddedAdaptersError,
+)
+from mellea.backends.adapters.io_contracts import get_io_contract
 from mellea.backends.openai import OpenAIBackend
 from mellea.core import ModelOutputThunk, Requirement
+from mellea.plugins.types import HookType
 from mellea.stdlib import functional as mfuncs
 from mellea.stdlib.components import Document, Intrinsic, Message
 from mellea.stdlib.components.intrinsic._util import call_intrinsic
@@ -497,9 +508,7 @@ def test_resolve_adapter_embedded_filter_accepts_or_refuses_served_type():
         return_value=(served, {}),
     ):
         with pytest.raises(ValueError, match="serves it as \\('alora',\\)"):
-            backend.resolve_adapter(
-                "answerability", adapter_types=(AdapterType.LORA, AdapterType.PROMPT)
-            )
+            backend.resolve_adapter("answerability", adapter_types=(AdapterType.LORA,))
         assert backend.list_adapters() == []
 
         adapter = backend.resolve_adapter(
@@ -939,11 +948,11 @@ async def test_user_extra_body_merges_into_intrinsic_extra_body():
     call_kwargs = mock_create.call_args.kwargs
     assert "extra_body" in call_kwargs
     extra_body = call_kwargs["extra_body"]
-    assert "documents" in extra_body
     assert extra_body["guided_json"] == {"type": "string"}
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
     assert extra_body["chat_template_kwargs"]["enable_thinking"] is True
     assert extra_body["chat_template_kwargs"]["caller_key"] == "caller-value"
+    assert "documents" not in extra_body
     assert call_kwargs["reasoning_effort"] == "medium"
 
 
@@ -1335,9 +1344,9 @@ async def test_user_extra_body_without_thinking():
 
     call_kwargs = mock_create.call_args.kwargs
     extra_body = call_kwargs["extra_body"]
-    assert "documents" in extra_body
     assert extra_body["guided_json"] == {"type": "string"}
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
+    assert "documents" not in extra_body
     assert "reasoning_effort" not in call_kwargs
 
 
@@ -1630,6 +1639,37 @@ async def test_plain_requirement_reroutes_to_an_alora_but_not_a_lora(
     assert ("registered as 'lora'" in caplog.text) is not rerouted
 
 
+async def test_plain_requirement_reroutes_to_a_registered_prompt():
+    backend = _plain_backend()
+    backend.add_adapter(
+        _prompt_adapter("requirement-check"),
+        config={**_SIMPLE_CONFIG, "instruction": "Check: {requirement}"},
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Requirement("must mention Paris"), ctx, backend, strategy=None
+        )
+        await mot.avalue()
+
+    mock_create.assert_called_once()
+    messages = mock_create.call_args.kwargs["messages"]
+    assert messages[-1]["content"] == "Check: must mention Paris"
+
+
 @pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
 async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
     caplog, routing_off
@@ -1668,6 +1708,37 @@ async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
 
     mock_standard.assert_awaited_once()
     assert "registered as 'lora'" not in caplog.text
+
+
+async def test_requirement_that_is_both_alora_and_llmaj_uses_llmaj():
+    """A requirement subclassing both `ALoraRequirement` and `LLMaJRequirement` is judged."""
+
+    class _JudgedALoraRequirement(ALoraRequirement, LLMaJRequirement):
+        pass
+
+    backend = _make_backend_with_requirement_adapter()
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+
+    with (
+        patch.object(
+            OpenAIBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OpenAIBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+    ):
+        await backend._generate_from_context(
+            _JudgedALoraRequirement("must mention Paris", "requirement-check"),
+            ctx,
+            model_options={},
+        )
+
+    mock_intrinsic.assert_not_awaited()
+    mock_standard.assert_awaited_once()
 
 
 async def test_plain_requirement_over_empty_view_falls_back_to_llmaj(caplog):
@@ -2263,3 +2334,254 @@ async def test_tool_result_without_id_reaches_request():
     kwargs = await _intrinsic_request_kwargs(ctx)
     tool_turns = [m for m in kwargs["messages"] if m["role"] == "tool"]
     assert len(tool_turns) == 1 and "tool_call_id" not in tool_turns[0]
+
+
+# ---------------------------------------------------------------------------
+# Prompt fallback
+# ---------------------------------------------------------------------------
+
+_PROMPT_SCHEMA = {
+    "type": "object",
+    "properties": {"answerability": {"type": "string"}},
+    "required": ["answerability"],
+}
+
+_PROMPT_CONFIG = {
+    "model": None,
+    "response_format": json.dumps(_PROMPT_SCHEMA),
+    "transformations": None,
+    "instruction": "Classify the last user question as answerable or unanswerable.",
+    "parameters": {"max_completion_tokens": 64},
+    "sentence_boundaries": None,
+    "docs_as_message": "string",
+}
+
+
+def _prompt_adapter(name: str = "answerability") -> _AdapterCore:
+    return _AdapterCore(
+        identity=Identity(name=name, adapter_type="prompt", capability=name),
+        io_contract=get_io_contract(name),
+        weights=PromptBinding(
+            name=name,
+            repo_id="ibm-granite/granitelib-rag-r1.0",
+            revision="abc123",
+            target_model_name="any",
+        ),
+    )
+
+
+def _plain_backend() -> OpenAIBackend:
+    return OpenAIBackend(
+        model_id="gpt-4o", api_key="fake-key", base_url="http://localhost:9999/v1"
+    )
+
+
+def _make_backend_with_prompt(config: dict = _PROMPT_CONFIG) -> OpenAIBackend:
+    backend = _plain_backend()
+    backend.add_adapter(_prompt_adapter(), config=deepcopy(config))
+    return backend
+
+
+async def _prompt_request_kwargs(
+    backend: OpenAIBackend, ctx: ChatContext | None = None
+) -> dict:
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), ctx or _make_context(), backend, strategy=None
+        )
+        await mot.avalue()
+    mock_create.assert_called_once()
+    return dict(mock_create.call_args.kwargs)
+
+
+def test_resolve_adapter_falls_back_to_prompt_when_model_is_not_switch(tmp_path):
+    """A model with no embedded adapters (e.g. gpt-4o) resolves the catalog prompt."""
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(yaml.safe_dump(_PROMPT_CONFIG))
+    backend = _plain_backend()
+    with (
+        patch(
+            "mellea.backends.adapters.adapter._discover_embedded_adapters",
+            side_effect=FileNotFoundError("adapter_index.json was not found"),
+        ),
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+            return_value=(io_yaml, True),
+        ),
+    ):
+        adapter = backend.resolve_adapter("answerability")
+
+    assert isinstance(adapter.weights, PromptBinding)
+    assert adapter.weights.target_model_name == "any"
+    assert backend.list_adapters() == ["answerability_prompt"]
+
+
+@pytest.mark.parametrize(
+    ("adapter_source", "error", "level"),
+    [
+        (None, FileNotFoundError("adapter_index.json was not found"), logging.DEBUG),
+        (
+            "/nonexistent/dir/typo",
+            FileNotFoundError("adapter_index.json was not found"),
+            logging.WARNING,
+        ),
+        (
+            "my-org/granite-switch",
+            _NoEmbeddedAdaptersError("my-org/granite-switch", "answerability", {}),
+            logging.DEBUG,
+        ),
+    ],
+)
+def test_discovery_fallback_warns_only_for_explicit_adapter_source(
+    tmp_path, caplog, adapter_source, error, level
+):
+    """Only a missing repo named by an explicit `adapter_source` warns."""
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(yaml.safe_dump(_PROMPT_CONFIG))
+    backend = OpenAIBackend(
+        model_id="gpt-4o",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+        adapter_source=adapter_source,
+    )
+    with (
+        patch(
+            "mellea.backends.adapters.adapter._discover_embedded_adapters",
+            side_effect=error,
+        ),
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+            return_value=(io_yaml, True),
+        ),
+        caplog.at_level(logging.DEBUG, logger="mellea"),
+    ):
+        backend.resolve_adapter("answerability")
+
+    [record] = [r for r in caplog.records if "No usable embedded adapter" in r.message]
+    assert record.levelno == level
+
+
+def test_add_adapter_prompt_self_fetches_config_when_none():
+    backend = _plain_backend()
+    with patch(
+        "mellea.backends.openai._obtain_prompt_io_yaml_config",
+        return_value=deepcopy(_PROMPT_CONFIG),
+    ) as fetch:
+        backend.add_adapter(_prompt_adapter())
+
+    fetch.assert_called_once()
+    assert backend._composed_adapter_configs["answerability_prompt"] == _PROMPT_CONFIG
+
+
+def test_add_adapter_prompt_without_instruction_raises():
+    backend = _plain_backend()
+    with pytest.raises(ValueError, match="no usable 'instruction'"):
+        backend.add_adapter(
+            _prompt_adapter(), config={**_PROMPT_CONFIG, "instruction": None}
+        )
+    assert backend.list_adapters() == []
+
+
+async def test_prompt_generation_runs_base_model_without_activation():
+    backend = _make_backend_with_prompt()
+    kwargs = await _prompt_request_kwargs(backend)
+
+    assert kwargs["model"] == "gpt-4o"
+    extra_body = kwargs.get("extra_body", {})
+    assert "adapter_name" not in extra_body.get("chat_template_kwargs", {})
+    assert kwargs["messages"][-1]["content"] == _PROMPT_CONFIG["instruction"]
+    assert kwargs["response_format"]["json_schema"]["schema"] == _PROMPT_SCHEMA
+
+
+@pytest.mark.parametrize("vllm", [True, False])
+async def test_prompt_generation_sends_structured_outputs_only_to_vllm(vllm):
+    backend = _make_backend_with_prompt()
+    backend._use_structured_output_for_raw = vllm
+    kwargs = await _prompt_request_kwargs(backend)
+
+    assert ("structured_outputs" in kwargs.get("extra_body", {})) is vllm
+    assert kwargs["response_format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("with_docs", [True, False])
+async def test_prompt_generation_moves_documents_into_messages(with_docs):
+    """A prompt with `docs_as_message` unset sends documents in the messages."""
+    backend = _make_backend_with_prompt({**_PROMPT_CONFIG, "docs_as_message": None})
+    backend._use_structured_output_for_raw = False
+    documents = [Document("The square root of 4 is 2.")] if with_docs else None
+    ctx = ChatContext().add(
+        Message("user", "What is the square root of 4?", documents=documents)
+    )
+    kwargs = await _prompt_request_kwargs(backend, ctx)
+
+    extra_body = kwargs.get("extra_body", {})
+    assert "documents" not in extra_body
+    assert "chat_template_kwargs" not in extra_body
+    if with_docs:
+        assert "The square root of 4 is 2." in kwargs["messages"][0]["content"]
+        assert kwargs["messages"][0]["role"] == "user"
+    else:
+        assert kwargs["messages"][0]["content"] == "What is the square root of 4?"
+
+
+async def test_prompt_decoding_document_sentences_without_documents():
+    """With no documents, decoding does not read the question as the documents JSON."""
+    config = {
+        **_PROMPT_CONFIG,
+        "response_format": None,
+        "docs_as_message": None,
+        "sentence_boundaries": {"documents": "c"},
+        "transformations": [
+            {
+                "type": "decode_sentences",
+                "input_path": [None, "c"],
+                "source": ["documents"],
+                "output_names": {"text": "citation_text"},
+            }
+        ],
+    }
+    backend = _make_backend_with_prompt(config)
+    backend._use_structured_output_for_raw = False
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock(
+        return_value=_simple_chat_completion("[]")
+    )
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), _make_context(), backend, strategy=None
+        )
+        assert json.loads(await mot.avalue()) == []
+
+
+async def test_prompt_generation_fires_invocation_complete():
+    pytest.importorskip("cpex", reason="cpex not installed — install mellea[hooks]")
+    backend = _make_backend_with_prompt()
+    with (
+        patch("mellea.backends.adapters._core.has_plugins", return_value=True),
+        patch(
+            "mellea.backends.adapters._core.invoke_hook", new_callable=AsyncMock
+        ) as mock_invoke,
+    ):
+        await _prompt_request_kwargs(backend)
+
+    payloads = [
+        call.args[1]
+        for call in mock_invoke.call_args_list
+        if call.args[0] is HookType.ADAPTER_FUNCTION_INVOCATION_COMPLETE
+    ]
+    assert len(payloads) == 1
+    assert payloads[0].binding_type == "prompt"
+    assert payloads[0].outcome == "success"

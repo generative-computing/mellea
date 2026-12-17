@@ -755,13 +755,23 @@ adapter exists for a capability on the target model, resolution falls back to a
 plain base model. This keeps the capability available — including on models a LoRA
 cannot be loaded into — rather than failing.
 
-Resolution walks the chain in order and uses the first rung that exists:
+Resolution uses the backend's own adapter for the capability first, and falls back to a
+prompt when there isn't one:
 
-1. a model-specific aLoRA adapter,
-2. a model-specific LoRA adapter,
-3. a model-specific prompt,
-4. a model-agnostic `any` prompt (Mellea logs a warning, since an `any` prompt is
-   less accurate than a model-tuned one).
+1. the backend's trained adapter (aLoRA or LoRA)
+   - `LocalHFBackend`: a model-specific one from the catalog, aLoRA first; or, with
+     `load_embedded_adapters=True`, the one embedded in the checkpoint
+   - `OpenAIBackend`: the one embedded in the served Granite Switch model
+   - `OllamaModelBackend`: the model tag in `adapter_models`
+2. a model-specific prompt
+3. a model-agnostic `any` prompt (Mellea logs a warning, since an `any` prompt is
+   less accurate than a model-tuned one)
+
+A Granite Switch model whose Hugging Face repo Mellea can't find looks the same as one
+without the adapter, so resolution falls back to a prompt. That includes a private repo
+you aren't authenticated for, so authenticate first (`hf auth login`). If vLLM serves
+the model under another name (`--served-model-name`), pass its repo ID to
+`OpenAIBackend` as `adapter_source`.
 
 The fallback is transparent: the same helper calls (`rag.check_answerability`,
 `core.requirement_check`, …) work unchanged — there is no adapter to register and
@@ -776,18 +786,19 @@ still. To see which rung served a capability, read the resolved binding's
 `binding_type`:
 
 ```python
-# -> "local_file", "prompt", or "embedded"
+# -> "local_file", "embedded", "server_mediated", or "prompt"
 backend.resolve_adapter("requirement-check").weights.binding_type
 ```
 
 ## Composable adapter construction (advanced)
 
 `Adapter` composes an `Identity`, an output contract (`IOContract`), and a
-weights binding into a single, inspectable object. Both `LocalHFBackend` and
-`OpenAIBackend` accept a composed `Adapter` directly via `add_adapter` —
-dispatching on the weights binding's reality (`LocalFileBinding` for
-LocalFile/PEFT, `EmbeddedBinding` for Embedded/Granite Switch, `PromptBinding`
-for a weightless prompt fallback). The composed `Adapter` is now the only
+weights binding into a single, inspectable object. `LocalHFBackend`,
+`OpenAIBackend` and `OllamaModelBackend` accept a composed `Adapter` directly via
+`add_adapter` — dispatching on the weights binding's reality (`LocalFileBinding` for
+LocalFile/PEFT, `EmbeddedBinding` for Embedded/Granite Switch,
+`ServerMediatedBinding` for an Ollama bundled adapter model, `PromptBinding` for a
+weightless prompt fallback). The composed `Adapter` is now the only
 registration path — the earlier shim classes have been removed (Epic #929,
 issue #1144). An `EmbeddedBinding` adapter additionally requires
 `add_adapter`'s `config=` argument (the raw io.yaml mapping) — `add_adapter`
@@ -843,17 +854,16 @@ switch_backend.register_embedded_adapter_model(
 
 `PromptBinding` has no weights to manage, so there is nothing to load or activate.
 Its lifecycle verbs are no-ops (`activate()` only logs that the fallback fired), and
-generation runs against the base model with the injected instruction. You never
-construct one directly; `resolve_adapter` registers it when the chain lands on a
-prompt.
+generation runs against the base model with the injected instruction.
+`resolve_adapter` registers it when resolution falls back to a prompt.
 
 Weights-binding support by backend today:
 
 | Backend | `LocalFileBinding` (LocalFile/PEFT) | `EmbeddedBinding` (Embedded/Granite Switch) | `ServerMediatedBinding` | `PromptBinding` (prompt fallback) |
 | --- | --- | --- | --- | --- |
-| `LocalHFBackend` | ✅ shipping — `add_adapter` accepts a composed `Adapter` or a bare `LocalFileBinding` directly | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when the fallback chain lands on a prompt |
-| `OpenAIBackend` | — | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | — |
-| `OllamaModelBackend` | — | — | ✅ model selection through `adapter_models` for catalogued adapter functions; lifecycle telemetry is tracked separately | — |
+| `LocalHFBackend` | ✅ shipping — `add_adapter` accepts a composed `Adapter` or a bare `LocalFileBinding` directly | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when no catalog adapter exists for the model |
+| `OpenAIBackend` | — | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when no embedded adapter serves the capability |
+| `OllamaModelBackend` | — | — | ✅ model selection through `adapter_models` for catalogued adapter functions; lifecycle telemetry is tracked separately | ✅ shipping — registered by `resolve_adapter` when the capability has no `adapter_models` tag, or when `adapter_types` excludes the type Ollama assumes the tag serves |
 
 `ServerMediatedBinding` currently supports Ollama's bundled-model path. A full
 server-mediated lifecycle and telemetry contract is tracked separately.
