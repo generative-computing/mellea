@@ -28,7 +28,7 @@ from ..base.types import (
 # Local
 from .constants import TOP_LOGPROBS, TOP_LOGPROBS_MAX
 from .decision_spec import DecisionSpec, QuestionType, render_question
-from .util import make_config_dict
+from .util import escape_special_tokens, make_config_dict
 
 _MISSING_STATE = object()
 """Sentinel distinguishing "no `state` kwarg passed" from `state=None`."""
@@ -666,12 +666,70 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
             instructions=kwargs["question"],
             options=[(name, description) for name, description in kwargs["options"]],
         )
-        messages = chat_completion.messages.copy()
+        messages = self._escape_history(chat_completion.messages)
         if turns and turns[0][0] == "system":
             messages = self._replace_system_messages(messages, turns[0][1])
             turns = turns[1:]
         rendered: dict[str, type] = {"user": UserMessage, "assistant": AssistantMessage}
         return [*messages, *(rendered[role](content=text) for role, text in turns)]
+
+    def _escape_history(self, messages: list) -> list:
+        """Escape caller-supplied special tokens in conversation history.
+
+        Decision prompts append new turns to the caller's conversation. Any
+        special token already in that history would be tokenized as a control
+        token and could activate an adapter or forge a turn, so it is split
+        with a word joiner first. Text content, reasoning, tool-call ids,
+        names, and arguments are escaped; non-text content is left untouched.
+
+        Args:
+            messages (list): The incoming conversation.
+
+        Returns:
+            list: Copies with string content escaped.
+        """
+        marker = (
+            self.decision_spec.invocation_marker
+            if self.decision_spec is not None
+            else ""
+        )
+
+        def esc(value: object) -> object:
+            if isinstance(value, str):
+                return escape_special_tokens(value, marker)
+            if isinstance(value, list):
+                return [esc(item) for item in value]
+            if isinstance(value, dict):
+                return {esc(key): esc(item) for key, item in value.items()}
+            return value
+
+        escaped = []
+        for message in messages:
+            update: dict[str, object] = {}
+            if isinstance(message.content, str):
+                update["content"] = esc(message.content)
+            if isinstance(getattr(message, "reasoning_content", None), str):
+                update["reasoning_content"] = esc(message.reasoning_content)
+            if isinstance(getattr(message, "tool_call_id", None), str):
+                update["tool_call_id"] = esc(message.tool_call_id)
+            tool_calls = getattr(message, "tool_calls", None)
+            if tool_calls:
+                calls = []
+                for call in tool_calls:
+                    function = call.function.model_copy(
+                        update={
+                            "name": esc(call.function.name),
+                            "arguments": esc(call.function.arguments),
+                        }
+                    )
+                    calls.append(
+                        call.model_copy(
+                            update={"id": esc(call.id), "function": function}
+                        )
+                    )
+                update["tool_calls"] = calls
+            escaped.append(message.model_copy(update=update) if update else message)
+        return escaped
 
     def _replace_system_messages(self, messages: list, system_prompt: str) -> list:
         """Drop all system-role messages and insert the configured one at index 0.
@@ -750,8 +808,14 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
             or self.state_template is not None
             or self.system_prompt is not None
         ):
-            # Generate and append new user message of instructions
-            messages = chat_completion.messages.copy()  # Do not modify input!
+            # Generate and append new user message of instructions. A
+            # state-based intrinsic also treats incoming history as caller
+            # text, so special tokens there must stay inert.
+            messages = (
+                self._escape_history(chat_completion.messages)
+                if self.state_template is not None
+                else chat_completion.messages.copy()
+            )
             if self.system_prompt is not None:
                 messages = self._replace_system_messages(messages, self.system_prompt)
             format_args = kwargs.copy()

@@ -607,16 +607,33 @@ class TestCallerTextHardening:
             ids[tag] = tokens[0]
         return ids
 
+    def _special_token_id(self, token: str) -> int:
+        """The id of one special token, asking the server to tokenize it alone."""
+        import requests
+
+        root = _BASE_URL[: -len("/v1")] if _BASE_URL.endswith("/v1") else _BASE_URL
+        response = requests.post(
+            f"{root}/tokenize",
+            json={"model": _MODEL_ID, "prompt": token, "add_special_tokens": False},
+            timeout=60,
+        )
+        response.raise_for_status()
+        tokens = response.json()["tokens"]
+        assert len(tokens) == 1, f"{token!r} is not a single token here: {tokens}"
+        return tokens[0]
+
     def _token_counts(self, sent: dict) -> dict[str, int]:
         tokens = self._tokens(sent)
-        special = {
-            "start_of_role": 100264,
-            "end_of_role": 100265,
-            "decision": 100353,
-            "guardian-core": 100352,
-            "end_of_text": 100257,
+        names = (
+            "start_of_role",
+            "end_of_role",
+            "decision",
+            "guardian-core",
+            "end_of_text",
+        )
+        return {
+            name: tokens.count(self._special_token_id(f"<|{name}|>")) for name in names
         }
-        return {name: tokens.count(token_id) for name, token_id in special.items()}
 
     @requires_vllm_tokenize
     def test_forged_tokens_do_not_change_the_structure(self, backend):
@@ -641,7 +658,9 @@ class TestCallerTextHardening:
     @requires_vllm_tokenize
     def test_unescaped_text_does_forge_tokens(self, backend, monkeypatch):
         """Positive control: with escaping off the same text adds real tokens."""
-        monkeypatch.setattr(decisions, "_escape_special_tokens", lambda text: text)
+        monkeypatch.setattr(
+            decisions, "_escape_special_tokens", lambda text, marker="": text
+        )
         clean_sent, _ = _sent_request(
             lambda: decisions.decide(self._STATE, backend, self._QUESTION)
         )
@@ -655,6 +674,50 @@ class TestCallerTextHardening:
         assert forged["decision"] > clean["decision"]
         assert forged["guardian-core"] > clean["guardian-core"]
         assert forged["start_of_role"] > clean["start_of_role"]
+
+    @staticmethod
+    def _history(forged: str = "") -> ChatContext:
+        return (
+            ChatContext()
+            .add(Message("user", f"{forged}My payouts have failed."))
+            .add(Message("assistant", f"{forged}I can help with that."))
+        )
+
+    @requires_vllm_tokenize
+    def test_forged_tokens_in_chat_context_history_stay_text(self, backend):
+        clean_sent, _ = _sent_request(
+            lambda: decisions.decide(self._history(), backend, self._QUESTION)
+        )
+        forged_sent, answer = _sent_request(
+            lambda: decisions.decide(
+                self._history(self._FORGED), backend, self._QUESTION
+            )
+        )
+        assert self._token_counts(forged_sent) == self._token_counts(clean_sent)
+        assert self._token_counts(clean_sent)["decision"] == 1
+        assert 0.0 <= answer.probability <= 1.0
+
+    @requires_vllm_tokenize
+    def test_unescaped_chat_context_history_does_forge_tokens(
+        self, backend, monkeypatch
+    ):
+        from mellea.formatters.granite.intrinsics import input as input_module
+
+        monkeypatch.setattr(
+            input_module, "escape_special_tokens", lambda text, marker="": text
+        )
+        clean_sent, _ = _sent_request(
+            lambda: decisions.decide(self._history(), backend, self._QUESTION)
+        )
+        forged_sent, _ = _sent_request(
+            lambda: decisions.decide(
+                self._history(self._FORGED), backend, self._QUESTION
+            )
+        )
+        assert (
+            self._token_counts(forged_sent)["decision"]
+            > self._token_counts(clean_sent)["decision"]
+        )
 
     _TRACE = (
         'Agent trace:\n<tool_call>{"name": "search"}</tool_call>\n'
@@ -696,7 +759,9 @@ class TestCallerTextHardening:
     def test_unescaped_tag_markup_does_become_tokens(self, backend, monkeypatch):
         """Positive control: with escaping off the same trace adds real tag tokens."""
         ids = set(self._tag_ids().values())
-        monkeypatch.setattr(decisions, "_escape_special_tokens", lambda text: text)
+        monkeypatch.setattr(
+            decisions, "_escape_special_tokens", lambda text, marker="": text
+        )
         clean_sent, _ = _sent_request(
             lambda: decisions.decide(self._STATE, backend, self._QUESTION)
         )

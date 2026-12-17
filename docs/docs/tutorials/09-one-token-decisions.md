@@ -125,9 +125,10 @@ print(route.probabilities)  # {"payments": 0.982, "account": 0.003, "other": 0.0
 all options. Only the descriptions are sent to the model; the keys are
 yours. Ties break to the first key in insertion order.
 
-You can pass between 2 and 10 options, or up to 26 when the checkpoint
-publishes a wider label pool in its `decision_specs`. If you need more
-categories, consider splitting into a two-level hierarchy.
+You can pass between 2 and 10 options without `decision_specs`. With a
+checkpoint that publishes a label pool, the limit is the pool size; an
+explicit list may exceed 26 and is used exactly. If you need more categories,
+consider splitting into a two-level hierarchy.
 
 ## Rate on a scale
 

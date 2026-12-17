@@ -392,20 +392,24 @@ breaking the readout, whether it is passed per call or set on the backend.
 `enable_thinking` is the exception: the decision template has no thinking
 branch, so any value you set is dropped and the call proceeds.
 Special-token strings in your text are split with an invisible word
-joiner, so state, question and option text cannot forge a turn or switch
-the adapter. That covers the `<|name|>` family (role markers, end of text,
-adapter control tokens) and the tag tokens of the Switch checkpoints
-(`<tool_call>`, `<think>`, `<schema>` and the like), so tool and reasoning
-markup in a state is read as plain text. Ordinary text is unchanged.
+joiner, so state, question, option and `ChatContext` history text cannot
+forge a turn or switch the adapter. That covers the `<|name|>` family (role
+markers, end of text, adapter control tokens) and the tag tokens of the
+Switch checkpoints (`<tool_call>`, `<think>`, `<schema>` and the like), so
+tool and reasoning markup in a state is read as plain text. Ordinary text is
+unchanged.
 On `LocalHFBackend` the label probabilities are read from the raw
 logits at the label token ids, so no generation option can move them. The
 probabilities are the model's own and are not calibrated against ground
 truth; fit a calibration on labelled data before acting on a threshold.
-`choose` takes 2-10 options and `score` 2-10
-levels. When serving with vLLM, do not enable
-`--logprobs-mode processed_logprobs`; the decision readout expects
-raw logprobs, and applying temperature before returning them would
-distort the probabilities.
+`choose` and `score` take between 2 and the checkpoint's label-pool size.
+Without `decision_specs` that is 2-10. A spec's explicit label list may be
+longer than 26 and is used exactly. On vLLM 0.30+ the readout requests the
+exact label token ids for pools up to 128 labels, so those labels do not have
+to be in the top 20; other servers and older vLLM use the top-20 request.
+When serving with vLLM, do not enable `--logprobs-mode processed_logprobs`;
+the decision readout expects raw logprobs, and applying temperature before
+returning them would distort the probabilities.
 
 ### How it works
 
@@ -430,10 +434,13 @@ written, the label pool, and the order of yes/no options. Mellea builds the
 prompt from that entry (the same format Granite Switch's own serving route
 reads), so the layout above is only the default. An adapter that the chat
 template activates from the turn header needs no marker text in the
-question, and a checkpoint's label pool replaces `A`-`Z` (a `choose` takes up
-to the pool size, at most 26; a `score` up to 10 levels). Caller text that
-contains the marker is escaped rather than rejected. Without a
-`decision_specs` entry, the layout below applies.
+question, and a checkpoint's label pool replaces `A`-`Z` (`choose` and
+`score` take up to the pool size, and an explicit list may exceed 26). An
+explicit list only describes how to read the adapter; labels it was not
+trained on can still give unreliable answers. Caller text that contains the
+marker is escaped rather than rejected, including special tokens in
+`ChatContext` history. Without a `decision_specs` entry, the layout below
+applies.
 
 The capability's prompt layout is carried by Mellea as an interim
 configuration, merged field by field into the checkpoint's published

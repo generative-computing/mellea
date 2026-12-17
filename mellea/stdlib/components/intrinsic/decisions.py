@@ -29,7 +29,6 @@ import dataclasses
 import hashlib
 import json
 import math
-import re
 import time
 from collections.abc import Mapping, Sequence
 from typing import cast
@@ -47,6 +46,11 @@ from ....formatters.granite.intrinsics.decision_spec import (
     DecisionSpec,
     QuestionType,
     option_order,
+)
+from ....formatters.granite.intrinsics.util import (
+    SPECIAL_TOKEN as _SPECIAL_TOKEN,
+    TAG_TOKENS as _TAG_TOKENS,
+    escape_special_tokens as _escape_special_tokens_impl,
 )
 from ...context import ChatContext
 from ._util import _call_intrinsic_raw
@@ -222,8 +226,8 @@ def _text_of(value: object) -> str:
     """Render an option description or state value as the trained layout expects.
 
     Mirrors the reference implementation's `text_of`: dicts and lists render
-    as compact JSON with `ensure_ascii=False`; anything else as `str(x)`
-    (`None` as the empty string, which callers map to their fallback).
+    as JSON with `ensure_ascii=False`; anything else as `str(x)` (`None` as
+    the empty string, which callers map to their fallback).
     Pydantic models and dataclass instances render as the JSON of their
     fields, like a dict.
 
@@ -240,37 +244,6 @@ def _text_of(value: object) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False, default=str)
     return "" if value is None else str(value)
-
-
-_TAG_TOKENS = (
-    "<tool_call>",
-    "</tool_call>",
-    "<tool_response>",
-    "</tool_response>",
-    "<think>",
-    "</think>",
-    "<think_on>",
-    "<think_off>",
-    "<schema>",
-    "</schema>",
-    "<tools>",
-    "</tools>",
-    "<documents>",
-    "</documents>",
-)
-"""The tag-style added tokens of the Granite Switch checkpoints. Mellea has no
-tokenizer here, so the list is fixed; a live test checks it against a
-checkpoint's added vocabulary."""
-
-_SPECIAL_TOKEN = re.compile(
-    r"<\|[\w-]+\|>|" + "|".join(re.escape(token) for token in _TAG_TOKENS)
-)
-"""Every added-token string of the checkpoints: the `<|name|>` family (roles,
-end of text, adapter control tokens, audio, fim) and the tag tokens above."""
-
-_TOKEN_BREAK = "\u2060"
-"""U+2060 WORD JOINER: invisible, and splits a special-token string so the
-tokenizer reads it as text rather than as the special token."""
 
 
 def _escape_special_tokens(text: str, marker: str = "") -> str:
@@ -292,13 +265,7 @@ def _escape_special_tokens(text: str, marker: str = "") -> str:
         The text with each special-token string split after its first
         character by a word joiner.
     """
-    text = _SPECIAL_TOKEN.sub(lambda m: "<" + _TOKEN_BREAK + m.group(0)[1:], text)
-    if len(marker) == 1:
-        raise ValueError(f"invocation marker {marker!r} is too short to escape")
-    # Repeated until none is left: a self-overlapping marker survives one pass.
-    while marker and marker in text:
-        text = text.replace(marker, marker[0] + _TOKEN_BREAK + marker[1:])
-    return text
+    return _escape_special_tokens_impl(text, marker)
 
 
 def _render_options_block(labels: list[str], descriptions: Sequence[object]) -> str:
@@ -455,16 +422,13 @@ def _require_capability(backend: AdapterMixin) -> DecisionSpec | None:
     return _registered_decision_spec(backend, adapter)
 
 
-_SPEC_OPTION_CAPS: dict[str, int] = {"choice": 26, "noul": 2, "score": 10}
-"""Most options a question type can have on vLLM 0.32, whatever a spec's pool
-holds (choice labels are A to Z, a score has digit levels, yes/no has two)."""
-
-
-def _option_cap(spec: DecisionSpec | None, question_type: QuestionType) -> int:
-    """Most options a question may have: Granite Switch's cap with a spec, else 10."""
+def _option_cap(spec: DecisionSpec | None) -> int:
+    """Most options a question may have: the spec's label pool, else 10."""
     if spec is None:
         return _MAX_OPTIONS
-    return min(len(spec.label_pool), _SPEC_OPTION_CAPS[question_type])
+    # The spec's labels are the contract: `letters` is A-Z, while an explicit
+    # list may be longer and is used exactly as given.
+    return len(spec.label_pool)
 
 
 def _peek_decision_spec(backend: AdapterMixin) -> DecisionSpec | None:
@@ -576,9 +540,8 @@ def _vllm_option_text(description: object) -> str:
     vLLM calls `str()` on a choice description and on the yes/no descriptions
     (and on a score level) before Granite Switch sees them, so a dict reads as
     its Python repr (`{'k': 1}`), not JSON. This is vLLM behaviour on the
-    `/v1/systemone` path, matched here for parity. Whether the spec path should
-    keep it or render JSON as the fallback path does is an open question; this
-    is the one place to change.
+    `/v1/systemone` path, matched here for parity. The fallback path renders
+    JSON instead; the difference is deliberate and documented.
 
     Args:
         description: The caller's description or level.
@@ -692,13 +655,13 @@ def _decide_raw(
         `mot.raw.response`).
 
     Raises:
-        ValueError: When the option count is outside 2-10; when a caller
-            model option conflicts with a pinned decision-critical setting;
-            when the capability is not registered on the backend; when
-            labels were not returned beyond the missing-label bound
-            (truncation/server-cap; an operations problem); or when the
-            answer distribution did not concentrate on the options
-            (a model/layout problem).
+        ValueError: When the option count is outside the checkpoint's label
+            pool; when a caller model option conflicts with a pinned
+            decision-critical setting; when the capability is not registered
+            on the backend; when labels were not returned beyond the
+            missing-label bound (truncation/server-cap; an operations
+            problem); or when the answer distribution did not concentrate on
+            the options (a model/layout problem).
         TypeError: When `state` is a `Context` other than a `ChatContext`.
         AdapterSchemaMismatchError: When the readout output does not match
             the capability's contract.
@@ -706,7 +669,7 @@ def _decide_raw(
             exactly once in the rewritten request (state-content
             contamination is the usual cause).
     """
-    option_cap = _option_cap(_peek_decision_spec(backend), question_type)
+    option_cap = _option_cap(_peek_decision_spec(backend))
     if not _MIN_OPTIONS <= len(options) <= option_cap:
         raise ValueError(
             f"A decision needs between {_MIN_OPTIONS} and {option_cap} "
@@ -1059,7 +1022,8 @@ def choose(
         backend: A backend serving a Granite Switch model with the decision
             capability.
         question: The question, in plain English.
-        options: Mapping of option key to description, with 2-10 entries.
+        options: Mapping of option key to description, with at least two
+            entries and at most one per label in the checkpoint's pool.
         model_options: Optional model-option overrides. All
             decision-critical settings, including `temperature`, are
             pinned and a conflict raises.
@@ -1071,11 +1035,11 @@ def choose(
         statistic).
 
     Raises:
-        ValueError: When the option count is outside 2-10; when a caller
-            model option conflicts with a pinned decision-critical
-            setting; when the capability is not registered on the backend;
-            when the answer distribution did not concentrate on the
-            options; or when labels were not returned beyond the
+        ValueError: When the option count is outside the checkpoint's label
+            pool; when a caller model option conflicts with a pinned
+            decision-critical setting; when the capability is not registered
+            on the backend; when the answer distribution did not concentrate
+            on the options; or when labels were not returned beyond the
             missing-label bound.
         TypeError: When `state` is a `Context` other than a `ChatContext`.
         AdapterSchemaMismatchError: When the readout output does not match
@@ -1143,7 +1107,8 @@ def score(
         backend: A backend serving a Granite Switch model with the decision
             capability.
         question: The question, in plain English.
-        levels: Level descriptions, low to high, with 2-10 entries.
+        levels: Level descriptions, low to high, with at least two entries
+            and at most one per label in the checkpoint's pool.
         model_options: Optional model-option overrides. All
             decision-critical settings, including `temperature`, are
             pinned and a conflict raises.
@@ -1156,11 +1121,11 @@ def score(
         in `[0.0, 1.0]`).
 
     Raises:
-        ValueError: When the level count is outside 2-10; when a caller
-            model option conflicts with a pinned decision-critical
-            setting; when the capability is not registered on the backend;
-            when the answer distribution did not concentrate on the
-            options; or when labels were not returned beyond the
+        ValueError: When the level count is outside the checkpoint's label
+            pool; when a caller model option conflicts with a pinned
+            decision-critical setting; when the capability is not registered
+            on the backend; when the answer distribution did not concentrate
+            on the options; or when labels were not returned beyond the
             missing-label bound.
         TypeError: When `state` is a `Context` other than a `ChatContext`, or
             when `levels` is a mapping or a string rather than a list.

@@ -105,7 +105,11 @@ _MESSAGE_TYPES = {
 
 
 def fake_backend(
-    monkeypatch: pytest.MonkeyPatch, config: dict, labels: list[str], sent: list[dict]
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict,
+    labels: list[str],
+    sent: list[dict],
+    label_limit: int | None = None,
 ) -> MagicMock:
     """A backend whose adapter config is `config`; records each rewritten request.
 
@@ -141,7 +145,9 @@ def fake_backend(
                 "token": labels[0],
                 "label_logprobs": {
                     label: (-0.01 if label == labels[0] else -6.0)
-                    for label in labels[:10]
+                    for label in (
+                        labels if label_limit is None else labels[:label_limit]
+                    )
                 },
                 "min_returned_logprob": -20.0,
                 "labels": labels,

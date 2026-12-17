@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 
 # Third Party
 import yaml
@@ -21,6 +22,60 @@ from .constants import (
     YAML_OPTIONAL_FIELDS,
     YAML_REQUIRED_FIELDS,
 )
+
+TAG_TOKENS = (
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<think>",
+    "</think>",
+    "<think_on>",
+    "<think_off>",
+    "<schema>",
+    "</schema>",
+    "<tools>",
+    "</tools>",
+    "<documents>",
+    "</documents>",
+)
+"""The tag-style added tokens of the Granite Switch checkpoints. Mellea has no
+tokenizer here, so the list is fixed; a live test checks it against a
+checkpoint's added vocabulary."""
+
+SPECIAL_TOKEN = re.compile(
+    r"<\|[\w-]+\|>|" + "|".join(re.escape(token) for token in TAG_TOKENS)
+)
+"""Every added-token string of the checkpoints: the `<|name|>` family (roles,
+end of text, adapter control tokens, audio, fim) and the tag tokens above."""
+
+_TOKEN_BREAK = "\u2060"
+"""U+2060 WORD JOINER: invisible, and splits a special-token string so the
+tokenizer reads it as text rather than as the special token."""
+
+
+def escape_special_tokens(text: str, marker: str = "") -> str:
+    """Break every added-token string in caller text with a word joiner.
+
+    Args:
+        text: Caller-supplied text.
+        marker: The checkpoint spec's invocation marker, escaped the same way
+            (as Granite Switch's route does); empty for none.
+
+    Returns:
+        The text with each special-token string split after its first
+        character by a word joiner.
+
+    Raises:
+        ValueError: If `marker` is one character, which cannot be split.
+    """
+    text = SPECIAL_TOKEN.sub(lambda m: "<" + _TOKEN_BREAK + m.group(0)[1:], text)
+    if len(marker) == 1:
+        raise ValueError(f"invocation marker {marker!r} is too short to escape")
+    # Repeated until none is left: a self-overlapping marker survives one pass.
+    while marker and marker in text:
+        text = text.replace(marker, marker[0] + _TOKEN_BREAK + marker[1:])
+    return text
 
 
 def output_type(config: dict) -> str:
