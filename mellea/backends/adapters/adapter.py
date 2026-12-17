@@ -1870,6 +1870,7 @@ class AdapterMixin(Backend, abc.ABC):
                 )
                 only_prompt = allowed == {AdapterType.PROMPT.value}
                 discovery_error: Exception | None = None
+                repo_missing = False
                 if not only_prompt:
                     try:
                         discovered, skip_reasons = _discover_embedded_adapters(
@@ -1881,6 +1882,7 @@ class AdapterMixin(Backend, abc.ABC):
                         if not fallback_to_prompt or not _means_no_embedded_adapter(e):
                             raise
                         discovery_error = e
+                        repo_missing = not isinstance(e, _NoEmbeddedAdaptersError)
                         discovered, skip_reasons = [], {}
                     if skip_reasons:
                         self._adapter_skip_reasons = {
@@ -1916,11 +1918,11 @@ class AdapterMixin(Backend, abc.ABC):
                     ):
                         raise discovery_error
                     if discovery_error is not None:
-                        # An explicit `adapter_source` names a Switch model, so
-                        # falling back from it likely means it is misconfigured.
+                        # An explicit `adapter_source` names a Switch model, so not
+                        # finding its repo at all likely means it is misconfigured.
                         level = (
                             logging.WARNING
-                            if getattr(self, "_adapter_source", None)
+                            if repo_missing and getattr(self, "_adapter_source", None)
                             else logging.DEBUG
                         )
                         MelleaLogger.get_logger().log(

@@ -38,7 +38,10 @@ from mellea.backends.adapters._core import (
     Identity,
     PromptBinding,
 )
-from mellea.backends.adapters.adapter import _embedded_adapter_from_entry
+from mellea.backends.adapters.adapter import (
+    _embedded_adapter_from_entry,
+    _NoEmbeddedAdaptersError,
+)
 from mellea.backends.adapters.io_contracts import get_io_contract
 from mellea.backends.openai import OpenAIBackend
 from mellea.core import ModelOutputThunk, Requirement
@@ -2422,13 +2425,25 @@ def test_resolve_adapter_falls_back_to_prompt_when_model_is_not_switch(tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("adapter_source", "level"),
-    [(None, logging.DEBUG), ("/nonexistent/dir/typo", logging.WARNING)],
+    ("adapter_source", "error", "level"),
+    [
+        (None, FileNotFoundError("adapter_index.json was not found"), logging.DEBUG),
+        (
+            "/nonexistent/dir/typo",
+            FileNotFoundError("adapter_index.json was not found"),
+            logging.WARNING,
+        ),
+        (
+            "my-org/granite-switch",
+            _NoEmbeddedAdaptersError("my-org/granite-switch", "answerability", {}),
+            logging.DEBUG,
+        ),
+    ],
 )
 def test_discovery_fallback_warns_only_for_explicit_adapter_source(
-    tmp_path, caplog, adapter_source, level
+    tmp_path, caplog, adapter_source, error, level
 ):
-    """A fallback from an explicit `adapter_source` warns; from `model_id` it doesn't."""
+    """Only a missing repo named by an explicit `adapter_source` warns."""
     io_yaml = tmp_path / "io.yaml"
     io_yaml.write_text(yaml.safe_dump(_PROMPT_CONFIG))
     backend = OpenAIBackend(
@@ -2440,7 +2455,7 @@ def test_discovery_fallback_warns_only_for_explicit_adapter_source(
     with (
         patch(
             "mellea.backends.adapters.adapter._discover_embedded_adapters",
-            side_effect=FileNotFoundError("adapter_index.json was not found"),
+            side_effect=error,
         ),
         patch(
             "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
