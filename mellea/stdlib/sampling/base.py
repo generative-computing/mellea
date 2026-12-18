@@ -681,8 +681,23 @@ class RejectionSamplingStrategy(BaseSamplingStrategy):
         return past_actions[-1], old_ctx
 
 
+def _with_repair_string(
+    action: SampleActionType, repair_string: str
+) -> SampleActionType:
+    # Import locally because genstub imports session, which imports sampling.
+    from ..components.genstub import GenerativeStub
+
+    if isinstance(action, (Instruction, GenerativeStub)):
+        return action.copy_and_repair(repair_string=repair_string)
+    MelleaLogger.get_logger().warning(
+        "RepairTemplateStrategy cannot attach a repair string to %s; the retry prompt is unchanged.",
+        type(action).__name__,
+    )
+    return action
+
+
 class RepairTemplateStrategy(BaseSamplingStrategy):
-    """A sampling strategy that adds a repair string to the instruction object."""
+    """A sampling strategy that adds repair feedback to instructions and generative stubs."""
 
     @staticmethod
     def select_from_failure(
@@ -710,7 +725,7 @@ class RepairTemplateStrategy(BaseSamplingStrategy):
         past_results: Sequence[ComputedModelOutputThunk | None],
         past_val: list[list[tuple[Requirement, ValidationResult]]],
     ) -> tuple[SampleActionType, Context]:
-        """Adds a description of the requirements that failed to a copy of the original instruction.
+        """Adds failed requirements to a copy of the instruction or generative stub.
 
         Args:
             old_ctx: The context WITHOUT the last action + output.
@@ -723,27 +738,16 @@ class RepairTemplateStrategy(BaseSamplingStrategy):
             The next action component and context to be used for the next generation attempt.
         """
         pa = past_actions[-1]
-        if isinstance(pa, Instruction):
-            # Get failed requirements and their detailed validation reasons
-            failed_items = [
-                (req, val) for req, val in past_val[-1] if not val.as_bool()
-            ]
+        repair_lines = [
+            f"* {validation.reason or req.description}"
+            for req, validation in past_val[-1]
+            if not validation.as_bool()
+        ]
+        repair_string = "The following requirements failed before:\n" + "\n".join(
+            repair_lines
+        )
 
-            # Build repair feedback using ValidationResult.reason when available
-            repair_lines = []
-            for req, validation in failed_items:
-                if validation.reason:
-                    repair_lines.append(f"* {validation.reason}")
-                else:
-                    # Fallback to requirement description if no reason
-                    repair_lines.append(f"* {req.description}")
-
-            repair_string = "The following requirements failed before:\n" + "\n".join(
-                repair_lines
-            )
-
-            return pa.copy_and_repair(repair_string=repair_string), old_ctx
-        return pa, old_ctx
+        return _with_repair_string(pa, repair_string), old_ctx
 
     @staticmethod
     def stream_repair(
@@ -753,7 +757,7 @@ class RepairTemplateStrategy(BaseSamplingStrategy):
         past_results: Sequence[ComputedModelOutputThunk | None],
         past_stream_val: list[list[tuple[Requirement, PartialValidationResult]]],
     ) -> tuple[SampleActionType, Context]:
-        """Adds the mid-stream failure reasons to a copy of the original instruction.
+        """Adds mid-stream failure reasons to a copy of the instruction or generative stub.
 
         Streaming counterpart of `repair`, sourcing reasons from the failing
         chunk's `PartialValidationResult`s.
@@ -769,16 +773,14 @@ class RepairTemplateStrategy(BaseSamplingStrategy):
             The next action and context for the next generation attempt.
         """
         pa = past_actions[-1]
-        if isinstance(pa, Instruction):
-            repair_lines = [
-                f"* {pvr.reason}" if pvr.reason else f"* {req.description}"
-                for req, pvr in past_stream_val[-1]
-            ]
-            repair_string = "The following requirements failed before:\n" + "\n".join(
-                repair_lines
-            )
-            return pa.copy_and_repair(repair_string=repair_string), old_ctx
-        return pa, old_ctx
+        repair_lines = [
+            f"* {pvr.reason}" if pvr.reason else f"* {req.description}"
+            for req, pvr in past_stream_val[-1]
+        ]
+        repair_string = "The following requirements failed before:\n" + "\n".join(
+            repair_lines
+        )
+        return _with_repair_string(pa, repair_string), old_ctx
 
 
 def _require_chat_context(context: Context) -> None:

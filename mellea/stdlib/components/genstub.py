@@ -19,6 +19,7 @@ from typing import (
     Generic,
     Literal,
     ParamSpec,
+    Self,
     TypedDict,
     TypeVar,
     Union,
@@ -584,6 +585,7 @@ class GenerativeStub(Component[R], Generic[P, R]):
         functools.update_wrapper(self, func)
 
         self._response_model = create_response_format(self._function._func)
+        self._repair_string: str | None = None
         self._result_shape: str = _result_shape(self._response_model)
 
         # Set when calling the decorated func.
@@ -709,6 +711,19 @@ class GenerativeStub(Component[R], Generic[P, R]):
         cs.extend(self.requirements)
         return cs
 
+    def copy_and_repair(self, repair_string: str) -> Self:
+        """Copy this stub and attach feedback for the next attempt.
+
+        Args:
+            repair_string: Feedback describing failed requirements.
+
+        Returns:
+            A deep copy of the stub with the supplied feedback.
+        """
+        stub = deepcopy(self)
+        stub._repair_string = repair_string
+        return stub
+
     def format_for_llm(self) -> TemplateRepresentation:
         """Format this generative stub for the language model.
 
@@ -733,6 +748,7 @@ class GenerativeStub(Component[R], Generic[P, R]):
                     and not r.check_only
                 ],  # Same conditions on requirements as in instruction.
                 "result_shape": self._result_shape,
+                "repair": self._repair_string,
             },
             tools=None,
             template_order=["*", "GenerativeStub"],
