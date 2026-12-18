@@ -763,7 +763,9 @@ class LiteLLMBackend(FormatterBackend):
             actions (Sequence[Component[C] | CBlock]): Actions to generate completions for.
             ctx (Context): The current generation context.
             format (type[BaseModelSubclass] | None): Optional Pydantic model for
-                structured output; passed as `guided_json` in the request body.
+                structured output; sent as both `structured_outputs` and
+                `guided_json` in the request body. Servers that reject unknown
+                fields, such as the official OpenAI API, return an error.
             model_options (dict | None): Per-call model options.
             tool_calls (bool): Ignored; tool calling is not supported on this endpoint.
 
@@ -773,15 +775,6 @@ class LiteLLMBackend(FormatterBackend):
                 `usage` is the whole-batch token-usage dict or `None`.
         """
         await self.do_generate_walks(list(actions))
-        extra_body = {}
-        if format is not None:
-            MelleaLogger.get_logger().warning(
-                "The official OpenAI completion api does not accept response format / structured decoding; "
-                "it will be passed as an extra arg."
-            )
-
-            # Some versions (like vllm's version) of the OpenAI API support structured decoding for completions requests.
-            extra_body["guided_json"] = format.model_json_schema()  # type: ignore
         if tool_calls:
             MelleaLogger.get_logger().warning(
                 "The completion endpoint does not support tool calling."
@@ -805,6 +798,25 @@ class LiteLLMBackend(FormatterBackend):
         prompts = [self.formatter.print(action) for action in actions]
 
         user_api_base_raw = model_specific_options.pop("api_base", None)
+
+        # Same precedence as the chat path: construction default < schema < caller.
+        extra_body = ModelOption.merge_extra_body({}, self._default_extra_body)
+        if format is not None:
+            MelleaLogger.get_logger().warning(
+                "The official OpenAI completion api does not accept response format / structured decoding; "
+                "it will be passed as an extra arg."
+            )
+            # vLLM >= 0.11 reads `structured_outputs` and vLLM < 0.12 reads
+            # `guided_json`; every version ignores unknown fields, so send both.
+            schema = format.model_json_schema()  # type: ignore
+            extra_body["structured_outputs"] = {"json": schema}
+            extra_body["guided_json"] = schema
+
+        user_extra_body = model_specific_options.pop("extra_body", None)
+        if user_extra_body is not None:
+            extra_body = ModelOption.merge_extra_body(extra_body, user_extra_body)
+        if extra_body:
+            model_specific_options["extra_body"] = extra_body
 
         completion_response = await litellm.atext_completion(
             model=self._model_id,
