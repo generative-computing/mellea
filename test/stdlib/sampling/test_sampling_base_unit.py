@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from mellea import generative
 from mellea.core import (
     CBlock,
     ComputedModelOutputThunk,
@@ -20,6 +21,7 @@ from mellea.core import (
 )
 from mellea.stdlib import functional as mfuncs
 from mellea.stdlib.components import Instruction, Message
+from mellea.stdlib.components.genstub import GenerativeStub
 from mellea.stdlib.context import ChatContext, SimpleContext
 from mellea.stdlib.sampling import MultiTurnStrategy, RejectionSamplingStrategy
 from mellea.stdlib.sampling.base import (
@@ -27,6 +29,7 @@ from mellea.stdlib.sampling.base import (
     RepairTemplateStrategy,
     _SamplingResultSlice,
 )
+from mellea.stdlib.sampling.feedback import ModelFriendlyRepairStrategy
 
 # --- BaseSamplingStrategy.repair ---
 
@@ -71,7 +74,44 @@ def test_repair_uses_req_description_when_no_reason():
     assert "must be brief" in action._repair_string
 
 
-def test_repair_non_instruction_returns_same_action():
+@pytest.mark.parametrize(
+    "repair",
+    [
+        RepairTemplateStrategy.repair,
+        RepairTemplateStrategy.stream_repair,
+        ModelFriendlyRepairStrategy.repair,
+    ],
+)
+def test_repair_generative_stub_includes_failure_reason(repair):
+    @generative
+    def pick_number() -> int: ...
+
+    req = Requirement(description="Return 12345")
+    pick_number.requirements = [req]
+    reason = "n was not 12345 (REASON_MARKER)"
+    validation = (
+        _pvr(reason)
+        if repair is RepairTemplateStrategy.stream_repair
+        else _val(False, reason)
+    )
+    old_ctx = ChatContext()
+    action, ctx = repair(
+        old_ctx, ChatContext(), [pick_number], [None], [[(req, validation)]]
+    )
+
+    assert ctx is old_ctx
+    assert isinstance(action, GenerativeStub)
+    assert action is not pick_number
+    assert pick_number._repair_string is None
+    assert action._repair_string is not None
+    assert "The following requirements failed before:" in action._repair_string
+    assert "REASON_MARKER" in action._repair_string
+    if repair is ModelFriendlyRepairStrategy.repair:
+        assert f"Details: {reason}" in action._repair_string
+
+
+def test_repair_non_instruction_returns_same_action(caplog):
+    caplog.set_level("WARNING", logger="mellea")
     msg = Message("user", "hello")
     old_ctx = ChatContext()
 
@@ -83,6 +123,7 @@ def test_repair_non_instruction_returns_same_action():
         past_val=[[]],
     )
     assert action is msg
+    assert "Message" in caplog.text
     assert ctx is old_ctx
 
 
@@ -175,7 +216,8 @@ def test_stream_repair_template_uses_req_description_when_no_reason():
     assert "must be brief" in action._repair_string
 
 
-def test_stream_repair_template_non_instruction_returns_same_action():
+def test_stream_repair_template_non_instruction_returns_same_action(caplog):
+    caplog.set_level("WARNING", logger="mellea")
     msg = Message("user", "hello")
     old_ctx = ChatContext()
 
@@ -187,6 +229,7 @@ def test_stream_repair_template_non_instruction_returns_same_action():
         past_stream_val=[[]],
     )
     assert action is msg
+    assert "Message" in caplog.text
     assert ctx is old_ctx
 
 

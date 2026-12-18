@@ -684,6 +684,20 @@ def test_generative_stub_prompt_keeps_multiline_docstring_intact():
     )
 
 
+def test_generative_stub_prompt_includes_repair_after_requirements():
+    @generative
+    def extract_number(text: str) -> int: ...
+
+    extract_number.requirements = [reqify("Return 12345")]
+    original = _render(extract_number, text="12345")
+    assert "failed before" not in original
+
+    feedback = "The following requirements failed before:\n* n was not 12345 (REASON_MARKER)"
+    repaired = _render(extract_number.copy_and_repair(feedback), text="12345")
+    assert f"Requirements:\n- Return 12345\n\n{feedback}" in repaired
+    assert "imitate" not in repaired
+
+
 def test_generative_stub_prompt_lists_requirements():
     @generative
     def write_headline(article: str) -> str:

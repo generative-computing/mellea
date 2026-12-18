@@ -31,14 +31,13 @@ from ...core import (
     SampleActionType,
     ValidationResult,
 )
-from ..components import Instruction
 from ..requirements.python_tools import (
     ImportRestrictions,
     OutputSizeLimit,
     PythonCodeExtraction,
     PythonSyntaxValid,
 )
-from .base import RepairTemplateStrategy
+from .base import RepairTemplateStrategy, _with_repair_string
 
 logger = MelleaLogger.get_logger()
 
@@ -392,23 +391,17 @@ class ModelFriendlyRepairStrategy(RepairTemplateStrategy):
             Tuple of (repaired action component, original context).
         """
         pa = past_actions[-1]
-        if isinstance(pa, Instruction):
-            failed_items = [
-                (req, val) for req, val in past_val[-1] if not val.as_bool()
-            ]
+        failed_items = [(req, val) for req, val in past_val[-1] if not val.as_bool()]
 
-            repair_lines = []
-            for req, validation in failed_items:
-                formatted_reason = (
-                    ModelFriendlyFeedbackFormatter.format_requirement_reason(
-                        req, validation
-                    )
-                )
-                repair_lines.append(f"* {formatted_reason}")
-
-            repair_string = "The following requirements failed before:\n" + "\n".join(
-                repair_lines
+        repair_lines = []
+        for req, validation in failed_items:
+            formatted_reason = ModelFriendlyFeedbackFormatter.format_requirement_reason(
+                req, validation
             )
+            repair_lines.append(f"* {formatted_reason}")
 
-            return pa.copy_and_repair(repair_string=repair_string), old_ctx
-        return pa, old_ctx
+        repair_string = "The following requirements failed before:\n" + "\n".join(
+            repair_lines
+        )
+
+        return _with_repair_string(pa, repair_string), old_ctx
