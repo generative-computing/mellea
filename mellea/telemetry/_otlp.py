@@ -15,7 +15,7 @@ def otlp_protocol(signal: str) -> str:
     """Resolve the OTLP transport for one signal from the standard env vars.
 
     The signal-specific variable wins over `OTEL_EXPORTER_OTLP_PROTOCOL`. Values
-    are case-insensitive and empty values count as unset. An unsupported value
+    are stripped and case-insensitive, and empty values count as unset. An unsupported value
     (including the optional `http/json`) warns and is ignored, so the next
     variable or the `grpc` default applies.
 
@@ -29,7 +29,7 @@ def otlp_protocol(signal: str) -> str:
         f"OTEL_EXPORTER_OTLP_{signal.upper()}_PROTOCOL",
         "OTEL_EXPORTER_OTLP_PROTOCOL",
     ):
-        value = os.getenv(name, "").lower()
+        value = os.getenv(name, "").strip().lower()
         if not value:
             continue
         if value in _SUPPORTED_PROTOCOLS:

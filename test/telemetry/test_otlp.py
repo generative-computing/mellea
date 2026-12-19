@@ -69,6 +69,21 @@ def test_empty_signal_protocol_counts_as_unset(monkeypatch):
         assert otlp_protocol("traces") == "http/protobuf"
 
 
+def test_protocol_whitespace_is_stripped(monkeypatch):
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", " http/protobuf \n")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert otlp_protocol("traces") == "http/protobuf"
+
+
+def test_blank_signal_protocol_counts_as_unset(monkeypatch):
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "   ")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert otlp_protocol("traces") == "http/protobuf"
+
+
 def test_invalid_signal_protocol_warns_and_uses_general(monkeypatch):
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "udp")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
