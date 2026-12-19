@@ -2181,6 +2181,8 @@ async def acall_tools(result: ModelOutputThunk, backend: Backend) -> list[ToolMe
                 pre_payload.model_tool_call, ModelToolCall
             ):
                 tool = pre_payload.model_tool_call
+            name = tool.name
+            control_flow = is_internal_tool(name)
 
         # --- execute the tool ---
         t0 = time.monotonic()
