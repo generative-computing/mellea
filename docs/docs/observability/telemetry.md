@@ -25,6 +25,7 @@ All telemetry is configured via environment variables:
 | -------- | ----------- | ------- |
 | `OTEL_SERVICE_NAME` | Service name for all telemetry signals | `mellea` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint for all telemetry signals | none |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | OTLP transport for all signals: `grpc` or `http/protobuf`. `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` and `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` override it per signal | `grpc` |
 
 ### Tracing variables
 
@@ -75,6 +76,11 @@ exporters with an OTLP endpoint:
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
 export OTEL_SERVICE_NAME=my-mellea-app
 ```
+
+For a collector that only accepts OTLP over HTTP, set
+`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and use port 4318. Mellea appends
+`/v1/traces`, `/v1/metrics` or `/v1/logs` to `OTEL_EXPORTER_OTLP_ENDPOINT`;
+the signal specific endpoint variables are used as given.
 
 ## Checking telemetry status programmatically
 

@@ -26,6 +26,8 @@ OTLP Exporter (production observability):
 - MELLEA_METRICS_OTLP: Enable OTLP metrics exporter (default: false)
 - OTEL_EXPORTER_OTLP_ENDPOINT: OTLP endpoint for all signals (optional)
 - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: Metrics-specific endpoint (optional, overrides general)
+- OTEL_EXPORTER_OTLP_METRICS_PROTOCOL / OTEL_EXPORTER_OTLP_PROTOCOL: OTLP transport,
+  grpc or http/protobuf (default: grpc)
 - OTEL_METRIC_EXPORT_INTERVAL: Export interval in milliseconds (default: 60000)
 
 Prometheus Exporter:
@@ -113,6 +115,8 @@ except ImportError:
     _OTEL_AVAILABLE = False
     # Provide dummy types for type hints
     metrics = None  # type: ignore
+
+from mellea.telemetry._otlp import otlp_endpoint, otlp_protocol
 
 
 def _env_true(name: str) -> bool:
@@ -202,14 +206,18 @@ def _setup_meter_provider() -> Any:
 
     # Add OTLP exporter if explicitly enabled
     if _env_true("MELLEA_METRICS_OTLP"):
-        otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") or os.getenv(
-            "OTEL_EXPORTER_OTLP_ENDPOINT"
-        )
-        if otlp_endpoint:
+        protocol = otlp_protocol("metrics")
+        endpoint = otlp_endpoint("metrics", protocol)
+        if endpoint:
             try:
-                otlp_exporter = OTLPMetricExporter(  # type: ignore
-                    endpoint=otlp_endpoint
-                )
+                if protocol == "http/protobuf":
+                    from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
+                        OTLPMetricExporter as OTLPHTTPMetricExporter,
+                    )
+
+                    otlp_exporter = OTLPHTTPMetricExporter(endpoint=endpoint)
+                else:
+                    otlp_exporter = OTLPMetricExporter(endpoint=endpoint)  # type: ignore
                 readers.append(
                     PeriodicExportingMetricReader(  # type: ignore
                         otlp_exporter, export_interval_millis=export_interval_millis
