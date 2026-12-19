@@ -3,8 +3,8 @@
 
 """Unit tests for TOOL_PRE_INVOKE hooks that swap the model tool call.
 
-When a plugin replaces ``payload.model_tool_call``, the executed tool, the
-resulting ``ToolMessage`` and the post-invoke payload must describe the call
+When a plugin replaces `payload.model_tool_call`, the executed tool, the
+resulting `ToolMessage` and the post-invoke payload must describe the call
 that actually ran rather than the original one.
 """
 
