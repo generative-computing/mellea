@@ -1,10 +1,12 @@
 # Copyright IBM Corp. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for LiteLLMBackend.post_processing — normalized response shape.
+"""Unit tests for LiteLLMBackend — post_processing shape and ModelOption mapping.
 
 Verifies that the streaming path stores a top-level envelope in mot.raw.response
 (`{"choices": [...], "usage": ...}`) identical in shape to the non-streaming path.
+Also covers the ModelOption.STOP_SEQUENCES mapping round trip via
+_simplify_and_merge and _make_backend_specific_and_remove.
 No API calls are made.
 """
 
@@ -14,6 +16,7 @@ pytest.importorskip("litellm", reason="litellm not installed — install mellea[
 
 from litellm import Choices, Message, ModelResponse
 
+from mellea.backends import ModelOption
 from mellea.backends.litellm import LiteLLMBackend
 from mellea.core.base import CBlock, ModelOutputThunk
 
@@ -112,3 +115,17 @@ class TestPostProcessingStreamingShape:
         assert isinstance(response, dict)
         assert "choices" in response
         assert response["choices"][0]["message"]["content"] == "hello world"
+
+
+def test_litellm_stop_sequences_round_trip():
+    """Native `stop` -> sentinel -> `stop` round trip."""
+    backend = LiteLLMBackend(model_id="ollama_chat/granite3.3:8b")
+    stops = ["END"]
+
+    simplified = backend._simplify_and_merge({"stop": stops})
+    assert simplified[ModelOption.STOP_SEQUENCES] == stops
+
+    backend_specific = backend._make_backend_specific_and_remove(
+        {ModelOption.STOP_SEQUENCES: stops}
+    )
+    assert backend_specific["stop"] == stops

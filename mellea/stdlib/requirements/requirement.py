@@ -6,7 +6,7 @@
 from collections.abc import Callable
 from typing import Any, cast, overload
 
-from ...backends.adapters import AdapterType, get_io_contract
+from ...backends.adapters import get_io_contract
 from ...core import (
     CBlock,
     Context,
@@ -63,7 +63,7 @@ def requirement_check_to_bool(x: CBlock | ModelOutputThunk | str) -> bool:
 
 
 class ALoraRequirement(Requirement, Intrinsic):
-    """A requirement validated by an ALoRA adapter; never falls back to LLMaJ.
+    """A requirement validated by its registered adapter; never falls back to LLMaJ.
 
     If the adapter is unavailable or cannot activate, validation raises
     `ValueError` rather than degrading to LLMaJ. Use a plain `Requirement` to
@@ -77,33 +77,25 @@ class ALoraRequirement(Requirement, Intrinsic):
     treated as a pass nor raised as an unexpected exception; callers can inspect
     `result.error` to tell it apart from an ordinary "requirement not met".
 
+    Validation runs the adapter registered under `intrinsic_name`; to choose its
+    type, register it first with `backend.resolve_adapter(name, adapter_types=...)`.
+
     Args:
         description (str): Human-readable requirement description.
-        intrinsic_name (str | None): Name of the ALoRA intrinsic to use.
-            Defaults to `"requirement-check"`.
-        adapter_types (tuple[AdapterType, ...] | None): Adapter types to look
-            up for `intrinsic_name`. Required when `intrinsic_name` is a
-            custom, non-catalog adapter function (see `Intrinsic`). Optional
-            for a catalog name, which otherwise supplies its own — but an
-            explicit value here overrides the catalog's, it is not ignored.
+        intrinsic_name (str | None): Name of the adapter function to use.
+            Defaults to `"requirement-check"`. A name outside Mellea's
+            intrinsics catalog must be registered with the backend before use.
 
     Attributes:
-        use_aloras (bool): Always `True`; this class always attempts to use
-            ALoRA adapters for validation.
+        use_aloras (bool): Always `True`; this class always validates with an
+            adapter.
 
     Raises:
-        ValueError: If a custom `intrinsic_name` is given without
-            `adapter_types`, or, at validation time, if the adapter is
-            unavailable or cannot activate.
+        ValueError: At validation time, if the adapter is unavailable or
+            cannot activate.
     """
 
-    def __init__(
-        self,
-        description: str,
-        intrinsic_name: str | None = None,
-        *,
-        adapter_types: tuple[AdapterType, ...] | None = None,
-    ):
+    def __init__(self, description: str, intrinsic_name: str | None = None):
         """Initialize ALoraRequirement with a description and optional intrinsic adapter name."""
         # TODO: We may want to actually do the validation_fn here so that we can set the score.
         super().__init__(
@@ -119,7 +111,6 @@ class ALoraRequirement(Requirement, Intrinsic):
             self,
             intrinsic_name=intrinsic_name,
             intrinsic_kwargs={"requirement": f"{self.description}"},
-            adapter_types=adapter_types,
         )
 
 

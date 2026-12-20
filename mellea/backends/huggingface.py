@@ -67,6 +67,7 @@ from ..core import (
     GenerateType,
     MelleaLogger,
     ModelOutputThunk,
+    RenderedRequest,
     Requirement,
     Span,
     get_audio_from_component,
@@ -79,6 +80,7 @@ from ..formatters.granite.base.util import (
     _LLGUIDANCE_GRAMMAR_DEFAULTS,
     _GuidanceLogitsProcessor,
 )
+from ..formatters.granite.intrinsics.util import json_field as _json_field
 from ..helpers import (
     DEFAULT_CHUNK_TIMEOUT,
     message_to_openai_message,
@@ -108,8 +110,10 @@ from .adapters.adapter import (
     AdapterInput,
     _alora_invocation_sequence_present,
     _composed_adapter_key,
+    _dedupe_embedded_adapters,
     _discover_embedded_adapters,
     _fire_invocation_complete,
+    _obtain_prompt_io_yaml_config,
     validate_prompt_config,
 )
 from .adapters.catalog import AdapterType
@@ -287,13 +291,139 @@ _THINK_OPEN_TAG: str = "<think>"
 _THINK_CLOSE_TAG: str = "</think>"
 
 
-def _split_think_tags(text: str) -> tuple[str | None, str]:
+def _input_ids_tensor(input_ids: Any) -> torch.Tensor:
+    """Return the prompt token tensor from a tensor or tokenized mapping."""
+    return input_ids if isinstance(input_ids, torch.Tensor) else input_ids["input_ids"]
+
+
+def _prompt_opens_think(tokenizer: Any, input_ids: Any) -> bool:
+    """Return True if the prompt ends inside an unclosed `<think>` block.
+
+    Some chat templates (e.g. granite-4.2) open the thinking block in the prompt,
+    so the model's output never contains `<think>`. Used to detect truncated
+    reasoning when `</think>` is missing.
+    """
+    if input_ids is None:
+        return False
+    try:
+        # The helper's mapping lookup raising KeyError lands here: a mapping
+        # without the key takes the documented False fallback.
+        ids = _input_ids_tensor(input_ids)
+        # Decode the whole prompt (not a trailing window) to avoid guessing how
+        # many tokens the role header + `<think>` + optional newline occupy.
+        prompt = tokenizer.decode(ids[0], skip_special_tokens=False)
+    except Exception:
+        return False
+    return isinstance(prompt, str) and prompt.rstrip().endswith(_THINK_OPEN_TAG)
+
+
+def _native_parse_thinking(
+    tokenizer: Any, hf_output: Any, input_ids: Any
+) -> tuple[str, str] | None:
+    """Split thinking/answer using the tokenizer's `response_template` if present.
+
+    Returns (thinking, answer) on success, or None to fall back to string splitting
+    (no template, parse error, tool calls, or no thinking found).
+
+    Intentionally dormant for the models Mellea ships against today: no Granite
+    tokenizer currently declares a `response_template`, so this returns None and
+    `_split_think_tags` does the work. It exists so that any future model exposing
+    the upstream schema-driven parser is handled natively without a code change.
+    Because no live model exercises it yet, its coverage is unit tests over fake
+    tokenizers only; add a real-model integration test once such a model exists.
+    """
+    if getattr(tokenizer, "response_template", None) is None:
+        return None
+    if input_ids is None or not isinstance(hf_output, GenerateDecoderOnlyOutput):
+        return None
+    try:
+        # The helper's mapping lookup raising KeyError lands here: fall back
+        # to string splitting.
+        prompt_ids = _input_ids_tensor(input_ids)
+        parsed = tokenizer.parse_response(
+            hf_output.sequences[0, prompt_ids.shape[1] :], prefix=prompt_ids[0]
+        )
+    except Exception as e:
+        MelleaLogger.get_logger().warning(
+            "Native response parsing failed (%s: %s); using string splitting.",
+            type(e).__name__,
+            e,
+        )
+        return None
+    if not isinstance(parsed, dict) or parsed.get("tool_calls"):
+        return None
+    thinking = parsed.get("thinking") or parsed.get("reasoning_content")
+    if not thinking:
+        return None
+    return str(thinking), str(parsed.get("content") or "")
+
+
+def _resolve_generation_caps(
+    model_options: dict | None, model: Any
+) -> tuple[int | None, int | None]:
+    """Resolve the (max_new_tokens, max_length) caps generation ran against.
+
+    Mirrors transformers' `generate` config merge: a per-call `MAX_NEW_TOKENS`
+    option or raw `max_length` kwarg first, then a per-call
+    `generation_config=` kwarg, then the model's persistent config.
+    `max_new_tokens` from any source discards `max_length` from every source;
+    `max_length` counts the prompt, so compare it against total sequence
+    length. When nothing is set anywhere, transformers' built-in default cap
+    applies (read from the library — its `max_length` default counts new
+    tokens, since `generate` adds the prompt), so a cap is always resolved.
+    """
+    options = model_options or {}
+    max_new_tokens = options.get(ModelOption.MAX_NEW_TOKENS)
+    max_length = options.get("max_length")
+    if max_new_tokens is None or max_length is None:
+        gen_config = options.get("generation_config")
+        if gen_config is None:
+            gen_config = getattr(model, "generation_config", None)
+        if gen_config is not None:
+            if max_new_tokens is None:
+                max_new_tokens = getattr(gen_config, "max_new_tokens", None)
+            if max_length is None:
+                max_length = getattr(gen_config, "max_length", None)
+    if max_new_tokens is None and max_length is None:
+        # transformers applies a model-agnostic default when nothing is set
+        # anywhere (`has_default_max_length` in generate); read it from the
+        # library rather than hardcoding it, and fall back to no cap (safe
+        # under-split) if the private accessor ever disappears.
+        defaults = getattr(GenerationConfig, "_get_default_generation_params", None)
+        if callable(defaults):
+            default_cap = defaults().get("max_length")
+            if default_cap is not None:
+                max_new_tokens = default_cap
+    if max_new_tokens is not None:
+        max_length = None
+    return max_new_tokens, max_length
+
+
+def _split_think_tags(
+    text: str,
+    *,
+    prompt_opens_think: Callable[[], bool] | None = None,
+    truncated: bool = False,
+) -> tuple[str | None, str]:
     r"""Split raw HF output into (thinking, answer) on the closing </think> tag.
 
-    A string-level fallback for `transformers.PreTrainedTokenizerBase.parse_response()`
-    (schema-driven, token-decode-then-parse), used because no tokenizer available to
-    this backend today declares a `response_schema`. Even that upstream mechanism is
-    text-level, not token-level.
+    Fallback for `_native_parse_thinking` when no `response_template` exists.
+    When no `</think>` is found, the output is treated as truncated reasoning
+    (the whole text becomes `thinking` and the answer is `""`) only if two
+    independent signals both hold: the model was inside an open `<think>`
+    block (reported by `prompt_opens_think`, or the output itself opens
+    with `<think>`) AND generation was genuinely cut off before EOS
+    (`truncated`). The prompt signal alone is not enough — a prompt set
+    up for thinking does not mean the model reasoned; it may have
+    answered directly. `truncated` is the evidence that something was
+    cut off. A truncated generation can therefore yield an empty
+    `mot.value`, which callers must tolerate — an empty answer is the
+    correct reading of reasoning that never reached its close tag.
+
+    `prompt_opens_think` is a zero-argument callable returning whether the
+    prompt ended inside an unclosed `<think>` block, evaluated only when the
+    close tag is absent, `truncated` is set, and the output does not
+    itself open with the tag; `None` (the default) skips the check.
 
     A token-position check against the raw generated sequence (scanning for
     Granite's `</think>` token id rather than re-scanning decoded text) would be
@@ -305,13 +435,13 @@ def _split_think_tags(text: str) -> tuple[str | None, str]:
     identically. Not adopted here because HF's streaming path
     (`TextIteratorStreamer`) only exposes decoded text, not token ids, so a
     token check could not apply uniformly to both the streaming and
-    non-streaming paths — see #1604 for a scoped follow-up.
+    non-streaming paths — streaming thinking-tag parsing is tracked in #1799.
 
     Splits on </think> alone (not a <think>...</think> pair) because some chat
     templates (e.g. granite-4.2 with enable_thinking) bake the opening tag into
     the prompt, so it never appears in the model's own output. A fixed pattern
-    match for Granite's convention, not a general reasoning-parser; other
-    delimiters pass through unchanged. See #1604 for generalizing this.
+    match for Granite's `</think>` convention; models with a `response_template`
+    use `_native_parse_thinking` instead — this fallback handles those without.
 
     Deliberately strips leading/trailing whitespace from both `thinking` and
     `answer`: the whitespace immediately around the tags is delimiter framing,
@@ -323,6 +453,11 @@ def _split_think_tags(text: str) -> tuple[str | None, str]:
     generated text, never a replayed history turn.
     """
     if _THINK_CLOSE_TAG not in text:
+        if truncated and (
+            text.lstrip().startswith(_THINK_OPEN_TAG)
+            or (prompt_opens_think is not None and prompt_opens_think())
+        ):
+            return text.strip().removeprefix(_THINK_OPEN_TAG).strip(), ""
         return None, text
     reasoning, _, answer = text.partition(_THINK_CLOSE_TAG)
     return (reasoning.strip().removeprefix(_THINK_OPEN_TAG).strip(), answer.strip())
@@ -602,6 +737,162 @@ def _check_alora_activation(
     )
 
 
+@dataclasses.dataclass
+class _HFIntrinsicRender:
+    """An intrinsic call rendered: the request, and what generating it needs."""
+
+    request: RenderedRequest
+    rewritten: Any  # granite_formatters.ChatCompletion
+    conversation: list[dict]
+    tools: dict[str, AbstractMelleaTool]
+
+
+def _render_intrinsic(
+    backend: LocalHFBackend,
+    action: Intrinsic,
+    ctx: Context,
+    *,
+    adapter_name: str,
+    intrinsic_config: dict,
+    model_options: dict[str, Any],
+    tool_calls: bool,
+) -> _HFIntrinsicRender:
+    """Render an intrinsic call: the conversation, rewritten, and its tools.
+
+    Shared by `render_request` and `_generate_from_intrinsic`, so what is
+    recorded is what is passed to the chat template. Taken after the
+    intrinsic's rewriter.
+    """
+    # Collect tools if tool_calls is enabled.
+    tools: dict[str, AbstractMelleaTool] = dict()
+    if tool_calls:
+        add_tools_from_model_options(tools, model_options)
+        add_tools_from_context_actions(tools, ctx.actions_for_available_tools())
+        MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
+
+    linearized_ctx = ctx.view_for_generation()
+    assert linearized_ctx is not None, (
+        "If ctx.is_chat_context, then the context should be linearizable."
+    )
+    ctx_as_message_list: list[Message] = backend.formatter.to_chat_messages(
+        linearized_ctx
+    )
+
+    # NOTE: Explicitly do not add the action to the context here. Intrinsics modify the context
+    #       through their rewriters.
+
+    # Extract system prompt and prepend to conversation.
+    system_prompt = model_options.get(ModelOption.SYSTEM_PROMPT, "")
+    conversation: list[dict] = []
+    if system_prompt != "":
+        conversation.append({"role": "system", "content": system_prompt})
+    # Intrinsic/adapter calls are single-shot evaluations over a rewritten
+    # conversation, not multi-turn generation, so reasoning is never replayed
+    # here (no `replay_reasoning=`). The HF chat path serializes via
+    # `to_chat`/`apply_chat_template`, not this helper.
+    conversation.extend(
+        [
+            message_to_openai_message(m, provider=backend._provider)
+            for m in ctx_as_message_list
+        ]
+    )
+
+    docs = messages_to_docs(ctx_as_message_list)
+
+    rewriter = granite_formatters.IntrinsicsRewriter(
+        config_dict=intrinsic_config, model_name=adapter_name
+    )
+
+    json_tools = convert_tools_to_json(tools)
+    # An adapter function's io.yaml may declare the tools it was trained
+    # with; a call that passes none is rendered with those.
+    if not json_tools and intrinsic_config.get("tools"):
+        json_tools = [dict(t) for t in intrinsic_config["tools"]]
+    # The pydantic models used by the intrinsic rewriter are stricter than the actual OpenAI SDK.
+    # Extract the "function" fields from each json tool which contains `{"name":..., "description":..., "parameters":...}`.
+    formatted_tools = [tool["function"] for tool in json_tools]
+    # Convert our conversation into a proper chat completions dict.
+    # [{role: user, content: Hello}, {...}] -> {messages: [{role:user,...}, ...], model:..., ...}
+    request_json: dict = {
+        "messages": conversation,
+        "extra_body": {"documents": docs},
+        "tools": formatted_tools if len(formatted_tools) > 0 else None,
+    }
+
+    rewritten = rewriter.transform(request_json, **action.intrinsic_kwargs)
+
+    # Extract temperature and apply it to the rewritten request so that
+    # chat_completion_request_to_transformers_inputs handles the
+    # do_sample/temperature logic correctly.
+    temperature = model_options.get(ModelOption.TEMPERATURE, None)
+    if temperature is not None:
+        rewritten = rewritten.model_copy(update={"temperature": temperature})
+
+    # The messages passed to the chat template (`rewritten.model_dump()`, as
+    # `_generate_from_intrinsic` passes them), their unset (None) fields dropped.
+    messages_dicts = [
+        {k: v for k, v in m.items() if v is not None}
+        for m in rewritten.model_dump()["messages"]
+    ]
+    labels = intrinsics.input._first_token_labels(
+        intrinsic_config.get("transformations")
+    )
+    constraint: dict[str, Any] | None = None
+    if labels is not None:
+        constraint = {"labels": list(labels)}
+    elif intrinsic_config.get("response_format") is not None:
+        constraint = {"json_schema": _json_field(intrinsic_config["response_format"])}
+    request = RenderedRequest(
+        messages=messages_dicts,
+        tools=json_tools or None,
+        constraint=constraint,
+        adapter=adapter_name,
+    )
+    return _HFIntrinsicRender(request, rewritten, conversation, tools)
+
+
+def _render_chat(
+    backend: LocalHFBackend,
+    action: Span,
+    ctx: Context,
+    *,
+    _format: type[BaseModelSubclass] | None,
+    model_options: dict[str, Any],
+    tool_calls: bool,
+) -> tuple[RenderedRequest, list[dict], dict[str, AbstractMelleaTool]]:
+    """Render a chat call: the messages and tools passed to the chat template.
+
+    Shared by `render_request` and `_generate_from_context_standard`.
+    """
+    system_prompt = model_options.get(ModelOption.SYSTEM_PROMPT, None)
+    ctx_as_chat = to_chat(action, ctx, backend.formatter, system_prompt)
+
+    # Append tool call information if applicable.
+    tools: dict[str, AbstractMelleaTool] = dict()
+    if tool_calls:
+        if _format:
+            MelleaLogger.get_logger().warning(
+                f"Tool calling typically uses constrained generation, but you have specified a `format` in your generate call. NB: tool calling is superseded by format; we will NOT call tools for your request: {action}"
+            )
+        else:
+            add_tools_from_model_options(tools, model_options)
+            add_tools_from_context_actions(tools, ctx.actions_for_available_tools())
+
+            # Add the tools from the action for this generation last so that
+            # they overwrite conflicting names.
+            add_tools_from_context_actions(tools, [action])
+        MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
+    json_tools = convert_tools_to_json(tools)
+    request = RenderedRequest(
+        messages=ctx_as_chat,
+        tools=json_tools or None,
+        constraint=None
+        if _format is None
+        else {"json_schema": _format.model_json_schema()},
+    )
+    return request, ctx_as_chat, tools
+
+
 class LocalHFBackend(FormatterBackend, AdapterMixin):
     """The LocalHFBackend uses Hugging Face's transformers library for inference, and uses a Formatter to convert `Component`s into prompts. This backend also supports [aLoRA adapters](https://arxiv.org/pdf/2504.12397).
 
@@ -621,8 +912,9 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             `SimpleLRUCache(0, on_evict=_cleanup_kv_cache)`.
         custom_config (TransformersTorchConfig | None): Override for
             tokenizer/model/device; if provided, `model_id` is not used for loading.
-        default_to_constraint_checking_alora (bool): If `False`, aLoRA constraint
-            checking is deactivated; mainly for benchmarking and debugging.
+        default_to_constraint_checking_alora (bool): If `False`, deactivates
+            automatic rerouting of a plain `Requirement` to the
+            `requirement-check` adapter; mainly for benchmarking and debugging.
         load_embedded_adapters (bool): If `True`, register adapter functions
             embedded in the Granite Switch checkpoint named by `adapter_source`
             (or `model_id` when `adapter_source` is not set). Requires the
@@ -889,20 +1181,19 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                # Check if a requirement-check (or AloraRequirement specified) adapter
-                # exists. An explicit adapter_types override (Epic #929, issue
-                # #1144) is honoured here — e.g. a custom, LoRA-only adapter
-                # would never be found by the ("alora",)-only default search,
-                # silently falling back to regular generation regardless of
-                # what the caller asked for.
-                explicit_types = getattr(alora_action, "_adapter_types", None)
-                search_types = (
-                    tuple(t.value for t in explicit_types)
-                    if explicit_types
-                    else ("alora",)
+                if issubclass(type(action), LLMaJRequirement):
+                    reroute_to_alora = False
+
+                # An explicit ALoraRequirement runs whatever is registered under its
+                # name; the automatic reroute runs only an aLoRA or a prompt.
+                alora_req_adapter = (
+                    self._find_requirement_adapter(
+                        adapter_name, explicit=isinstance(action, ALoraRequirement)
+                    )
+                    if reroute_to_alora
+                    else None
                 )
-                alora_req_adapter = self._find_adapter(adapter_name, search_types)
-                if alora_req_adapter is None:
+                if alora_req_adapter is None and reroute_to_alora:
                     if isinstance(action, ALoraRequirement):
                         raise ValueError(
                             f"cannot validate an ALoraRequirement: backend {self} has "
@@ -911,14 +1202,11 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                         )
                     reroute_to_alora = False
 
-                if issubclass(type(action), LLMaJRequirement):
-                    reroute_to_alora = False
-
                 # The requirement-check adapter judges the last assistant turn of the
                 # conversation it is given, and this path never renders the requirement
                 # template -- so unlike LLM-as-a-judge it has no inlined copy of the output
                 # to fall back on. A context that renders nothing leaves it nothing to judge.
-                adapter_view = ctx.view_for_generation()
+                adapter_view = ctx.view_for_generation() if reroute_to_alora else None
                 if reroute_to_alora and not adapter_view:
                     # `None` means the history is non-linear and cannot be rendered at all;
                     # `[]` means it renders, but to nothing. Neither gives the adapter an
@@ -1229,41 +1517,85 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             )
         return loaded
 
-    def _obtain_prompt_io_yaml_config(self, binding: PromptBinding) -> dict:
-        """Download and parse a prompt `binding`'s io.yaml.
+    def render_request(
+        self,
+        action: Component[C] | CBlock | ModelOutputThunk,
+        ctx: Context,
+        *,
+        format: type[BaseModelSubclass] | None = None,
+        model_options: dict | None = None,
+        tool_calls: bool = False,
+    ) -> RenderedRequest:
+        """The request `generate_from_context` would pass to the chat template, without generating.
 
-        The weightless counterpart to `_obtain_local_file_io_yaml_config`: a prompt
-        binding has no weights, so this fetch is the only I/O its registration does.
-        It reads from the binding's resolved model slot (`binding.target_model_name`,
-        a base model name or the literal `"any"`) under the `prompt` subdir. Only
-        used when a composed `Adapter` wrapping a `PromptBinding` is added without
-        `config=`; `resolve_adapter` passes the already-parsed config via `config=`
-        and this is never reached.
+        The same rendering the generate path uses: for an `Intrinsic`, taken
+        after its rewriter. An `Intrinsic` with no adapter registered under its
+        name renders with the `io_config` it declares (an adapter function not
+        yet trained). The KV-cache path (`use_caches`) is not covered.
 
         Args:
-            binding: The `PromptBinding` to load `io.yaml` for.
+            action: The component to generate from, passed separately from `ctx`.
+            ctx: The rest of the context, excluding `action` (a chat context).
+            format: A response format for structured outputs (chat path only).
+            model_options: Per-call model options.
+            tool_calls: Whether the call exposes tools to the model.
 
         Returns:
-            dict: The parsed `io.yaml` mapping.
+            The request: its messages, the tools in OpenAI form, and its
+            constraint.
 
         Raises:
-            ValueError: `io.yaml` did not parse to a mapping.
+            NotImplementedError: For a non-chat context, or for a `Requirement`
+                action (whose rerouting to a requirement adapter is the
+                generate path's decision).
+            ValueError: For an `Intrinsic` with no adapter registered and no
+                `io_config`, or a context with images or audio.
+            TypeError: If the registered adapter is not a composed `Adapter`.
         """
-        io_yaml_path = intrinsics.obtain_io_yaml(
-            binding.name,
-            binding.target_model_name,
-            binding.repo_id,
-            revision=binding.resolved_revision(),
-            adapter_type="prompt",
-        )
-        with open(io_yaml_path, encoding="utf-8") as f:
-            loaded = yaml.safe_load(f)
-        if not isinstance(loaded, dict):
-            raise ValueError(
-                f"io.yaml for prompt adapter {binding.name!r} at {io_yaml_path} "
-                f"did not parse to a mapping (got {type(loaded).__name__})."
+        if not ctx.is_chat_context:
+            raise NotImplementedError("render_request needs a chat context.")
+        if isinstance(action, Requirement):
+            raise NotImplementedError(
+                "render_request does not render a Requirement: rerouting it to "
+                "a requirement adapter is decided when generating."
             )
-        return loaded
+        model_opts = self._simplify_and_merge(model_options)
+        if isinstance(action, Intrinsic):
+            _check_no_multimodal_blocks(None, ctx)
+            adapter = self._find_adapter(action.intrinsic_name)
+            if adapter is None:
+                if action.io_config is None:
+                    raise ValueError(
+                        f"backend ({self}) has no adapter for processing intrinsic: "
+                        f"{action.intrinsic_name}, and the call declares no "
+                        "io_config to render it with"
+                    )
+                adapter_name, config = action.intrinsic_name, action.io_config
+            else:
+                if not isinstance(adapter, _AdapterCore):
+                    raise TypeError(
+                        "LocalHFBackend only supports a composed Adapter, got: "
+                        f"{type(adapter).__name__}"
+                    )
+                adapter_name, config = self._intrinsic_adapter_name_and_config(adapter)
+            return _render_intrinsic(
+                self,
+                action,
+                ctx,
+                adapter_name=adapter_name,
+                intrinsic_config=config,
+                model_options=model_opts,
+                tool_calls=tool_calls,
+            ).request
+        _check_no_multimodal_blocks(action, ctx)
+        return _render_chat(
+            self,
+            action,
+            ctx,
+            _format=format,
+            model_options=model_opts,
+            tool_calls=tool_calls,
+        )[0]
 
     async def _generate_from_intrinsic(
         self,
@@ -1317,55 +1649,18 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         if seed is not None:
             set_seed(seed)
 
-        # Collect tools if tool_calls is enabled.
-        tools: dict[str, AbstractMelleaTool] = dict()
-        if tool_calls:
-            add_tools_from_model_options(tools, model_options)
-            add_tools_from_context_actions(tools, ctx.actions_for_available_tools())
-            MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
-
         # Intrinsics don't support streaming because of their post-processing step.
         if model_options.get(ModelOption.STREAM, False):
             raise NotImplementedError(
                 "Intrinsics do not support streaming due to structured output parsing."
             )
 
-        linearized_ctx = ctx.view_for_generation()
-        assert linearized_ctx is not None, (
-            "If ctx.is_chat_context, then the context should be linearizable."
-        )
-        ctx_as_message_list: list[Message] = self.formatter.to_chat_messages(
-            linearized_ctx
-        )
-
-        # NOTE: Explicitly do not add the action to the context here. Intrinsics modify the context
-        #       through their rewriters.
-
-        # Extract system prompt and prepend to conversation.
-        system_prompt = model_options.get(ModelOption.SYSTEM_PROMPT, "")
-        conversation: list[dict] = []
-        if system_prompt != "":
-            conversation.append({"role": "system", "content": system_prompt})
-        # Intrinsic/adapter calls are single-shot evaluations over a rewritten
-        # conversation, not multi-turn generation, so reasoning is never replayed
-        # here (no `replay_reasoning=`). The HF chat path serializes via
-        # `to_chat`/`apply_chat_template`, not this helper.
-        conversation.extend(
-            [
-                message_to_openai_message(m, provider=self._provider)
-                for m in ctx_as_message_list
-            ]
-        )
-
-        docs = messages_to_docs(ctx_as_message_list)
-
-        # resolve_adapter registers exactly one winner per capability, so match by
-        # name only: pass None (not action.adapter_types, which is never None) so a
-        # weightless PromptBinding winner isn't filtered out by adapter type.
-        adapter = self._find_adapter(action.intrinsic_name, None)
+        adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
-                f"backend ({self}) has no adapter for processing intrinsic: {action.intrinsic_name}"
+                f"backend ({self}) has no adapter for processing intrinsic: "
+                f"{action.intrinsic_name}{hint}"
             )
 
         # TODO: Code below this point is mostly specific to RagIntrinsics
@@ -1380,32 +1675,25 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             adapter
         )
 
-        rewriter = granite_formatters.IntrinsicsRewriter(
-            config_dict=intrinsic_config, model_name=adapter_name
-        )
         result_processor = granite_formatters.IntrinsicsResultProcessor(
             config_dict=intrinsic_config
         )
 
-        # The pydantic models used by the intrinsic rewriter are stricter than the actual OpenAI SDK.
-        # Extract the "function" fields from each json tool which contains `{"name":..., "description":..., "parameters":...}`.
-        formatted_tools = [tool["function"] for tool in convert_tools_to_json(tools)]
-        # Convert our conversation into a proper chat completions dict.
-        # [{role: user, content: Hello}, {...}] -> {messages: [{role:user,...}, ...], model:..., ...}
-        request_json: dict = {
-            "messages": conversation,
-            "extra_body": {"documents": docs},
-            "tools": formatted_tools if len(formatted_tools) > 0 else None,
-        }
-
-        rewritten = rewriter.transform(request_json, **action.intrinsic_kwargs)
-
-        # Extract temperature and apply it to the rewritten request so that
-        # chat_completion_request_to_transformers_inputs handles the
-        # do_sample/temperature logic correctly.
+        render = _render_intrinsic(
+            self,
+            action,
+            ctx,
+            adapter_name=adapter_name,
+            intrinsic_config=intrinsic_config,
+            model_options=model_options,
+            tool_calls=tool_calls,
+        )
+        rewritten, conversation, tools = (
+            render.rewritten,
+            render.conversation,
+            render.tools,
+        )
         temperature = model_options.get(ModelOption.TEMPERATURE, None)
-        if temperature is not None:
-            rewritten = rewritten.model_copy(update={"temperature": temperature})
 
         # TODO: Handle caching here. granite_formatters doesn't tell us what changed,
         #       so we will have to invalidate the cache on our side. This requires
@@ -1686,9 +1974,12 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                             )
 
                 # processing expects a str or a GenerateDecoderOnlyOutput. Extract the str.
-                return await self.processing(
-                    mot, res.choices[0].message.content, input_ids=input_ids
-                )
+                content = res.choices[0].message.content
+                if content is None:
+                    raise ValueError(
+                        "Intrinsic result has no content after post-processing."
+                    )
+                return await self.processing(mot, content, input_ids=input_ids)
             except json.JSONDecodeError as e:
                 error = e
                 raise ValueError(
@@ -2092,26 +2383,14 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         # Otherwise, we will linearize the context and treat it as a raw input.
         if ctx.is_chat_context:
             _check_no_multimodal_blocks(action, ctx)
-            system_prompt = model_options.get(ModelOption.SYSTEM_PROMPT, None)
-            ctx_as_chat = to_chat(action, ctx, self.formatter, system_prompt)
-
-            # Append tool call information if applicable.
-            tools: dict[str, AbstractMelleaTool] = dict()
-            if tool_calls:
-                if _format:
-                    MelleaLogger.get_logger().warning(
-                        f"Tool calling typically uses constrained generation, but you have specified a `format` in your generate call. NB: tool calling is superseded by format; we will NOT call tools for your request: {action}"
-                    )
-                else:
-                    add_tools_from_model_options(tools, model_options)
-                    add_tools_from_context_actions(
-                        tools, ctx.actions_for_available_tools()
-                    )
-
-                    # Add the tools from the action for this generation last so that
-                    # they overwrite conflicting names.
-                    add_tools_from_context_actions(tools, [action])
-                MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
+            _, ctx_as_chat, tools = _render_chat(
+                self,
+                action,
+                ctx,
+                _format=_format,
+                model_options=model_options,
+                tool_calls=tool_calls,
+            )
 
             seed = model_options.get(ModelOption.SEED, None)
             if seed is not None:
@@ -2284,9 +2563,7 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             input_ids: The prompt token IDs used for decoding; required to slice off
                 the prompt portion from the generated sequences.
         """
-        input_ids_tensor = (
-            input_ids if isinstance(input_ids, torch.Tensor) else input_ids["input_ids"]
-        )
+        input_ids_tensor = _input_ids_tensor(input_ids)
 
         if mot._underlying_value is None:
             mot._underlying_value = ""
@@ -2410,11 +2687,7 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                 kv_cache=kv_cache,
                 merged_token_ids=output_complete,
                 merged_attention=torch.ones_like(output_complete).to(self._device),
-                q_end=(
-                    input_ids
-                    if isinstance(input_ids, torch.Tensor)
-                    else input_ids["input_ids"]
-                ).shape[1],
+                q_end=_input_ids_tensor(input_ids).shape[1],
                 scores=hf_output.scores,
             )
 
@@ -2439,6 +2712,68 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         # repoint this at `mot.value` after the split runs.
         raw_value = mot.value
 
+        assert mot._call.action is not None, (
+            "ModelOutputThunks should have their action assigned during generation"
+        )
+        assert mot._call.model_options is not None, (
+            "ModelOutputThunks should have their model_opts assigned during generation"
+        )
+
+        # Derive token counts from the output sequences (HF models have no usage object).
+        n_prompt, n_completion = None, None
+        if isinstance(hf_output, GenerateDecoderOnlyOutput):
+            try:
+                if input_ids is not None and hf_output.sequences is not None:
+                    n_prompt = _input_ids_tensor(input_ids).shape[1]
+                    n_completion = hf_output.sequences[0].shape[0] - n_prompt
+            except Exception:
+                pass
+
+        if n_prompt is not None and n_completion is not None:
+            mot.generation.usage = {
+                "prompt_tokens": n_prompt,
+                "completion_tokens": n_completion,
+                "total_tokens": n_prompt + n_completion,
+            }
+
+        # Derive finish reason: "stop" if last token is EOS or the output ends
+        # with a configured stop string, "length" if we hit the generation cap
+        # (resolved via `_resolve_generation_caps`). HF has no provider
+        # response object; this is synthesised from local state.
+        if (
+            isinstance(hf_output, GenerateDecoderOnlyOutput)
+            and hf_output.sequences is not None
+        ):
+            try:
+                # Chat path is single-action; sequences[0] is the only sequence.
+                last_token = hf_output.sequences[0][-1].item()
+                eos = self._tokenizer.eos_token_id
+                eos_set = set(eos) if isinstance(eos, list) else {eos}
+                max_new_tokens, max_length = _resolve_generation_caps(
+                    mot._call.model_options, getattr(self, "_model", None)
+                )
+                stop_strings = (
+                    mot._call.model_options.get(ModelOption.STOP_SEQUENCES) or []
+                )
+                ends_with_stop_string = isinstance(raw_value, str) and any(
+                    raw_value.endswith(s) for s in stop_strings
+                )
+                if last_token in eos_set or ends_with_stop_string:
+                    mot.generation.finish_reasons = ["stop"]
+                elif n_completion is not None and (
+                    (max_new_tokens is not None and n_completion >= max_new_tokens)
+                    or (
+                        max_length is not None
+                        and n_prompt is not None
+                        and n_prompt + n_completion >= max_length
+                    )
+                ):
+                    mot.generation.finish_reasons = ["length"]
+            except (IndexError, AttributeError, TypeError) as e:
+                MelleaLogger.get_logger().debug(
+                    f"Could not derive finish_reasons from HF output: {e}"
+                )
+
         # Gate on the template exposing a thinking var (some models think by default, so
         # declaring the var isn't itself proof thinking is on) AND the resolved per-call
         # value not being explicitly False (an answer that merely mentions "</think>" on a
@@ -2450,21 +2785,29 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         # `ModelOption.THINKING` from when building the generation-time template kwargs, so
         # this mirrors what the model was actually asked to do on this call.
         # Skip for streaming: astream() assumes mot.value only grows, and shrinking it here
-        # would corrupt the final delta (see #1604 for proper incremental splitting later).
+        # would corrupt the final delta — incremental splitting for streaming is tracked in #1799.
+        # Also skip when structured output is active: llguidance constrains generation to
+        # valid JSON, so no <think> tags can appear and the split is both unnecessary and
+        # dangerous.
         #
-        # Known limitation, deliberately not addressed here: this gate can under-split
-        # for a model that ignores an explicit ModelOption.THINKING=False, or that always
-        # emits <think> blocks without declaring any of _CHAT_TEMPLATE_THINKING_VARS in its
-        # template. The resulting raw tags leak into mot.value and get replayed as ordinary
-        # `content` on the next turn — visible in the answer, and still read by requirement
-        # checks/judges, but not silently dropped anywhere. The alternative — splitting
-        # unconditionally — trades this for a worse failure: an over-split misfiles real
-        # answer text into mot.thinking, which gets attached as `reasoning_content` at
-        # replay time and is silently dropped from every subsequent prompt once a newer
-        # user turn exists, per Granite's own recency-based truncation (see the NOTE in
-        # mellea/backends/utils.py). Under-split stays diagnosable; over-split is invisible
-        # once replayed. Kept on the more conservative side deliberately; see #1604 for
-        # detecting always-thinking models without a declared var.
+        # Without a thinking var, split only when a `<think>` block is open: at the end of
+        # the prompt (e.g. DeepSeek-R1-Distill; per call, as some templates skip it after a
+        # tool output) or at the very start of the output (e.g. Phi-4-mini-reasoning). This
+        # overrides THINKING=False, which such a template cannot receive.
+        #
+        # Known limitations, kept deliberately:
+        # - A model that ignores THINKING=False on a template declaring a thinking var
+        #   is under-split. Its raw tags stay in mot.value, visible and read by
+        #   requirement checks/judges, and replay as `content`. Splitting regardless of
+        #   the flag would risk the worse over-split: answer text in mot.thinking replays
+        #   as `reasoning_content`, which Granite's recency truncation silently drops
+        #   once a newer user turn exists.
+        # - The prompt-opened signal has no positional check, unlike the output-opened
+        #   one (which requires the tag at the very start of the output): an answer
+        #   that mentions the close tag mid-text is split at the first occurrence, and
+        #   a direct answer cut off by the length cap is classified entirely as
+        #   thinking. The declared-var path over-splits the same way — a mid-text
+        #   mention splits there even without an open block.
         thinking_allowlist: frozenset[str] = getattr(
             self, "_chat_template_allowlist", frozenset()
         )
@@ -2473,12 +2816,46 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             if mot._call.model_options
             else None
         )
-        if (
-            not mot.generation.streaming
-            and resolved_thinking is not False
-            and thinking_allowlist.intersection(_CHAT_TEMPLATE_THINKING_VARS)
-        ):
-            thinking, answer = _split_think_tags(raw_value)
+        tokenizer = getattr(self, "_tokenizer", None)
+        # Only a genuine length-stop can mean an in-flight reasoning block was cut off.
+        truncated = mot.generation.finish_reasons == ["length"]
+        # Lazy and memoized: the prompt-open check decodes the whole prompt, so it
+        # runs at most once per call, and only when the output contains the close
+        # tag or the generation stopped on length — including calls the gate then
+        # refuses. The full decode is deliberate (see `_prompt_opens_think`).
+        prompt_opens_think = functools.cache(
+            lambda: _prompt_opens_think(tokenizer, input_ids)
+        )
+        split_allowed = False
+        if _format is None and not mot.generation.streaming:
+            if thinking_allowlist.intersection(_CHAT_TEMPLATE_THINKING_VARS):
+                split_allowed = resolved_thinking is not False
+            elif (_THINK_CLOSE_TAG in raw_value or truncated) and (
+                raw_value.lstrip().startswith(_THINK_OPEN_TAG) or prompt_opens_think()
+            ):
+                split_allowed = True
+                if resolved_thinking is False:
+                    warn_key = "thinking_false_ignored_by_template"
+                    if warn_key not in self._warned_about:
+                        self._warned_about.add(warn_key)
+                        MelleaLogger.get_logger().warning(
+                            "ModelOption.THINKING=False had no effect on %s: its chat "
+                            "template declares no thinking variable and a <think> "
+                            "block was open anyway, so its reasoning is split into "
+                            "`thinking`.",
+                            self._model_id,
+                        )
+        if split_allowed:
+            native = _native_parse_thinking(tokenizer, hf_output, input_ids)
+            thinking, answer = (
+                native
+                if native is not None
+                else _split_think_tags(
+                    raw_value,
+                    prompt_opens_think=prompt_opens_think,
+                    truncated=truncated,
+                )
+            )
             if thinking is not None:
                 mot.thinking = thinking
                 mot.value = answer
@@ -2497,68 +2874,6 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
         # Only scan for tools if we are not doing structured output and tool calls were provided to the model.
         if _format is None and tool_calls:
             mot.tool_calls = to_tool_calls(tools, mot.value)
-
-        assert mot._call.action is not None, (
-            "ModelOutputThunks should have their action assigned during generation"
-        )
-        assert mot._call.model_options is not None, (
-            "ModelOutputThunks should have their model_opts assigned during generation"
-        )
-
-        # Derive token counts from the output sequences (HF models have no usage object).
-        hf_output = mot.raw.response
-        n_prompt, n_completion = None, None
-        if isinstance(hf_output, GenerateDecoderOnlyOutput):
-            try:
-                if input_ids is not None and hf_output.sequences is not None:
-                    n_prompt = (
-                        input_ids
-                        if isinstance(input_ids, torch.Tensor)
-                        else input_ids["input_ids"]
-                    ).shape[1]
-                    n_completion = hf_output.sequences[0].shape[0] - n_prompt
-            except Exception:
-                pass
-
-        if n_prompt is not None and n_completion is not None:
-            mot.generation.usage = {
-                "prompt_tokens": n_prompt,
-                "completion_tokens": n_completion,
-                "total_tokens": n_prompt + n_completion,
-            }
-
-        # Derive finish reason: "stop" if last token is EOS or the output ends
-        # with a configured stop string, "length" if we hit max_new_tokens. HF
-        # has no provider response object; this is synthesised from local state
-        # (sequences + tokenizer.eos_token_id + model_options).
-        if (
-            isinstance(hf_output, GenerateDecoderOnlyOutput)
-            and hf_output.sequences is not None
-        ):
-            try:
-                # Chat path is single-action; sequences[0] is the only sequence.
-                last_token = hf_output.sequences[0][-1].item()
-                eos = self._tokenizer.eos_token_id
-                eos_set = set(eos) if isinstance(eos, list) else {eos}
-                max_new_tokens = mot._call.model_options.get(ModelOption.MAX_NEW_TOKENS)
-                stop_strings = (
-                    mot._call.model_options.get(ModelOption.STOP_SEQUENCES) or []
-                )
-                ends_with_stop_string = isinstance(raw_value, str) and any(
-                    raw_value.endswith(s) for s in stop_strings
-                )
-                if last_token in eos_set or ends_with_stop_string:
-                    mot.generation.finish_reasons = ["stop"]
-                elif (
-                    max_new_tokens is not None
-                    and n_completion is not None
-                    and n_completion >= max_new_tokens
-                ):
-                    mot.generation.finish_reasons = ["length"]
-            except (IndexError, AttributeError, TypeError) as e:
-                MelleaLogger.get_logger().debug(
-                    f"Could not derive finish_reasons from HF output: {e}"
-                )
 
         # Populate model and provider metadata
         mot.generation.model = self._model_id
@@ -3110,11 +3425,14 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             ValueError: If `adapter` is a composed `Adapter` whose `weights` is
                 an `EmbeddedBinding` and `config` is not given — registering it
                 without one would make it discoverable but permanently unable
-                to generate. Also raised if a composed `Adapter`'s
-                `identity.adapter_type` disagrees with its own
-                `weights.adapter_type` — the two feed different lookup paths and
-                a mismatch surfaces as a spurious "adapter not found" far from
-                its cause.
+                to generate.
+            ValueError: If a composed `Adapter`'s `identity.adapter_type`
+                disagrees with its own `weights.adapter_type` — the two feed
+                different lookup paths and a mismatch surfaces as a spurious
+                "adapter not found" far from its cause.
+            ValueError: If `adapter` is a composed `Adapter` and a different
+                composed `Adapter` for the same name or capability is already
+                registered.
             Exception: If `adapter` has already been added to a different backend.
         """
         if not isinstance(adapter, (LocalHFAdapter, LocalFileBinding, _AdapterCore)):
@@ -3190,6 +3508,7 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                             "loading is not idempotent."
                         )
                         return
+                    self._check_one_adapter_per_capability(adapter)
                     if isinstance(adapter.weights, EmbeddedBinding):
                         assert config is not None  # validated above
                         adapter.weights.source = self.base_model_name
@@ -3225,7 +3544,7 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                     prompt_config = (
                         config
                         if config is not None
-                        else self._obtain_prompt_io_yaml_config(binding)
+                        else _obtain_prompt_io_yaml_config(binding)
                     )
                     validate_prompt_config(
                         prompt_config,
@@ -3345,6 +3664,9 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
             PermissionError: If the model repository is private or gated.
             FileNotFoundError: If the source has no adapter index.
             ValueError: If the source has no matching embedded adapter functions.
+            ValueError: If `intrinsic_name` is given and a different adapter is
+                already registered for its name or capability. Without
+                `intrinsic_name`, such an adapter is skipped with a warning.
             TypeError: If an adapter from the source has an unsupported binding.
         """
         # Locked (unlike __init__'s call to this, which still runs
@@ -3372,7 +3694,18 @@ class LocalHFBackend(FormatterBackend, AdapterMixin):
                     **skip_reasons,
                 }
             names = []
-            for adapter, config in discovered:
+            for adapter, config in _dedupe_embedded_adapters(discovered):
+                # A bulk load skips an adapter whose capability is already
+                # registered; a request for one named adapter raises. Nothing
+                # can register before the add below: add_adapter() takes the
+                # resolve lock this whole method holds.
+                try:
+                    self._check_one_adapter_per_capability(adapter)
+                except ValueError as e:
+                    if intrinsic_name is not None:
+                        raise
+                    MelleaLogger.get_logger().warning(f"Skipping: {e}")
+                    continue
                 key = _composed_adapter_key(adapter)
                 # add_adapter() caches config atomically with registration now, so
                 # a refused duplicate (a different object already holding `key`)

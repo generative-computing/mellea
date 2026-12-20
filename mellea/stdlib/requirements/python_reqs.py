@@ -171,8 +171,11 @@ def _has_python_code_listing(ctx: Context) -> ValidationResult:
         content = last_output.value
 
         # Look for code blocks with python specifier
-        # Pattern for ```python / `python blocks (Markdown and RST)
-        python_blocks = re.findall(r"```?python\s*\n(.*?)\n```?", content, re.DOTALL)
+        # Pattern for ```python / ```python3 / ```py / ```py3 / `python blocks (Markdown and RST),
+        # case-insensitive, as GitHub Linguist and Pygments resolve these tags to Python
+        python_blocks = re.findall(
+            r"```?(?:python|py)3?\s*\n(.*?)\n```?", content, re.DOTALL | re.IGNORECASE
+        )
 
         # Pattern for generic ``` / ` blocks (Markdown and RST)
         generic_blocks = re.findall(r"```?\s*\n(.*?)\n```?", content, re.DOTALL)

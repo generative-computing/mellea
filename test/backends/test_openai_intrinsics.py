@@ -437,6 +437,32 @@ def test_intrinsic_with_tools(backend: OpenAIBackend):
     assert isinstance(parsed, dict)
 
 
+def test_intrinsic_over_tool_call_history(backend: OpenAIBackend):
+    """An adapter function over a conversation with a tool call and its result.
+
+    With ids: vLLM, like the OpenAI API, rejects a tool call without an `id`
+    on any path, so a conversation whose tool calls carry none (Hugging Face,
+    Ollama) is covered by the unit tests only.
+    """
+    call = {
+        "id": "w1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What's the weather in Paris?"))
+        .add(Message("assistant", "", tool_calls=[call]))
+        .add(Message("tool", "18C and sunny.", tool_call_id="w1"))
+        .add(Message("assistant", "It is 18C and sunny in Paris."))
+        .add(Message("user", "Is it warm enough for a picnic?"))
+    )
+    result, _ = mfuncs.act(Intrinsic("answerability"), ctx, backend, strategy=None)
+
+    assert result.value is not None
+    assert isinstance(json.loads(result.value), dict)
+
+
 # ---------------------------------------------------------------------------
 # Guardian intrinsic tests — exercise the high-level convenience wrappers
 # ---------------------------------------------------------------------------

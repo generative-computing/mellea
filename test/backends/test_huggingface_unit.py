@@ -1073,6 +1073,27 @@ async def _drive_composed_adapter_from_intrinsic(stub_backend, binding, adapter_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name, in_catalog", [("answerability", True), ("answerabilty", False)]
+)
+async def test_intrinsic_without_adapter_says_whether_name_is_in_catalog(
+    stub_backend, name, in_catalog
+):
+    """A missing adapter's error notes when the name is also absent from the catalog."""
+    backend = _make_intrinsic_backend_stub(stub_backend)
+
+    with pytest.raises(ValueError, match="has no adapter") as exc:
+        await LocalHFBackend._generate_from_intrinsic(
+            backend,
+            Intrinsic(name),
+            ChatContext().add(Message("user", "Is the sky blue?")),
+            model_options={},
+        )
+
+    assert ("(no catalog entry)" in str(exc.value)) is not in_catalog
+
+
+@pytest.mark.asyncio
 async def test_composed_adapter_drives_generate_from_intrinsic(stub_backend):
     """A composed LocalFile `Adapter` dispatches through the local-file path."""
     binding = LocalFileBinding(
@@ -1628,7 +1649,10 @@ def test_add_adapter_composed_prompt_self_fetches_config_when_none():
     )
     fetched = {"instruction": "Answer the question.", "parameters": {}}
 
-    with patch.object(backend, "_obtain_prompt_io_yaml_config", return_value=fetched):
+    with patch(
+        "mellea.backends.huggingface._obtain_prompt_io_yaml_config",
+        return_value=fetched,
+    ):
         backend.add_adapter(composed)
 
     assert backend._composed_adapters["answerability_prompt"] is composed
@@ -1660,6 +1684,37 @@ def test_add_adapter_composed_prompt_without_usable_instruction_raises():
 
     assert "answerability_prompt" not in backend._composed_adapters
     assert "answerability_prompt" not in backend._composed_adapter_configs
+
+
+def test_add_adapter_refuses_second_adapter_and_frees_by_remove():
+    """One adapter per capability: a second one raises until the first is freed."""
+    from mellea.backends.adapters._core import Adapter as _AdapterCore
+    from mellea.backends.adapters.adapter import _embedded_adapter_from_entry
+    from mellea.backends.adapters.io_contracts import get_io_contract
+
+    backend = _make_backend()
+    prompt = _AdapterCore(
+        identity=Identity(
+            name="answerability", adapter_type="prompt", capability="answerability"
+        ),
+        io_contract=get_io_contract("answerability"),
+        weights=PromptBinding(
+            name="answerability",
+            repo_id="ibm-granite/granitelib-rag-r1.0",
+            revision="abc123",
+            target_model_name="granite-4.1-3b",
+        ),
+    )
+    backend.add_adapter(prompt, config={"instruction": "Answer.", "parameters": {}})
+    embedded = _embedded_adapter_from_entry("answerability", technology="alora")
+
+    with pytest.raises(ValueError, match=r"remove_adapter\('answerability_prompt'\)"):
+        backend.add_adapter(embedded, config={"instruction": "x"})
+    assert "answerability_alora" not in backend._composed_adapters
+
+    backend.remove_adapter("answerability_prompt")
+    backend.add_adapter(embedded, config={"instruction": "x"})
+    assert backend._find_adapter("answerability") is embedded
 
 
 def test_generate_embedded_with_generation_lock_deactivates_peft_state():
@@ -2393,6 +2448,64 @@ def test_register_embedded_adapter_model_refused_duplicate_does_not_clobber_cach
     assert backend._composed_adapter_configs["answerability_alora"] is first_config
 
 
+def _backend_with_answerability_lora_and_switch_source():
+    backend = _make_backend()
+    backend.add_adapter(
+        _embedded_adapter_from_entry(intrinsic_name="answerability", technology="lora"),
+        config={},
+    )
+    discovered = [
+        (_embedded_adapter_from_entry(intrinsic_name=name, technology=tech), {})
+        for name, tech in [
+            ("citations", "lora"),
+            ("answerability", "alora"),
+            ("query_rewrite", "lora"),
+        ]
+    ]
+    return backend, discovered
+
+
+def test_register_embedded_adapter_model_skips_conflicting_capability(caplog):
+    """A bulk load skips a capability that is already registered and loads the rest."""
+    backend, discovered = _backend_with_answerability_lora_and_switch_source()
+
+    with (
+        patch(
+            "mellea.backends.huggingface._discover_embedded_adapters",
+            return_value=(discovered, {}),
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        names = backend.register_embedded_adapter_model("some/repo")
+
+    assert names == ["citations", "query_rewrite"]
+    assert sorted(backend._composed_adapters) == [
+        "answerability_lora",
+        "citations_lora",
+        "query_rewrite_lora",
+    ]
+    assert "Cannot register 'answerability_alora'" in caplog.text
+
+
+def test_register_embedded_adapter_model_named_conflict_raises():
+    """Requesting one adapter whose capability is already registered raises."""
+    backend, discovered = _backend_with_answerability_lora_and_switch_source()
+    answerability = [e for e in discovered if e[0].identity.name == "answerability"]
+
+    with (
+        patch(
+            "mellea.backends.huggingface._discover_embedded_adapters",
+            return_value=(answerability, {}),
+        ),
+        pytest.raises(ValueError, match=r"Cannot register 'answerability_alora'"),
+    ):
+        backend.register_embedded_adapter_model(
+            "some/repo", intrinsic_name="answerability"
+        )
+
+    assert list(backend._composed_adapters) == ["answerability_lora"]
+
+
 def test_remove_adapter_deregisters_composed_local_file_adapter():
     """remove_adapter() must clean up a composed LocalFile adapter's entries too.
 
@@ -2656,6 +2769,28 @@ def test_unload_peft_adapter_tolerates_peft_also_having_nothing_registered():
     backend._model.delete_adapter.side_effect = ValueError("adapter not found")  # type: ignore[union-attr]
 
     backend.unload_peft_adapter("never-registered_alora")  # must not raise
+
+
+def _make_hf_backend_stub():
+    """Construct a LocalHFBackend without loading a model.
+
+    Bypasses `__init__` because the real constructor downloads weights. We only
+    need `from_mellea_model_opts_map` for the round-trip mapping check.
+    """
+    backend = LocalHFBackend.__new__(LocalHFBackend)
+    backend.from_mellea_model_opts_map = {  # type: ignore[attr-defined]
+        ModelOption.STOP_SEQUENCES: "stop_strings"
+    }
+    return backend
+
+
+def test_hf_stop_sequences_maps_to_stop_strings():
+    backend = _make_hf_backend_stub()
+    kwargs = backend._make_backend_specific_and_remove(
+        {ModelOption.STOP_SEQUENCES: ["END"]}
+    )
+    assert kwargs["stop_strings"] == ["END"]
+    assert ModelOption.STOP_SEQUENCES not in kwargs
 
 
 def test_seed_forces_do_sample_true(stub_backend):
@@ -4327,35 +4462,19 @@ async def test_generate_from_raw_raw_response_none_for_beam_outputs():
 
 
 @pytest.mark.asyncio
-async def test_alora_requirement_dispatch_honors_explicit_adapter_types_override():
-    """A custom `ALoraRequirement`'s `adapter_types` override must reach
-    `_find_adapter`, not the hardcoded `("alora",)` default (Epic #929,
-    issue #1144).
+async def test_alora_requirement_dispatch_looks_up_by_name_only():
+    """An explicit `ALoraRequirement` looks its adapter up by name, with no type filter.
 
-    Regression: the requirement-check dispatcher in `_generate_from_context`
-    hardcoded `self._find_adapter(adapter_name, ("alora",))` regardless of
-    what `adapter_types` the caller passed to `ALoraRequirement` — a custom,
-    LoRA-only adapter could never be found this way, silently falling back
-    to regular generation. An explicit `ALoraRequirement` that can't find its
-    adapter now raises instead, so the lookup is observed via the raise.
+    With nothing registered it raises, so the lookup is observed via the raise.
     """
     from mellea.stdlib.requirements.requirement import ALoraRequirement
 
     backend = _make_backend()
-    action = ALoraRequirement(
-        "custom check", "my-custom-check", adapter_types=(AdapterType.LORA,)
-    )
+    action = ALoraRequirement("custom check", "my-custom-check")
     ctx = ChatContext().add(Message("user", "hi"))
 
-    captured: dict[str, object] = {}
-
-    def fake_find_adapter(name, adapter_types=None):
-        captured["name"] = name
-        captured["adapter_types"] = adapter_types
-        return None  # not registered; an explicit ALoraRequirement raises
-
     with (
-        patch.object(backend, "_find_adapter", side_effect=fake_find_adapter),
+        patch.object(backend, "_find_adapter", return_value=None) as mock_find,
         patch.object(
             LocalHFBackend, "_generate_from_context_standard", new_callable=AsyncMock
         ) as mock_standard,
@@ -4363,9 +4482,32 @@ async def test_alora_requirement_dispatch_honors_explicit_adapter_types_override
     ):
         await backend._generate_from_context(action, ctx, model_options={})
 
-    assert captured["name"] == "my-custom-check"
-    assert captured["adapter_types"] == ("lora",)
+    assert mock_find.call_args.args[0] == "my-custom-check"
     mock_standard.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_alora_requirement_runs_a_registered_lora():
+    """An explicit `ALoraRequirement` runs whatever is registered under its name, not only an aLoRA."""
+    from mellea.stdlib.requirements.requirement import ALoraRequirement
+
+    backend = _make_backend()
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology="lora"
+        ),
+        config={},
+    )
+    action = ALoraRequirement("must mention Paris")
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with patch.object(
+        LocalHFBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+    ) as mock_intrinsic:
+        await backend._generate_from_context(action, ctx, model_options={})
+
+    mock_intrinsic.assert_awaited_once()
+    assert mock_intrinsic.call_args.args[0] is action
 
 
 @pytest.mark.asyncio
@@ -4393,4 +4535,200 @@ async def test_plain_requirement_falls_back_when_adapter_not_registered():
             Requirement("Be polite."), ctx, model_options={}
         )
 
+    mock_standard.assert_awaited_once()
+
+
+def _requirement_check_adapter(adapter_type: str) -> _AdapterCore:
+    """Return a composed `requirement-check` adapter of the given type."""
+    if adapter_type == "prompt":
+        return _AdapterCore(
+            identity=Identity(
+                name="requirement-check",
+                adapter_type="prompt",
+                capability="requirement_check",
+            ),
+            io_contract=get_io_contract("requirement-check"),
+            weights=PromptBinding(name="requirement-check"),
+        )
+    return _embedded_adapter_from_entry(
+        intrinsic_name="requirement-check", technology=adapter_type
+    )
+
+
+def _add_requirement_check_adapter(backend: LocalHFBackend, adapter_type: str) -> None:
+    """Register a `requirement-check` adapter of the given type on `backend`."""
+    config = {"instruction": "Judge it.", "parameters": {}}
+    backend.add_adapter(_requirement_check_adapter(adapter_type), config=config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_type", ["alora", "prompt"])
+async def test_plain_requirement_reroutes_to_a_registered_alora_or_prompt(adapter_type):
+    """A plain `Requirement` is validated with a registered aLoRA or prompt adapter."""
+    from mellea.stdlib.requirements.requirement import Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = True
+    _add_requirement_check_adapter(backend, adapter_type)
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            LocalHFBackend, "_generate_from_context_standard", new_callable=AsyncMock
+        ) as mock_standard,
+    ):
+        await backend._generate_from_context(
+            Requirement("must mention Paris"), ctx, model_options={}
+        )
+
+    mock_intrinsic.assert_awaited_once()
+    assert mock_intrinsic.call_args.args[0].intrinsic_name == "requirement-check"
+    mock_standard.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plain_requirement_skips_a_registered_lora_and_warns_once(caplog):
+    """A plain `Requirement` uses LLM-as-a-judge over a registered LoRA, and says so once."""
+    from mellea.stdlib.requirements.requirement import Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = True
+    _add_requirement_check_adapter(backend, "lora")
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        for _ in range(2):
+            await backend._generate_from_context(
+                Requirement("must mention Paris"), ctx, model_options={}
+            )
+
+    mock_intrinsic.assert_not_awaited()
+    assert mock_standard.await_count == 2
+    assert caplog.text.count("registered as 'lora'") == 1
+
+
+@pytest.mark.asyncio
+async def test_skipped_local_file_lora_warning_says_how_to_replace_it(caplog):
+    """The skipped-LoRA warning for a LocalFile LoRA says how to replace it."""
+    from mellea.stdlib.requirements.requirement import Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = True
+    qualified_name = "requirement-check_lora"
+    backend._composed_adapters = {
+        qualified_name: _AdapterCore(
+            identity=Identity(
+                name="requirement-check",
+                adapter_type="lora",
+                capability="requirement_check",
+            ),
+            io_contract=get_io_contract("requirement-check"),
+            weights=LocalFileBinding(
+                name="requirement-check",
+                adapter_type=AdapterType.LORA,
+                repo_id="fake/repo",
+                revision="fake0000000000000000000000000000000000000",
+            ),
+        )
+    }
+    backend._composed_adapter_configs = {qualified_name: {"parameters": {}}}
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(
+            Requirement("must mention Paris"), ctx, model_options={}
+        )
+
+    assert "replace it with an aLoRA or prompt adapter" in caplog.text
+    assert "release()" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
+async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
+    caplog, routing_off
+):
+    """No skipped-LoRA warning when the requirement would not reroute anyway."""
+    from mellea.stdlib.requirements.requirement import LLMaJRequirement, Requirement
+
+    backend = _make_backend()
+    backend.default_to_constraint_checking_alora = routing_off != "default_off"
+    _add_requirement_check_adapter(backend, "lora")
+    action = (
+        LLMaJRequirement("must mention Paris")
+        if routing_off == "llmaj_requirement"
+        else Requirement("must mention Paris")
+    )
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(action, ctx, model_options={})
+
+    mock_standard.assert_awaited_once()
+    assert "registered as 'lora'" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_requirement_that_is_both_alora_and_llmaj_uses_llmaj():
+    """A requirement subclassing both `ALoraRequirement` and `LLMaJRequirement` is judged."""
+    from mellea.stdlib.requirements.requirement import (
+        ALoraRequirement,
+        LLMaJRequirement,
+    )
+
+    class _JudgedALoraRequirement(ALoraRequirement, LLMaJRequirement):
+        pass
+
+    backend = _make_backend()
+    _add_requirement_check_adapter(backend, "alora")
+    ctx = ChatContext().add(Message("user", "hi")).add(Message("assistant", "Paris"))
+
+    with (
+        patch.object(
+            LocalHFBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            LocalHFBackend,
+            "_generate_from_context_standard",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ) as mock_standard,
+    ):
+        await backend._generate_from_context(
+            _JudgedALoraRequirement("must mention Paris", "requirement-check"),
+            ctx,
+            model_options={},
+        )
+
+    mock_intrinsic.assert_not_awaited()
     mock_standard.assert_awaited_once()

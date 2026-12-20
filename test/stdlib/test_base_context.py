@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,7 +16,15 @@ from mellea.backends.model_ids import (
     ModelIdentifier,
 )
 from mellea.backends.tools import MelleaTool
-from mellea.core import CBlock, Context, ModelOutputThunk, ModelToolCall
+from mellea.core import (
+    CBlock,
+    Component,
+    Context,
+    ModelOutputThunk,
+    ModelToolCall,
+    Span,
+    TemplateRepresentation,
+)
 from mellea.stdlib.context import ChatContext, SimpleContext, WindowCompactor
 
 
@@ -272,6 +281,105 @@ def test_view_for_generation_token_context_length_limit_truncates():
     result = ctx.view_for_generation()
     assert len(result) == 3
     assert str(result[-1]).endswith("6")
+
+
+def test_view_for_generation_token_budget_drops_tool_result_without_its_call(caplog):
+    # Items: m0, call, result, m1, m2, each estimated at about 25-30 tokens.
+    # A budget of 97 fits the newest three: result, m1, m2. Sending result
+    # without the call that requested it is rejected by chat APIs, so it must
+    # be dropped along with its call.
+    from mellea.stdlib.components.chat import ToolMessage
+
+    call = ModelToolCall(name="get_weather", func=MagicMock(), args={"city": "x" * 100})
+    call.tool_call_id = "call_1"
+    call_turn = ModelOutputThunk(value="", tool_calls=[call])
+    result = ToolMessage(
+        role="tool",
+        content="r" * 100,
+        tool_output="r" * 100,
+        name=call.name,
+        args=call.args,
+        tool=call,
+    )
+    ctx = ChatContext(token_context_length_limit=130)
+    for item in (
+        CBlock("x" * 100 + "0"),
+        call_turn,
+        result,
+        CBlock("x" * 100 + "1"),
+        CBlock("x" * 100 + "2"),
+    ):
+        ctx = ctx.add(item)
+    with caplog.at_level(logging.WARNING):
+        view = ctx.view_for_generation()
+    assert view is not None
+    assert result not in view
+    assert [str(v)[-1] for v in view] == ["1", "2"]
+    # Newer items remain in the view, so this is not worth a warning.
+    assert not [r for r in caplog.records if "tool result" in r.message]
+
+
+def test_view_for_generation_token_budget_warns_when_newest_tool_results_dropped(
+    caplog,
+):
+    # m0, call, result: the budget fits only the result, so the view ends up
+    # without the tool output the model just asked for. That must be visible.
+    from mellea.stdlib.components.chat import ToolMessage
+
+    call = ModelToolCall(name="get_weather", func=MagicMock(), args={"city": "x" * 400})
+    call.tool_call_id = "call_1"
+    call_turn = ModelOutputThunk(value="", tool_calls=[call])
+    result = ToolMessage(
+        role="tool",
+        content="r" * 40,
+        tool_output="r" * 40,
+        name=call.name,
+        args=call.args,
+        tool=call,
+    )
+    ctx = ChatContext(token_context_length_limit=60)
+    for item in (CBlock("x" * 100), call_turn, result):
+        ctx = ctx.add(item)
+    with caplog.at_level(logging.WARNING):
+        view = ctx.view_for_generation()
+    assert view == []
+    assert any(
+        r.levelno == logging.WARNING and "tool result" in r.message
+        for r in caplog.records
+    )
+
+
+class _ToolRoleComponent(Component[str]):
+    """A non-`Message` component that serialises as a tool message."""
+
+    def __init__(self, role: str | None = "tool"):
+        self._role = role
+
+    def parts(self) -> list[Span]:
+        return []
+
+    def format_for_llm(self) -> TemplateRepresentation:
+        return TemplateRepresentation(
+            obj=self, args={}, template="18C", role=self._role, tool_name="f"
+        )
+
+    def _parse(self, computed: ModelOutputThunk) -> str:
+        return ""
+
+
+def test_leading_orphan_tool_results_counts_tool_role_components():
+    from mellea.stdlib.components.chat import Message
+    from mellea.stdlib.context.chat import _leading_orphan_tool_results
+
+    tool_msg = Message(role="tool", content="18C")
+    assert (
+        _leading_orphan_tool_results(
+            [_ToolRoleComponent(), tool_msg, CBlock("next"), _ToolRoleComponent()]
+        )
+        == 2
+    )
+    assert _leading_orphan_tool_results([_ToolRoleComponent(role=None)]) == 0
+    assert _leading_orphan_tool_results([_ToolRoleComponent(role="user")]) == 0
 
 
 def test_view_for_generation_token_context_length_limit_beats_model():
@@ -648,6 +756,110 @@ def test_usage_scale_without_the_reply_in_items_falls_back():
     ctx = ChatContext(model_id=_tiny()).add(q0).add(q1).add(reply)
     assert ctx._usage_scale([], lambda i: 100) == 1.0
     assert ctx._usage_scale([q0, q1], lambda i: 100) == 1.0
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "other_model",
+        "no_usage",
+        "zero_usage",
+        "no_receipt",
+        "receipt_mismatch",
+        "receipt_longer_than_history",
+        "action_mismatch",
+    ],
+)
+def test_usage_scale_skips_unverifiable_reply(invalid):
+    # The newest measured reply fails a verification check, so the scan
+    # continues to the older valid reply (ratio 156 / 300 = 0.52) instead of
+    # disabling the correction for the rest of the conversation.
+    q0, q1, q2 = _block("a"), _block("b"), _block("c")
+    reply = _measured_reply(156, [q0], q1)
+    newest = _measured_reply(450, [reply], q2)
+    if invalid == "other_model":
+        newest.generation.model = "org/other-model"
+    elif invalid == "no_usage":
+        newest.generation.usage = None
+    elif invalid == "zero_usage":
+        newest.generation.usage = {"total_tokens": 0}
+    elif invalid == "no_receipt":
+        newest._call.context = None
+    elif invalid == "receipt_mismatch":
+        newest._call.context = [q0]
+    elif invalid == "receipt_longer_than_history":
+        newest._call.context = [_block("z"), _block("y"), _block("x"), q2]
+    elif invalid == "action_mismatch":
+        newest._call.action = q0
+    ctx = ChatContext(model_id=_tiny()).add(q0).add(q1).add(reply).add(q2).add(newest)
+    assert ctx._usage_scale(ctx.as_list(), lambda i: 100) == pytest.approx(0.52)
+
+
+def test_usage_scale_skips_reply_with_undersized_measured_segment():
+    # The newest reply verifies, but the segment it covers is too small for
+    # a reliable ratio, so the scan falls through to the older reply (0.52).
+    q0, q1 = _block("a"), _block("b")
+    reply = _measured_reply(156, [q0], q1)
+    small_action = CBlock("s" * 12)
+    newest = _measured_reply(50, [], small_action, value="r" * 8)
+    ctx = (
+        ChatContext(model_id=_tiny())
+        .add(q0)
+        .add(q1)
+        .add(reply)
+        .add(small_action)
+        .add(newest)
+    )
+    estimates = {0: 100, 1: 100, 2: 100, 3: 5, 4: 2}
+    assert ctx._usage_scale(ctx.as_list(), lambda i: estimates[i]) == pytest.approx(
+        0.52
+    )
+
+
+def test_usage_scale_prefers_newest_verifiable_reply():
+    # Two valid measurements: the newest wins. The older reply measured
+    # 156 / 300 (~0.52), the newer one 450 / 300 (1.5) — the scan returns 1.5.
+    q0, q1, q2, q3 = _block("a"), _block("b"), _block("c"), _block("d")
+    reply = _measured_reply(156, [q0], q1)
+    newest = _measured_reply(450, [q2], q3)
+    ctx = (
+        ChatContext(model_id=_tiny())
+        .add(q0)
+        .add(q1)
+        .add(reply)
+        .add(q2)
+        .add(q3)
+        .add(newest)
+    )
+    assert ctx._usage_scale(ctx.as_list(), lambda i: 100) == 1.5
+
+
+def test_usage_scale_returns_one_when_every_reply_is_unverifiable():
+    # The newest reply has no receipt and the older one is from a different
+    # model, so no usable measurement exists and the plain estimate stands.
+    q0, q1, q2 = _block("a"), _block("b"), _block("c")
+    reply = _measured_reply(156, [q0], q1)
+    reply.generation.model = "org/other-model"
+    newest = _measured_reply(450, [reply], q2)
+    newest._call.context = None
+    ctx = ChatContext(model_id=_tiny()).add(q0).add(q1).add(reply).add(q2).add(newest)
+    assert ctx._usage_scale(ctx.as_list(), lambda i: 100) == 1.0
+
+
+def test_view_for_generation_unusable_newest_reply_uses_older_measurement():
+    # Six items at 100 estimated tokens each overflow the 390-token budget,
+    # so the plain estimate would keep only the newest three. The newest
+    # reply carries no receipt (a raw-path reply), but the scan continues to
+    # the older reply's measurement: ratio 156 / 300 = 0.52 costs every item
+    # at 52 and all six fit.
+    q0, q1, q2, q3 = _block("a"), _block("b"), _block("c"), _block("d")
+    reply = _measured_reply(156, [q0], q1)
+    raw_reply = _measured_reply(450, [q2], q3)
+    raw_reply._call.context = None
+    ctx = ChatContext(model_id=_tiny())
+    for item in (q0, q1, reply, q2, q3, raw_reply):
+        ctx = ctx.add(item)
+    assert ctx.view_for_generation() == ctx.as_list()
 
 
 def test_estimate_tokens_counts_tool_calls_and_reasoning():

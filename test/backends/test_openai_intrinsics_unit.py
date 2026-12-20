@@ -32,14 +32,25 @@ from openai.types.chat.chat_completion_token_logprob import (
 from openai.types.completion_usage import CompletionUsage
 
 from mellea.backends import ModelOption
-from mellea.backends.adapters.adapter import _embedded_adapter_from_entry
+from mellea.backends.adapters import AdapterType
+from mellea.backends.adapters._core import (
+    Adapter as _AdapterCore,
+    Identity,
+    PromptBinding,
+)
+from mellea.backends.adapters.adapter import (
+    _embedded_adapter_from_entry,
+    _NoEmbeddedAdaptersError,
+)
+from mellea.backends.adapters.io_contracts import get_io_contract
 from mellea.backends.openai import OpenAIBackend
 from mellea.core import ModelOutputThunk, Requirement
+from mellea.plugins.types import HookType
 from mellea.stdlib import functional as mfuncs
-from mellea.stdlib.components import Intrinsic, Message
+from mellea.stdlib.components import Document, Intrinsic, Message
 from mellea.stdlib.components.intrinsic._util import call_intrinsic
 from mellea.stdlib.context import ChatContext, SimpleContext
-from mellea.stdlib.requirements import ALoraRequirement
+from mellea.stdlib.requirements import ALoraRequirement, LLMaJRequirement
 
 _TEST_DIR = pathlib.Path(__file__).parent
 _INTRINSICS_DATA = _TEST_DIR / "test_adapters" / "intrinsics-data"
@@ -244,6 +255,11 @@ async def test_chat_template_kwargs_set():
 
     assert "chat_template_kwargs" in extra_body
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
+    # No documents in the context means no mirror: an empty documents list is
+    # falsy in the chat template too, so mirroring it would change nothing.
+    assert "documents" not in extra_body["chat_template_kwargs"]
+    # No io.yaml response_format means no schema to send.
+    assert "response_format" not in call_kwargs.kwargs
 
 
 async def test_composed_adapter_drives_generate_from_intrinsic():
@@ -416,6 +432,254 @@ def test_remove_composed_adapter_clears_cached_config():
 
     assert qualified_name not in backend._added_adapters
     assert qualified_name not in backend._composed_adapter_configs
+
+
+def test_add_adapter_refuses_second_adapter_for_a_capability():
+    """A backend holds one adapter per capability; switching means freeing first."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    lora = _embedded_adapter_from_entry(
+        intrinsic_name="answerability", technology="lora"
+    )
+
+    with pytest.raises(ValueError, match=r"remove_adapter\('answerability_alora'\)"):
+        backend.add_adapter(lora, config=deepcopy(_SIMPLE_CONFIG))
+    assert backend.list_adapters() == ["answerability_alora"]
+
+    backend.remove_adapter("answerability_alora")
+    backend.add_adapter(lora, config=deepcopy(_SIMPLE_CONFIG))
+    assert backend.list_adapters() == ["answerability_lora"]
+
+
+def test_add_adapter_guard_matches_capability_as_well_as_name():
+    """`requirement-check`'s capability is `requirement_check`; both spellings collide."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology="alora"
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    other = _embedded_adapter_from_entry(
+        intrinsic_name="requirement_check", technology="lora"
+    )
+
+    with pytest.raises(ValueError, match="one adapter per capability"):
+        backend.add_adapter(other, config=deepcopy(_SIMPLE_CONFIG))
+
+
+def test_resolve_adapter_conflicting_filter_on_warm_hit_raises():
+    from mellea.backends.adapters import AdapterType
+
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+
+    with pytest.raises(ValueError, match="excludes"):
+        backend.resolve_adapter("answerability", adapter_types=(AdapterType.LORA,))
+    assert (
+        backend.resolve_adapter(
+            "answerability", adapter_types=(AdapterType.ALORA,)
+        ).identity.adapter_type
+        == "alora"
+    )
+
+
+def test_resolve_adapter_embedded_filter_accepts_or_refuses_served_type():
+    """The served model fixes the adapter type; the filter accepts or refuses it."""
+    from mellea.backends.adapters import AdapterType
+
+    served = [
+        (
+            _embedded_adapter_from_entry(
+                intrinsic_name="answerability", technology="alora"
+            ),
+            deepcopy(_SIMPLE_CONFIG),
+        )
+    ]
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    with patch(
+        "mellea.backends.adapters.adapter._discover_embedded_adapters",
+        return_value=(served, {}),
+    ):
+        with pytest.raises(ValueError, match="serves it as \\('alora',\\)"):
+            backend.resolve_adapter("answerability", adapter_types=(AdapterType.LORA,))
+        assert backend.list_adapters() == []
+
+        adapter = backend.resolve_adapter(
+            "answerability", adapter_types=(AdapterType.ALORA,)
+        )
+    assert adapter.identity.adapter_type == "alora"
+
+
+def _duplicated_index():
+    """An embedded index listing both an aLoRA and a LoRA for answerability, LoRA first."""
+    return [
+        (
+            _embedded_adapter_from_entry(
+                intrinsic_name="answerability", technology="lora"
+            ),
+            deepcopy(_SIMPLE_CONFIG),
+        ),
+        (
+            _embedded_adapter_from_entry(
+                intrinsic_name="answerability", technology="alora"
+            ),
+            deepcopy(_SIMPLE_CONFIG),
+        ),
+    ]
+
+
+def test_dedupe_embedded_adapters_prefers_alora_and_logs(caplog):
+    from mellea.backends.adapters.adapter import _dedupe_embedded_adapters
+
+    probe = (
+        _embedded_adapter_from_entry(
+            intrinsic_name="answerability_probe", technology="probe"
+        ),
+        deepcopy(_SIMPLE_CONFIG),
+    )
+    with caplog.at_level(logging.WARNING):
+        picked = _dedupe_embedded_adapters([*_duplicated_index(), probe])
+
+    assert [(a.identity.name, a.identity.adapter_type) for a, _ in picked] == [
+        ("answerability", "alora"),
+        ("answerability_probe", "lora"),
+    ]
+    assert "skipping 'answerability_lora'" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("adapter_types", "expected"), [(None, "alora"), (("lora",), "lora")]
+)
+def test_resolve_adapter_duplicated_index_filters_then_dedupes(adapter_types, expected):
+    from mellea.backends.adapters import AdapterType
+
+    allowed = (
+        None if adapter_types is None else tuple(AdapterType(t) for t in adapter_types)
+    )
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    with patch(
+        "mellea.backends.adapters.adapter._discover_embedded_adapters",
+        return_value=(_duplicated_index(), {}),
+    ):
+        adapter = backend.resolve_adapter("answerability", adapter_types=allowed)
+
+    assert adapter.identity.adapter_type == expected
+    assert backend.list_adapters() == [f"answerability_{expected}"]
+
+
+def test_register_embedded_adapter_model_duplicated_index_registers_one():
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    with patch(
+        "mellea.backends.openai._discover_embedded_adapters",
+        return_value=(_duplicated_index(), {}),
+    ):
+        names = backend.register_embedded_adapter_model("some/switch-model")
+
+    assert names == ["answerability"]
+    assert backend.list_adapters() == ["answerability_alora"]
+
+
+def _backend_with_answerability_lora_and_switch_source():
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(intrinsic_name="answerability", technology="lora"),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    discovered = [
+        (
+            _embedded_adapter_from_entry(intrinsic_name=name, technology=tech),
+            deepcopy(_SIMPLE_CONFIG),
+        )
+        for name, tech in [
+            ("citations", "lora"),
+            ("answerability", "alora"),
+            ("query_rewrite", "lora"),
+        ]
+    ]
+    return backend, discovered
+
+
+def test_register_embedded_adapter_model_skips_conflicting_capability(caplog):
+    """A bulk load skips a capability that is already registered and loads the rest."""
+    backend, discovered = _backend_with_answerability_lora_and_switch_source()
+
+    with (
+        patch(
+            "mellea.backends.openai._discover_embedded_adapters",
+            return_value=(discovered, {}),
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        names = backend.register_embedded_adapter_model("some/switch-model")
+
+    assert names == ["citations", "query_rewrite"]
+    assert sorted(backend.list_adapters()) == [
+        "answerability_lora",
+        "citations_lora",
+        "query_rewrite_lora",
+    ]
+    assert "Cannot register 'answerability_alora'" in caplog.text
+
+
+def test_register_embedded_adapter_model_named_conflict_raises():
+    """Requesting one adapter whose capability is already registered raises."""
+    backend, discovered = _backend_with_answerability_lora_and_switch_source()
+    answerability = [e for e in discovered if e[0].identity.name == "answerability"]
+
+    with (
+        patch(
+            "mellea.backends.openai._discover_embedded_adapters",
+            return_value=(answerability, {}),
+        ),
+        pytest.raises(ValueError, match=r"Cannot register 'answerability_alora'"),
+    ):
+        backend.register_embedded_adapter_model(
+            "some/switch-model", intrinsic_name="answerability"
+        )
+
+    assert backend.list_adapters() == ["answerability_lora"]
+
+
+async def test_intrinsic_lookup_is_name_only():
+    """Generation looks the adapter up by name, with no type filter."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock(
+        return_value=_simple_chat_completion()
+    )
+    with (
+        patch.object(backend, "_find_adapter", wraps=backend._find_adapter) as spy,
+        patch.object(
+            OpenAIBackend,
+            "_async_client",
+            new_callable=PropertyMock,
+            return_value=mock_client,
+        ),
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), _make_context(), backend, strategy=None
+        )
+        await mot.avalue()
+    spy.assert_any_call("answerability")
 
 
 def test_remove_unregistered_adapter_is_noop(caplog):
@@ -684,12 +948,317 @@ async def test_user_extra_body_merges_into_intrinsic_extra_body():
     call_kwargs = mock_create.call_args.kwargs
     assert "extra_body" in call_kwargs
     extra_body = call_kwargs["extra_body"]
-    assert "documents" in extra_body
     assert extra_body["guided_json"] == {"type": "string"}
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
     assert extra_body["chat_template_kwargs"]["enable_thinking"] is True
     assert extra_body["chat_template_kwargs"]["caller_key"] == "caller-value"
+    assert "documents" not in extra_body
     assert call_kwargs["reasoning_effort"] == "medium"
+
+
+async def test_documents_mirrored_into_chat_template_kwargs():
+    """Documents ride in chat_template_kwargs as well as the top-level field.
+
+    vLLM reads the top-level `documents` field, but llama-server and other
+    OpenAI-compatible servers drop unknown top-level fields and only reach
+    chat-template variables through `chat_template_kwargs`. Without the
+    mirror, the Granite Switch template's `documents` variable never renders
+    there and every RAG adapter sees an empty document set (issue #1735).
+    """
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    ctx = ChatContext().add(
+        Message(
+            "user",
+            "What is the square root of 4?",
+            documents=[Document("The square root of 4 is 2.")],
+        )
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), ctx, backend, strategy=None
+        )
+        await mot.avalue()
+
+    extra_body = mock_create.call_args.kwargs["extra_body"]
+    assert extra_body["documents"]
+    assert extra_body["chat_template_kwargs"]["documents"] == extra_body["documents"]
+    assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
+
+
+async def test_user_chat_template_kwargs_documents_not_overwritten():
+    """A caller-supplied chat_template_kwargs.documents wins over the mirror."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    ctx = ChatContext().add(
+        Message(
+            "user",
+            "What is the square root of 4?",
+            documents=[Document("The square root of 4 is 2.")],
+        )
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    caller_docs = [{"text": "caller document"}]
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            ctx,
+            backend,
+            strategy=None,
+            model_options={
+                "extra_body": {"chat_template_kwargs": {"documents": caller_docs}}
+            },
+        )
+        await mot.avalue()
+
+    extra_body = mock_create.call_args.kwargs["extra_body"]
+    assert extra_body["chat_template_kwargs"]["documents"] == caller_docs
+    # The top-level field still carries the documents derived from the
+    # context, not the caller's override.
+    assert extra_body["documents"] == [{"text": "The square root of 4 is 2."}]
+    assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
+
+
+_ANSWERABILITY_SCHEMA = {"type": "string", "enum": ["answerable", "unanswerable"]}
+
+
+async def test_response_format_sent_alongside_structured_outputs():
+    """The io.yaml schema rides in `response_format` as well as `structured_outputs`.
+
+    `structured_outputs` is vLLM's own field; llama-server ignores it and only
+    constrains decoding from the OpenAI-standard `response_format`, so without
+    this every adapter runs unconstrained there.
+    """
+    backend = _make_backend_with_adapter(
+        {**_SIMPLE_CONFIG, "response_format": _ANSWERABILITY_SCHEMA}
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion('"answerable"'))
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), _make_context(), backend, strategy=None
+        )
+        await mot.avalue()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "answerability", "schema": _ANSWERABILITY_SCHEMA},
+    }
+    # vLLM's own field is untouched.
+    assert call_kwargs["extra_body"]["structured_outputs"] == {
+        "json": _ANSWERABILITY_SCHEMA
+    }
+
+
+async def test_user_structured_outputs_drives_response_format():
+    """A caller's `extra_body.structured_outputs` override is the schema mirrored."""
+    backend = _make_backend_with_adapter(
+        {**_SIMPLE_CONFIG, "response_format": _ANSWERABILITY_SCHEMA}
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion('"yes"'))
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    caller_schema = {"type": "string", "enum": ["yes", "no"]}
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            _make_context(),
+            backend,
+            strategy=None,
+            model_options={
+                "extra_body": {"structured_outputs": {"json": caller_schema}}
+            },
+        )
+        await mot.avalue()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["extra_body"]["structured_outputs"] == {"json": caller_schema}
+    assert call_kwargs["response_format"]["json_schema"]["schema"] == caller_schema
+
+
+@pytest.mark.parametrize(
+    "caller_format",
+    [
+        {"type": "json_object"},
+        {"type": "text"},
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "caller", "schema": {"type": "string"}},
+        },
+    ],
+    ids=["json_object", "text", "json_schema"],
+)
+async def test_user_response_format_not_overwritten(caller_format):
+    """A caller's `response_format` wins and the io.yaml constraint is dropped.
+
+    vLLM layers `response_format` over `structured_outputs`, so leaving the
+    io.yaml `json` in place would reject `json_object` and ignore `text`.
+    """
+    backend = _make_backend_with_adapter(
+        {**_SIMPLE_CONFIG, "response_format": _ANSWERABILITY_SCHEMA}
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion('"answerable"'))
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            _make_context(),
+            backend,
+            strategy=None,
+            model_options={"response_format": caller_format},
+        )
+        await mot.avalue()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["response_format"] == caller_format
+    assert "structured_outputs" not in call_kwargs["extra_body"]
+
+
+async def test_user_extra_body_response_format_drops_io_yaml_constraint():
+    """A caller's `extra_body.response_format` wins like a top-level one.
+
+    The SDK merges `extra_body` over the typed kwargs, so leaving the io.yaml
+    `structured_outputs` or the mirrored `response_format` in place would send
+    two constraints and vLLM would reject the request.
+    """
+    backend = _make_backend_with_adapter(
+        {**_SIMPLE_CONFIG, "response_format": _ANSWERABILITY_SCHEMA}
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion('"answerable"'))
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    caller_format = {"type": "json_object"}
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            _make_context(),
+            backend,
+            strategy=None,
+            model_options={"extra_body": {"response_format": caller_format}},
+        )
+        await mot.avalue()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["extra_body"]["response_format"] == caller_format
+    assert "structured_outputs" not in call_kwargs["extra_body"]
+    assert "response_format" not in call_kwargs
+
+
+async def test_user_response_format_none_keeps_io_yaml_constraint():
+    """`response_format=None` counts as unset, so the io.yaml schema still goes out."""
+    backend = _make_backend_with_adapter(
+        {**_SIMPLE_CONFIG, "response_format": _ANSWERABILITY_SCHEMA}
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion('"answerable"'))
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            _make_context(),
+            backend,
+            strategy=None,
+            model_options={"response_format": None},
+        )
+        await mot.avalue()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["extra_body"]["structured_outputs"] == {
+        "json": _ANSWERABILITY_SCHEMA
+    }
+    assert call_kwargs["response_format"]["json_schema"]["schema"] == (
+        _ANSWERABILITY_SCHEMA
+    )
+
+
+async def test_user_response_format_keeps_user_structured_outputs():
+    """A caller who sets both fields gets both, unchanged."""
+    backend = _make_backend_with_adapter(
+        {**_SIMPLE_CONFIG, "response_format": _ANSWERABILITY_SCHEMA}
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion('"yes"'))
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    caller_format = {"type": "text"}
+    caller_structured = {"regex": "yes|no"}
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            _make_context(),
+            backend,
+            strategy=None,
+            model_options={
+                "response_format": caller_format,
+                "extra_body": {"structured_outputs": caller_structured},
+            },
+        )
+        await mot.avalue()
+
+    call_kwargs = mock_create.call_args.kwargs
+    assert call_kwargs["response_format"] == caller_format
+    assert call_kwargs["extra_body"]["structured_outputs"] == caller_structured
 
 
 async def test_user_extra_body_cannot_override_embedded_adapter():
@@ -775,9 +1344,9 @@ async def test_user_extra_body_without_thinking():
 
     call_kwargs = mock_create.call_args.kwargs
     extra_body = call_kwargs["extra_body"]
-    assert "documents" in extra_body
     assert extra_body["guided_json"] == {"type": "string"}
     assert extra_body["chat_template_kwargs"]["adapter_name"] == "answerability"
+    assert "documents" not in extra_body
     assert "reasoning_effort" not in call_kwargs
 
 
@@ -957,6 +1526,44 @@ async def test_alora_requirement_raises_when_adapter_not_registered():
         await ALoraRequirement("must mention Paris").validate(backend, ctx)
 
 
+async def test_alora_requirement_runs_a_registered_lora():
+    """An explicit `ALoraRequirement` runs whatever is registered under its name, not only an aLoRA."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology="lora"
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            ALoraRequirement("must mention Paris"), ctx, backend, strategy=None
+        )
+        await mot.avalue()
+
+    mock_create.assert_called_once()
+    extra_body = mock_create.call_args.kwargs.get("extra_body", {})
+    assert extra_body["chat_template_kwargs"]["adapter_name"] == "requirement-check"
+
+
 async def test_plain_requirement_falls_back_when_adapter_not_registered():
     """A plain `Requirement` falls back to LLMaJ when no adapter is registered.
 
@@ -990,6 +1597,148 @@ async def test_plain_requirement_falls_back_when_adapter_not_registered():
 
     assert mock_create.await_count == 1, "should fall through to LLMaJ generation"
     assert bool(result) is True
+
+
+@pytest.mark.parametrize(("technology", "rerouted"), [("alora", True), ("lora", False)])
+async def test_plain_requirement_reroutes_to_an_alora_but_not_a_lora(
+    caplog, technology, rerouted
+):
+    """A plain `Requirement` reroutes to a registered aLoRA; a LoRA falls back and warns."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology=technology
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+
+    with (
+        patch.object(
+            OpenAIBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OpenAIBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(
+            Requirement("must mention Paris"), ctx, model_options={}
+        )
+
+    assert mock_intrinsic.await_count == int(rerouted)
+    assert mock_standard.await_count == int(not rerouted)
+    assert ("registered as 'lora'" in caplog.text) is not rerouted
+
+
+async def test_plain_requirement_reroutes_to_a_registered_prompt():
+    backend = _plain_backend()
+    backend.add_adapter(
+        _prompt_adapter("requirement-check"),
+        config={**_SIMPLE_CONFIG, "instruction": "Check: {requirement}"},
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Requirement("must mention Paris"), ctx, backend, strategy=None
+        )
+        await mot.avalue()
+
+    mock_create.assert_called_once()
+    messages = mock_create.call_args.kwargs["messages"]
+    assert messages[-1]["content"] == "Check: must mention Paris"
+
+
+@pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
+async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
+    caplog, routing_off
+):
+    """No skipped-LoRA warning when the requirement would not reroute anyway."""
+    backend = OpenAIBackend(
+        model_id="granite-switch",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+    )
+    backend.default_to_constraint_checking_alora = routing_off != "default_off"
+    backend.add_adapter(
+        _embedded_adapter_from_entry(
+            intrinsic_name="requirement-check", technology="lora"
+        ),
+        config=deepcopy(_SIMPLE_CONFIG),
+    )
+    action = (
+        LLMaJRequirement("must mention Paris")
+        if routing_off == "llmaj_requirement"
+        else Requirement("must mention Paris")
+    )
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+
+    with (
+        patch.object(
+            OpenAIBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+        caplog.at_level("WARNING"),
+    ):
+        await backend._generate_from_context(action, ctx, model_options={})
+
+    mock_standard.assert_awaited_once()
+    assert "registered as 'lora'" not in caplog.text
+
+
+async def test_requirement_that_is_both_alora_and_llmaj_uses_llmaj():
+    """A requirement subclassing both `ALoraRequirement` and `LLMaJRequirement` is judged."""
+
+    class _JudgedALoraRequirement(ALoraRequirement, LLMaJRequirement):
+        pass
+
+    backend = _make_backend_with_requirement_adapter()
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What is the capital of France?"))
+        .add(ModelOutputThunk("The capital of France is Paris."))
+    )
+
+    with (
+        patch.object(
+            OpenAIBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OpenAIBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+    ):
+        await backend._generate_from_context(
+            _JudgedALoraRequirement("must mention Paris", "requirement-check"),
+            ctx,
+            model_options={},
+        )
+
+    mock_intrinsic.assert_not_awaited()
+    mock_standard.assert_awaited_once()
 
 
 async def test_plain_requirement_over_empty_view_falls_back_to_llmaj(caplog):
@@ -1261,6 +2010,9 @@ async def test_decision_falls_back_to_top_k_without_label_ids():
     with patch.object(OpenAIBackend, "_vllm_label_token_ids", return_value=None):
         kwargs = await _run_decision_call(backend)
     assert "logprob_token_ids" not in kwargs["extra_body"]
+    # No schema, so no grammar constrains the one-token readout on any server.
+    assert "response_format" not in kwargs
+    assert "structured_outputs" not in kwargs["extra_body"]
     assert kwargs["logprobs"] is True
 
 
@@ -1473,3 +2225,363 @@ async def test_probe_label_order_comes_from_io_yaml():
     assert result["token"] == "yes"
     assert result["labels"] == ["yes", "no"]
     assert set(result["label_logprobs"]) == {"yes", "no"}
+
+
+# ---------------------------------------------------------------------------
+# Tool calls and tool_choice on the intrinsic path (issue #1874)
+# ---------------------------------------------------------------------------
+
+
+def _get_weather(city: str) -> str:
+    """Get the weather for a city.
+
+    Args:
+        city: City name.
+    """
+    return "sunny"
+
+
+async def _intrinsic_request_kwargs(
+    ctx: ChatContext, model_options: dict | None = None, tool_calls: bool = False
+) -> dict:
+    """Run one intrinsic call against a mocked client and return its kwargs."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"),
+            ctx,
+            backend,
+            strategy=None,
+            model_options=model_options or {},
+            tool_calls=tool_calls,
+        )
+        await mot.avalue()
+    return dict(mock_create.call_args.kwargs)
+
+
+def _tool_options() -> dict:
+    from mellea.backends.tools import MelleaTool
+
+    return {ModelOption.TOOLS: [MelleaTool.from_callable(_get_weather)]}
+
+
+async def test_tool_call_history_reaches_request():
+    tool_call = {
+        "id": "w1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What's the weather in Paris?"))
+        .add(Message("assistant", "", tool_calls=[tool_call]))
+        .add(Message("tool", "sunny", tool_call_id="w1"))
+        .add(Message("assistant", "It is sunny."))
+    )
+    kwargs = await _intrinsic_request_kwargs(ctx)
+    tool_turns = [m for m in kwargs["messages"] if m.get("tool_calls")]
+    assert len(tool_turns) == 1
+    assert tool_turns[0]["content"] is None
+    assert tool_turns[0]["tool_calls"][0]["function"]["name"] == "get_weather"
+
+
+async def test_no_tool_choice_sent_without_tools():
+    # An explicit `"tool_choice": null` makes vLLM >= 0.23 reject any request
+    # that also includes structured_outputs, so the key must be absent.
+    kwargs = await _intrinsic_request_kwargs(_make_context())
+    assert "tool_choice" not in kwargs
+
+
+async def test_tool_choice_none_when_tools_declared():
+    kwargs = await _intrinsic_request_kwargs(
+        _make_context(), model_options=_tool_options(), tool_calls=True
+    )
+    assert kwargs["tools"]
+    assert kwargs["tool_choice"] == "none"
+
+
+async def test_caller_tool_choice_overrides_default():
+    kwargs = await _intrinsic_request_kwargs(
+        _make_context(),
+        model_options={**_tool_options(), ModelOption.TOOL_CHOICE: "auto"},
+        tool_calls=True,
+    )
+    assert kwargs["tool_choice"] == "auto"
+
+
+async def test_tool_result_without_id_reaches_request():
+    # A context from a backend whose tool calls carry no id (Hugging Face,
+    # Ollama): the adapter-function call goes through (review of #1877).
+    tool_call = {
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    ctx = (
+        ChatContext()
+        .add(Message("user", "What's the weather in Paris?"))
+        .add(Message("assistant", "", tool_calls=[tool_call]))
+        .add(Message("tool", "sunny"))
+        .add(Message("assistant", "It is sunny."))
+    )
+    kwargs = await _intrinsic_request_kwargs(ctx)
+    tool_turns = [m for m in kwargs["messages"] if m["role"] == "tool"]
+    assert len(tool_turns) == 1 and "tool_call_id" not in tool_turns[0]
+
+
+# ---------------------------------------------------------------------------
+# Prompt fallback
+# ---------------------------------------------------------------------------
+
+_PROMPT_SCHEMA = {
+    "type": "object",
+    "properties": {"answerability": {"type": "string"}},
+    "required": ["answerability"],
+}
+
+_PROMPT_CONFIG = {
+    "model": None,
+    "response_format": json.dumps(_PROMPT_SCHEMA),
+    "transformations": None,
+    "instruction": "Classify the last user question as answerable or unanswerable.",
+    "parameters": {"max_completion_tokens": 64},
+    "sentence_boundaries": None,
+    "docs_as_message": "string",
+}
+
+
+def _prompt_adapter(name: str = "answerability") -> _AdapterCore:
+    return _AdapterCore(
+        identity=Identity(name=name, adapter_type="prompt", capability=name),
+        io_contract=get_io_contract(name),
+        weights=PromptBinding(
+            name=name,
+            repo_id="ibm-granite/granitelib-rag-r1.0",
+            revision="abc123",
+            target_model_name="any",
+        ),
+    )
+
+
+def _plain_backend() -> OpenAIBackend:
+    return OpenAIBackend(
+        model_id="gpt-4o", api_key="fake-key", base_url="http://localhost:9999/v1"
+    )
+
+
+def _make_backend_with_prompt(config: dict = _PROMPT_CONFIG) -> OpenAIBackend:
+    backend = _plain_backend()
+    backend.add_adapter(_prompt_adapter(), config=deepcopy(config))
+    return backend
+
+
+async def _prompt_request_kwargs(
+    backend: OpenAIBackend, ctx: ChatContext | None = None
+) -> dict:
+    mock_create = AsyncMock(return_value=_simple_chat_completion())
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = mock_create
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), ctx or _make_context(), backend, strategy=None
+        )
+        await mot.avalue()
+    mock_create.assert_called_once()
+    return dict(mock_create.call_args.kwargs)
+
+
+def test_resolve_adapter_falls_back_to_prompt_when_model_is_not_switch(tmp_path):
+    """A model with no embedded adapters (e.g. gpt-4o) resolves the catalog prompt."""
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(yaml.safe_dump(_PROMPT_CONFIG))
+    backend = _plain_backend()
+    with (
+        patch(
+            "mellea.backends.adapters.adapter._discover_embedded_adapters",
+            side_effect=FileNotFoundError("adapter_index.json was not found"),
+        ),
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+            return_value=(io_yaml, True),
+        ),
+    ):
+        adapter = backend.resolve_adapter("answerability")
+
+    assert isinstance(adapter.weights, PromptBinding)
+    assert adapter.weights.target_model_name == "any"
+    assert backend.list_adapters() == ["answerability_prompt"]
+
+
+@pytest.mark.parametrize(
+    ("adapter_source", "error", "level"),
+    [
+        (None, FileNotFoundError("adapter_index.json was not found"), logging.DEBUG),
+        (
+            "/nonexistent/dir/typo",
+            FileNotFoundError("adapter_index.json was not found"),
+            logging.WARNING,
+        ),
+        (
+            "my-org/granite-switch",
+            _NoEmbeddedAdaptersError("my-org/granite-switch", "answerability", {}),
+            logging.DEBUG,
+        ),
+    ],
+)
+def test_discovery_fallback_warns_only_for_explicit_adapter_source(
+    tmp_path, caplog, adapter_source, error, level
+):
+    """Only a missing repo named by an explicit `adapter_source` warns."""
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(yaml.safe_dump(_PROMPT_CONFIG))
+    backend = OpenAIBackend(
+        model_id="gpt-4o",
+        api_key="fake-key",
+        base_url="http://localhost:9999/v1",
+        adapter_source=adapter_source,
+    )
+    with (
+        patch(
+            "mellea.backends.adapters.adapter._discover_embedded_adapters",
+            side_effect=error,
+        ),
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+            return_value=(io_yaml, True),
+        ),
+        caplog.at_level(logging.DEBUG, logger="mellea"),
+    ):
+        backend.resolve_adapter("answerability")
+
+    [record] = [r for r in caplog.records if "No usable embedded adapter" in r.message]
+    assert record.levelno == level
+
+
+def test_add_adapter_prompt_self_fetches_config_when_none():
+    backend = _plain_backend()
+    with patch(
+        "mellea.backends.openai._obtain_prompt_io_yaml_config",
+        return_value=deepcopy(_PROMPT_CONFIG),
+    ) as fetch:
+        backend.add_adapter(_prompt_adapter())
+
+    fetch.assert_called_once()
+    assert backend._composed_adapter_configs["answerability_prompt"] == _PROMPT_CONFIG
+
+
+def test_add_adapter_prompt_without_instruction_raises():
+    backend = _plain_backend()
+    with pytest.raises(ValueError, match="no usable 'instruction'"):
+        backend.add_adapter(
+            _prompt_adapter(), config={**_PROMPT_CONFIG, "instruction": None}
+        )
+    assert backend.list_adapters() == []
+
+
+async def test_prompt_generation_runs_base_model_without_activation():
+    backend = _make_backend_with_prompt()
+    kwargs = await _prompt_request_kwargs(backend)
+
+    assert kwargs["model"] == "gpt-4o"
+    extra_body = kwargs.get("extra_body", {})
+    assert "adapter_name" not in extra_body.get("chat_template_kwargs", {})
+    assert kwargs["messages"][-1]["content"] == _PROMPT_CONFIG["instruction"]
+    assert kwargs["response_format"]["json_schema"]["schema"] == _PROMPT_SCHEMA
+
+
+@pytest.mark.parametrize("vllm", [True, False])
+async def test_prompt_generation_sends_structured_outputs_only_to_vllm(vllm):
+    backend = _make_backend_with_prompt()
+    backend._use_structured_output_for_raw = vllm
+    kwargs = await _prompt_request_kwargs(backend)
+
+    assert ("structured_outputs" in kwargs.get("extra_body", {})) is vllm
+    assert kwargs["response_format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("with_docs", [True, False])
+async def test_prompt_generation_moves_documents_into_messages(with_docs):
+    """A prompt with `docs_as_message` unset sends documents in the messages."""
+    backend = _make_backend_with_prompt({**_PROMPT_CONFIG, "docs_as_message": None})
+    backend._use_structured_output_for_raw = False
+    documents = [Document("The square root of 4 is 2.")] if with_docs else None
+    ctx = ChatContext().add(
+        Message("user", "What is the square root of 4?", documents=documents)
+    )
+    kwargs = await _prompt_request_kwargs(backend, ctx)
+
+    extra_body = kwargs.get("extra_body", {})
+    assert "documents" not in extra_body
+    assert "chat_template_kwargs" not in extra_body
+    if with_docs:
+        assert "The square root of 4 is 2." in kwargs["messages"][0]["content"]
+        assert kwargs["messages"][0]["role"] == "user"
+    else:
+        assert kwargs["messages"][0]["content"] == "What is the square root of 4?"
+
+
+async def test_prompt_decoding_document_sentences_without_documents():
+    """With no documents, decoding does not read the question as the documents JSON."""
+    config = {
+        **_PROMPT_CONFIG,
+        "response_format": None,
+        "docs_as_message": None,
+        "sentence_boundaries": {"documents": "c"},
+        "transformations": [
+            {
+                "type": "decode_sentences",
+                "input_path": [None, "c"],
+                "source": ["documents"],
+                "output_names": {"text": "citation_text"},
+            }
+        ],
+    }
+    backend = _make_backend_with_prompt(config)
+    backend._use_structured_output_for_raw = False
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock(
+        return_value=_simple_chat_completion("[]")
+    )
+    with patch.object(
+        OpenAIBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("answerability"), _make_context(), backend, strategy=None
+        )
+        assert json.loads(await mot.avalue()) == []
+
+
+async def test_prompt_generation_fires_invocation_complete():
+    pytest.importorskip("cpex", reason="cpex not installed — install mellea[hooks]")
+    backend = _make_backend_with_prompt()
+    with (
+        patch("mellea.backends.adapters._core.has_plugins", return_value=True),
+        patch(
+            "mellea.backends.adapters._core.invoke_hook", new_callable=AsyncMock
+        ) as mock_invoke,
+    ):
+        await _prompt_request_kwargs(backend)
+
+    payloads = [
+        call.args[1]
+        for call in mock_invoke.call_args_list
+        if call.args[0] is HookType.ADAPTER_FUNCTION_INVOCATION_COMPLETE
+    ]
+    assert len(payloads) == 1
+    assert payloads[0].binding_type == "prompt"
+    assert payloads[0].outcome == "success"

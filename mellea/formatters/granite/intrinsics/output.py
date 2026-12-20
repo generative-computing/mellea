@@ -28,7 +28,7 @@ from ..base.types import (
 # Local
 from . import _json_util
 from .input import sentence_delimiter
-from .util import make_config_dict
+from .util import make_config_dict, output_type
 
 _logger = logging.getLogger(__name__)
 
@@ -639,11 +639,22 @@ class DecodeSentences(AddFieldsTransformation):
                 else:
                     # Model requires documents in a user message. Decode the message.
                     if self.config["docs_as_message"] == "json":
-                        documents_json = json.loads(chat_completion.messages[0].content)
+                        docs_content = chat_completion.messages[0].content
+                        if docs_content is None:
+                            raise ValueError(
+                                f"'{self.rule_name()}' expected documents as JSON in "
+                                f"the first message, but it has no content."
+                            )
+                        documents_json = json.loads(docs_content)
                         documents = [Document.model_validate(d) for d in documents_json]
                     elif self.config["docs_as_message"] == "roles":
                         for message in chat_completion.messages:
                             if message.role.startswith("document "):
+                                if message.content is None:
+                                    raise ValueError(
+                                        f"Document message '{message.role}' has no "
+                                        f"content."
+                                    )
                                 document = Document(
                                     doc_id=message.role[len("document ") :],
                                     text=message.content,
@@ -678,6 +689,11 @@ class DecodeSentences(AddFieldsTransformation):
                 # Use second-to-last turn if the input processing added an instruction turn
                 message_ix = -2 if self.config["instruction"] else -1
                 target_text = chat_completion.messages[message_ix].content
+                if target_text is None:
+                    raise ValueError(
+                        f"'{self.rule_name()}' cannot decode sentences of the last "
+                        f"message: it has no text content (a tool-call-only turn)."
+                    )
                 local_results = _desplit_sentences(target_text, tag, next_sentence_num)
                 num_local_sentences = len(local_results["begins"])
                 begins.extend(local_results["begins"])
@@ -700,7 +716,18 @@ class DecodeSentences(AddFieldsTransformation):
                 # Use second-to-last as the boundary if an instruction turn was added
                 last_ix = -2 if self.config["instruction"] else -1
                 history_messages = chat_completion.messages[:last_ix]
+                # Documents moved into the messages are not conversation history.
+                if self.config["docs_as_message"] == "json":
+                    history_messages = history_messages[1:]
+                elif self.config["docs_as_message"] == "roles":
+                    history_messages = [
+                        m
+                        for m in history_messages
+                        if not m.role.startswith("document ")
+                    ]
                 for i, message in enumerate(history_messages):
+                    if message.content is None:
+                        continue
                     local_results = _desplit_sentences(
                         message.content, tag, next_sentence_num
                     )
@@ -1509,6 +1536,26 @@ class IntrinsicsResultProcessor(ChatCompletionResultProcessor):
                         derived_content,
                     )
                 content = derived_content
+
+        if content is None:
+            raise ValueError(
+                "The model response has no content to post-process (content is "
+                "None); adapter functions expect a text response."
+            )
+
+        # Text output: return the content as written, no JSON round-trip.
+        # The io.yaml declares `output: {type: text}` and has no transformation
+        # rules; the adapter produces free text (a sentence, a rewrite), not JSON.
+        # Its logprobs are kept: unlike a JSON result's, they still match the
+        # content token for token, so a caller can read how sure the adapter was.
+        if output_type(self.config) == "text" and not self.rules:
+            if not content.strip():
+                raise ValueError(
+                    "The text adapter returned no text (an empty or whitespace-only "
+                    "response); a text output has to say something."
+                )
+            updated_message = choice.message.model_copy(update={"content": content})
+            return choice.model_copy(update={"message": updated_message})
 
         # Parse JSON output twice: Once to verify valid JSON and once to compute offsets
         # Note that we don't currently check schema, as that would require an additional

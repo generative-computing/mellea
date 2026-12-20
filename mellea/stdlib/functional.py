@@ -347,7 +347,7 @@ def instruct(
         requirements: A list of requirements that the instruction can be validated against.
         icl_examples: A list of in-context-learning examples that the instruction can be validated against.
         grounding_context: A list of grounding contexts that the instruction can use. They can bind as variables using a (key: str, value: str | ContentBlock) tuple.
-        user_variables: A dict of user-defined variables used to fill in Jinja placeholders in other parameters. This requires that all other provided parameters are provided as strings.
+        user_variables: Jinja2 substitutions applied to the `description`, `prefix`, requirement strings, and `icl_examples`. Those fields must be strings (`requirements` may also be `Requirement` instances). Grounding documents are passed through as-is and are not templated.
         prefix: A prefix string or ContentBlock to use when generating the instruction.
         output_prefix: A string or ContentBlock that defines a prefix for the output generation. Usually you do not need this.
         strategy: A SamplingStrategy that describes the strategy for validating and repairing/retrying for the instruct-validate-repair pattern. None means that no particular sampling strategy is used.
@@ -1442,7 +1442,7 @@ async def ainstruct(
         requirements: A list of requirements that the instruction can be validated against.
         icl_examples: A list of in-context-learning examples that the instruction can be validated against.
         grounding_context: A list of grounding contexts that the instruction can use. They can bind as variables using a (key: str, value: str | ContentBlock) tuple.
-        user_variables: A dict of user-defined variables used to fill in Jinja placeholders in other parameters. This requires that all other provided parameters are provided as strings.
+        user_variables: Jinja2 substitutions applied to the `description`, `prefix`, requirement strings, and `icl_examples`. Those fields must be strings (`requirements` may also be `Requirement` instances). Grounding documents are passed through as-is and are not templated.
         prefix: A prefix string or ContentBlock to use when generating the instruction.
         output_prefix: A string or ContentBlock that defines a prefix for the output generation. Usually you do not need this.
         strategy: A SamplingStrategy that describes the strategy for validating and repairing/retrying for the instruct-validate-repair pattern. None means that no particular sampling strategy is used.

@@ -100,6 +100,209 @@ def test_strip_data_uri_prefix_preserves_order():
     assert result == ["first", "second", "third"]
 
 
+# --- tool schema trimmed by the ollama client (#1696) ---
+
+
+def _booking_tools():
+    """Build the tools the trim-warning tests use, keyed by tool name.
+
+    - `book`: a Pydantic-model parameter. The client drops `properties` and `required`.
+    - `book_optional`: a `Model | None` parameter. The client drops `anyOf`.
+    - `add`: plain `int` parameters. Nothing nested, so the client drops nothing
+      (the control case that must not warn).
+    """
+    from pydantic import BaseModel
+
+    from mellea.backends.tools import MelleaTool
+
+    class Booking(BaseModel):
+        guest_name: str
+        nights: int
+
+    # Pydantic-model parameter: the client drops `properties` and `required`.
+    def book(booking: Booking) -> str:
+        """Book a room.
+
+        Args:
+            booking: the booking details
+        """
+        return "ok"
+
+    # `Model | None` parameter: the client drops `anyOf`, which holds the whole definition.
+    def book_optional(backup: Booking | None = None) -> str:
+        """Book a fallback room.
+
+        Args:
+            backup: a fallback booking
+        """
+        return "ok"
+
+    # Control case: plain types carry no `properties`/`required`/`anyOf`, so no warning.
+    # The body never runs; only the schema built from the signature and docstring matters.
+    def add(a: int, b: int) -> int:
+        """Add two numbers.
+
+        Args:
+            a: first
+            b: second
+        """
+        return a + b
+
+    return {
+        t.name: t
+        for t in (
+            MelleaTool.from_callable(book),
+            MelleaTool.from_callable(book_optional),
+            MelleaTool.from_callable(add),
+        )
+    }
+
+
+def _trim_warnings(caplog):
+    """Return the logged messages that are the trim warning, ignoring other log output."""
+    return [r.message for r in caplog.records if "ollama` client drops" in r.message]
+
+
+def test_warns_when_pydantic_model_parameter_is_trimmed(backend, caplog):
+    """A Pydantic-model parameter loses `properties`/`required`; the warning names it."""
+    import logging
+
+    backend._client = ollama.Client("http://localhost:11434")
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+
+    (msg,) = _trim_warnings(caplog)
+    assert "Tool 'book'" in msg
+    assert "`booking` loses ['properties', 'required']" in msg
+    assert "localhost:11434/v1" in msg
+
+
+def test_warns_when_optional_model_parameter_is_trimmed(backend, caplog):
+    """`Model | None` loses its `anyOf` branches."""
+    import logging
+
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed(
+            {"book_optional": tools["book_optional"]}
+        )
+
+    (msg,) = _trim_warnings(caplog)
+    assert "`backup` loses ['anyOf']" in msg
+
+
+def test_no_warning_for_plain_parameters(backend, caplog):
+    """Primitive parameters are untouched by the client, so nothing is logged."""
+    import logging
+
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"add": tools["add"]})
+
+    assert _trim_warnings(caplog) == []
+
+
+def test_trim_warning_is_logged_once_per_tool(backend, caplog):
+    """Repeated calls for the same tool warn once; a different tool still warns."""
+    import logging
+
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+        assert len(_trim_warnings(caplog)) == 1
+        backend._warn_if_tool_schema_is_trimmed(
+            {"book_optional": tools["book_optional"]}
+        )
+
+    assert len(_trim_warnings(caplog)) == 2
+
+
+def test_trim_warning_stops_once_client_keeps_the_keywords(
+    backend, caplog, monkeypatch
+):
+    """If a newer `ollama` client declares the keywords, there is nothing to warn about."""
+    import logging
+
+    prop = ollama.Tool.Function.Parameters.Property
+    keeps_everything = dict.fromkeys(
+        [*prop.model_fields, "properties", "required", "anyOf"]
+    )
+    monkeypatch.setattr(prop, "model_fields", keeps_everything)
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+
+    assert _trim_warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("base_url", "env_host", "expected"),
+    [
+        (None, None, "http://127.0.0.1:11434/v1"),
+        (None, "http://gpu-box:11434", "http://gpu-box:11434/v1"),
+        ("gpu-box:11434", None, "http://gpu-box:11434/v1"),
+        ("example.com", None, "http://example.com:11434/v1"),
+        (":56789", None, "http://127.0.0.1:56789/v1"),
+        ("example.com/path", None, "http://example.com:11434/path/v1"),
+        ("http://example.com:11434", None, "http://example.com:11434/v1"),
+        ("http://example.com:11434/", None, "http://example.com:11434/v1"),
+        ("[::1]:11434", None, "http://[::1]:11434/v1"),
+        ("https://gpu-box:11434", None, "https://gpu-box:11434/v1"),
+    ],
+)
+def test_trim_warning_points_at_the_host_the_client_resolved(
+    backend, caplog, monkeypatch, base_url, env_host, expected
+):
+    """The suggested URL is the one the `ollama` client resolved, not the raw `base_url`."""
+    import logging
+
+    if env_host is None:
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    else:
+        monkeypatch.setenv("OLLAMA_HOST", env_host)
+    # Constructing the real backend would hit the server check; building the client
+    # does not connect, so swap in a client resolved from the same inputs.
+    backend._client = ollama.Client(base_url)
+    tools = _booking_tools()
+    with caplog.at_level(logging.WARNING):
+        backend._warn_if_tool_schema_is_trimmed({"book": tools["book"]})
+
+    (msg,) = _trim_warnings(caplog)
+    assert f"base_url='{expected}'" in msg
+
+
+async def test_chat_generation_warns_when_tool_schema_is_trimmed(backend, caplog):
+    """`generate_from_chat_context` logs the trim warning for a tool the client trims."""
+    import logging
+    from unittest.mock import PropertyMock
+
+    from mellea.stdlib.components import Message
+
+    tools = _booking_tools()
+    mock_async = MagicMock()
+    mock_async.chat = MagicMock(return_value=MagicMock())
+    with (
+        patch.object(
+            type(backend),
+            "_async_client",
+            new_callable=PropertyMock,
+            return_value=mock_async,
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        await backend.generate_from_chat_context(
+            Message("user", "Book a room for Ada."),
+            SimpleContext(),
+            model_options={ModelOption.TOOLS: [tools["book"]]},
+            tool_calls=True,
+        )
+
+    (msg,) = _trim_warnings(caplog)
+    assert "Tool 'book'" in msg
+
+
 # --- _to_ollama_tool_calls ---
 
 
@@ -322,6 +525,20 @@ def test_make_backend_specific_removes_sentinel_keys(backend):
     result = backend._make_backend_specific_and_remove(opts)
     # Sentinel keys not in from_mellea_model_opts_map should be removed
     assert ModelOption.SYSTEM_PROMPT not in result
+
+
+def test_ollama_stop_sequences_round_trip(backend):
+    """Native `stop` -> sentinel -> `stop` round trip."""
+    stops = ["END", "\n\nUser:"]
+
+    simplified = backend._simplify_and_merge({"stop": stops})
+    assert simplified[ModelOption.STOP_SEQUENCES] == stops
+
+    backend_specific = backend._make_backend_specific_and_remove(
+        {ModelOption.STOP_SEQUENCES: stops}
+    )
+    assert backend_specific["stop"] == stops
+    assert ModelOption.STOP_SEQUENCES not in backend_specific
 
 
 # --- chat_response_delta_merge ---

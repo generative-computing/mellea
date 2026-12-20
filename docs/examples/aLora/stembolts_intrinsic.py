@@ -64,14 +64,7 @@ def _stembolt_adapter() -> Adapter:
 
 class StemboltIntrinsic(Intrinsic):
     def __init__(self):
-        # adapter_types is required here: "stembolts" is outside Mellea's
-        # intrinsics catalog, so Intrinsic has no catalog entry to fall
-        # back to (Epic #929, issue #1144).
-        Intrinsic.__init__(
-            self,
-            intrinsic_name=_INTRINSIC_ADAPTER_NAME,
-            adapter_types=(AdapterType.ALORA,),
-        )
+        Intrinsic.__init__(self, intrinsic_name=_INTRINSIC_ADAPTER_NAME)
 
 
 async def async_stembolt_failure_analysis(

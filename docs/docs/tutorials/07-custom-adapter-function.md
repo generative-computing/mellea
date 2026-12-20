@@ -96,15 +96,13 @@ need raw output or a pass/fail validation.
 ### Directly, for raw output
 
 ```python
-from mellea.backends.adapters.catalog import AdapterType
 from mellea.stdlib.components.intrinsic import Intrinsic
 import mellea.stdlib.functional as mfuncs
 from mellea.stdlib.components import Message
 from mellea.stdlib.context import ChatContext
 
-# adapter_types is required for a name outside the catalog — Intrinsic has
-# no catalog entry to look up adapter_types from otherwise.
-action = Intrinsic("custom-failure-check", adapter_types=(AdapterType.ALORA,))
+# Runs the adapter registered in Step 2.
+action = Intrinsic("custom-failure-check")
 ctx = ChatContext().add(Message("user", "Observed black soot on intake."))
 out, _ = mfuncs.act(action, ctx, backend)
 print(out)
@@ -125,8 +123,6 @@ m = MelleaSession(backend, ctx=ChatContext())
 failure_check = ALoraRequirement(
     "The failure mode must not be 'no_failure'.",
     intrinsic_name="custom-failure-check",
-    # Required for the same reason as Intrinsic's adapter_types above.
-    adapter_types=(AdapterType.ALORA,),
 )
 result = m.instruct(
     "Summarize this technician note: {{note}}",
@@ -134,6 +130,35 @@ result = m.instruct(
     requirements=[failure_check],
 )
 ```
+
+## Tools in the `io.yaml`
+
+An adapter trained on conversations that declare tools saw those
+declarations in its prompt: the chat template renders them. Two optional
+`io.yaml` fields serve it the same way:
+
+```yaml
+tools:  # the OpenAI tool schemas the adapter was trained with
+  - type: function
+    function:
+      name: get_state
+      description: The game's current state.
+      parameters: {type: object, properties: {}}
+tool_choice: none  # sent to OpenAI-compatible servers; "none" when absent
+```
+
+- `tools` is sent when a call passes no tools of its own; a call's own tools
+  replace it.
+- `tool_choice` defaults to `"none"`: the adapter reads the declarations but
+  is not expected to call them, and vLLM rejects a request that declares
+  tools without a `tool_choice` unless it was started with
+  `--enable-auto-tool-choice`. The Hugging Face backend's chat template
+  takes no `tool_choice`, so it is not used there.
+
+A one-token decision adapter (an `io.yaml` with a `first_token`
+transformation) cannot declare tools: decision calls refuse them, because
+the trained decision prompt has no tool block (see
+[One-token decisions](./09-one-token-decisions.md)).
 
 ## What replaced the old approach
 
@@ -145,9 +170,8 @@ that this tutorial's composed `Adapter` replaces without a class of its own:
 2. **Making the name usable by `Intrinsic`/`ALoraRequirement`** —
    `CustomIntrinsicAdapter` monkey-patched Mellea's global intrinsics catalog
    to add the custom name before constructing anything. `Intrinsic` and
-   `ALoraRequirement` now accept `adapter_types` explicitly instead, so no
-   catalog mutation is needed — only the caller's own process is affected,
-   and there is no shared global state to leak between callers.
+   `ALoraRequirement` now accept a name outside the catalog directly, so the
+   catalog never needs patching.
 
 **See also:** [Adapter functions](../advanced/intrinsics.md) |
 [LoRA and aLoRA adapters](../advanced/lora-and-alora-adapters.md) |

@@ -93,7 +93,7 @@ def is_vllm_server_with_structured_output(
 ) -> bool:
     """Attempts to determine if the backend is a vllm server with version >= v0.12.0. Defaults to false.
 
-    v0.12.0 was the last version to support guided_json params. It's now under structured_outputs.
+    v0.12.0 removed the `guided_json` request field; from that version the schema goes under `structured_outputs`.
 
     Args:
         base_url: Base url for LLM API.

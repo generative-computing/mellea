@@ -53,11 +53,29 @@ def check_prepare_s2_context_accepts_cblock_and_mot() -> None:
 async def check_generate_and_validate_accepts_cblock() -> None:
     # The `action` parameter takes the widened union.
     await strategy._generate_and_validate(
-        backend, cblock_action, ctx, reqs, backend, None, None, False
+        backend,
+        cblock_action,
+        ctx,
+        reqs,
+        backend,
+        None,
+        None,
+        False,
+        original_action=cblock_action,
+        action_is_original=True,
     )
 
 
 async def check_generate_and_validate_accepts_mot() -> None:
     await strategy._generate_and_validate(
-        backend, mot_action, ctx, reqs, backend, None, None, False
+        backend,
+        mot_action,
+        ctx,
+        reqs,
+        backend,
+        None,
+        None,
+        False,
+        original_action=mot_action,
+        action_is_original=True,
     )

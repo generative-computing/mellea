@@ -473,12 +473,21 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
         Returns:
             ChatCompletion: Copy of the original chat completion with sentence
                 boundaries marked in the last message and in documents.
+
+        Raises:
+            ValueError: If last-message sentence boundaries are requested and the
+                last message has no text content (a tool-call-only turn).
         """
         # Mark sentence boundaries in the last message.
         # last_message uses its own numbering starting from 0, independent of
         # the numbering used for documents and conversation history.
         if self.sentence_boundaries and "last_message" in self.sentence_boundaries:
             messages = chat_completion.messages.copy()  # Do not modify input!
+            if messages[-1].content is None:
+                raise ValueError(
+                    "Cannot mark sentence boundaries in the last message: it has "
+                    "no text content (a tool-call-only turn)."
+                )
             last_message_as_sentences = list(
                 self.sentence_splitter.tokenize(messages[-1].content)
             )
@@ -540,6 +549,8 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
             if history_tag:
                 messages = chat_completion.messages.copy()  # Do not modify input!
                 for i, message in enumerate(messages[:-1]):
+                    if message.content is None:
+                        continue
                     msg_as_sentences = list(
                         self.sentence_splitter.tokenize(message.content)
                     )
@@ -702,7 +713,7 @@ class IntrinsicsRewriter(ChatCompletionRewriter):
             )
         if self.invocation_text is not None:
             marker_count = sum(
-                m.content.count(self.invocation_text) for m in final_messages
+                (m.content or "").count(self.invocation_text) for m in final_messages
             )
             if marker_count != 1:
                 raise _InvocationMarkerError(

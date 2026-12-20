@@ -18,6 +18,7 @@ import abc
 import contextlib
 import copy
 import hashlib
+import logging
 import pathlib
 import shutil
 import tempfile
@@ -51,7 +52,7 @@ from .catalog import (
     fetch_intrinsic_metadata,
     known_intrinsic_names,
 )
-from .io_contracts import get_io_contract
+from .io_contracts import get_io_contract, io_contract_for
 
 
 class Adapter(abc.ABC):
@@ -543,7 +544,7 @@ def _io_config_root(model_path: pathlib.Path) -> pathlib.Path:
 
 
 def _embedded_adapter_from_entry(
-    intrinsic_name: str, technology: str
+    intrinsic_name: str, technology: str, config: dict | None = None
 ) -> "_AdapterCore":
     """Build a composed embedded `Adapter` from one `adapter_index.json` entry.
 
@@ -557,6 +558,9 @@ def _embedded_adapter_from_entry(
             function name (conventionally `<name>_probe`): the output contract
             is keyed by name, so reusing a generative capability's name would
             apply that capability's schema to the one-token readout.
+        config (dict | None): The adapter's parsed io.yaml configuration, used
+            to select the right I/O contract (e.g. `_TextContract` when the
+            io.yaml declares `output: {type: text}`).
 
     Returns:
         _AdapterCore: A composed `Adapter` whose `weights` is an
@@ -581,7 +585,7 @@ def _embedded_adapter_from_entry(
             adapter_type=cast(Literal["lora", "alora"], adapter_type),
             capability=capability,
         ),
-        io_contract=get_io_contract(intrinsic_name),
+        io_contract=io_contract_for(intrinsic_name, config),
         weights=EmbeddedBinding(),
     )
 
@@ -608,10 +612,10 @@ def _embedded_adapters_from_model_directory(
     Raises:
         FileNotFoundError: If `adapter_index.json` is missing.
         ValueError: If an `io.yaml` file listed in the index cannot be found,
-            if an `io_config` path escapes the model directory, if an entry's
-            no adapters are found. Entries
-            with an unsupported `technology` (e.g. `"sr"`) are skipped with a
-            warning so the remaining adapters still load.
+            if an `io_config` path escapes the model directory, or if no
+            adapters are found. Entries with an unsupported `technology` (e.g.
+            `"sr"`) are skipped with a warning so the remaining adapters still
+            load; when nothing loads, the error names the skipped entries.
     """
     import json as _json
 
@@ -630,25 +634,31 @@ def _embedded_adapters_from_model_directory(
     allowed_root = _io_config_root(model_path)
 
     adapters: list[tuple[_AdapterCore, dict]] = []
+    skipped: dict[str, str] = {}
     for entry in index.get("adapters", []):
         entry_name = entry.get("adapter_name")
         if entry_name is None:
             continue
         if intrinsic_name is not None and entry_name != intrinsic_name:
             continue
-        io_config_rel = entry.get("io_config")
-        if io_config_rel is None:
-            continue
         technology = entry.get("technology", "lora")
         if not _is_supported_embedded_technology(technology):
-            # Skip unsupported slots before reading an io.yaml they may not publish.
-            MelleaLogger.get_logger().warning(
-                "Skipping embedded adapter function %r: technology %r is not "
-                "supported (supported: %s).",
-                entry_name,
-                technology,
-                sorted(_EMBEDDED_TECHNOLOGIES),
+            # Skip unsupported slots before reading an io.yaml they may not publish,
+            # and before the io_config check below so an entry that omits it is
+            # still reported by technology rather than silently dropped.
+            skipped[entry_name] = (
+                f"technology {technology!r} is not supported "
+                f"(supported: {sorted(_EMBEDDED_TECHNOLOGIES)})"
             )
+            MelleaLogger.get_logger().warning(
+                "Skipping embedded adapter function %r: %s.",
+                entry_name,
+                skipped[entry_name],
+            )
+            continue
+
+        io_config_rel = entry.get("io_config")
+        if io_config_rel is None:
             continue
 
         io_config_path = model_path / io_config_rel
@@ -668,17 +678,52 @@ def _embedded_adapters_from_model_directory(
         with open(io_config_path, encoding="utf-8") as f:
             config_dict = yaml.safe_load(f)
 
-        adapter = _embedded_adapter_from_entry(entry_name, technology)
+        adapter = _embedded_adapter_from_entry(entry_name, technology, config_dict)
         adapters.append((adapter, config_dict))
 
     if not adapters:
-        if intrinsic_name is not None:
-            raise ValueError(
-                f"No adapter found for adapter function '{intrinsic_name}' in {model_path}"
-            )
-        raise ValueError(f"No adapters found in {model_path}")
+        raise _NoEmbeddedAdaptersError(model_path, intrinsic_name, skipped)
 
     return adapters
+
+
+class _NoEmbeddedAdaptersError(ValueError):
+    """No registrable adapter in a Granite Switch index, naming any skipped entries.
+
+    Carries its parts so `_embedded_adapters_from_hub` can restate the message
+    against the repo ID instead of the materialised cache path.
+
+    Args:
+        location (str | pathlib.Path): Model directory or Hub repo ID searched.
+        intrinsic_name (str | None): The adapter function requested, if any.
+        skipped (dict[str, str]): Skipped entry names mapped to their reasons.
+    """
+
+    def __init__(
+        self,
+        location: str | pathlib.Path,
+        intrinsic_name: str | None,
+        skipped: dict[str, str],
+    ) -> None:
+        """Build the message from the searched location and skipped entries."""
+        self.intrinsic_name = intrinsic_name
+        self.skipped = skipped
+        if intrinsic_name is not None:
+            message = (
+                f"No adapter found for adapter function '{intrinsic_name}' "
+                f"in {location}"
+            )
+            if intrinsic_name in skipped:
+                message += f": {skipped[intrinsic_name]}"
+        elif skipped:
+            details = "; ".join(f"{name!r}: {why}" for name, why in skipped.items())
+            message = (
+                f"No adapters found in {location}; skipped unsupported "
+                f"entries: {details}"
+            )
+        else:
+            message = f"No adapters found in {location}"
+        super().__init__(message)
 
 
 def _embedded_adapters_from_hub(
@@ -793,9 +838,16 @@ def _embedded_adapters_from_hub(
                         # `_embedded_adapters_from_model_directory` skips these
                         # too, possibly before an absent io.yaml would be read.
                         continue
-                    io_config_path = (snapshot_root / io_config_rel).resolve(
-                        strict=True
-                    )
+                    # ValueError: a broken Switch repo must not read as a non-Switch one.
+                    try:
+                        io_config_path = (snapshot_root / io_config_rel).resolve(
+                            strict=True
+                        )
+                    except OSError:
+                        raise ValueError(
+                            f"io_config '{io_config_rel}' listed in "
+                            "adapter_index.json is missing from the snapshot"
+                        )
                     if not io_config_path.is_relative_to(snapshot_cache_root):
                         raise ValueError(
                             f"io_config path '{io_config_rel}' escapes "
@@ -835,12 +887,19 @@ def _embedded_adapters_from_hub(
             "or gated, confirm you are authenticated (run "
             "`hf auth login` or set the HF_TOKEN environment variable)."
         ) from e
+    except _NoEmbeddedAdaptersError as e:
+        raise _NoEmbeddedAdaptersError(repo_id, e.intrinsic_name, e.skipped) from e
     except ValueError as e:
+        # Restate the location against the repo ID, keeping the reason (e.g. a
+        # missing io.yaml or a path that escapes the snapshot) rather than
+        # discarding it: the index may list the slot even when loading fails.
+        reason = str(e)
         if intrinsic_name is not None:
             raise ValueError(
-                f"No adapter found for adapter function '{intrinsic_name}' in {repo_id}"
+                f"No adapter found for adapter function '{intrinsic_name}' "
+                f"in {repo_id}: {reason}"
             ) from e
-        raise ValueError(f"No adapters found in {repo_id}") from e
+        raise ValueError(f"No adapters found in {repo_id}: {reason}") from e
 
 
 def _embedded_adapters_from_source(
@@ -873,6 +932,33 @@ def _embedded_adapters_from_source(
     return _embedded_adapters_from_hub(
         source, revision=revision, cache_dir=cache_dir, intrinsic_name=intrinsic_name
     )
+
+
+_TRAINED_TYPE_PREFERENCE = (AdapterType.ALORA, AdapterType.LORA)
+
+
+def _dedupe_embedded_adapters(
+    discovered: list[tuple["_AdapterCore", dict]],
+) -> list[tuple["_AdapterCore", dict]]:
+    """Keep one discovered embedded adapter per capability, ranked by `_TRAINED_TYPE_PREFERENCE`."""
+    by_capability: dict[str, tuple[_AdapterCore, dict]] = {}
+    for adapter, config in sorted(
+        discovered,
+        key=lambda e: _TRAINED_TYPE_PREFERENCE.index(
+            AdapterType(e[0].identity.adapter_type)
+        ),
+    ):
+        capability = adapter.identity.capability or adapter.identity.name
+        if capability in by_capability:
+            MelleaLogger.get_logger().warning(
+                f"Embedded adapter index lists more than one adapter for "
+                f"{capability!r}; using "
+                f"{_composed_adapter_key(by_capability[capability][0])!r} and "
+                f"skipping {_composed_adapter_key(adapter)!r}."
+            )
+            continue
+        by_capability[capability] = (adapter, config)
+    return list(by_capability.values())
 
 
 def _discover_embedded_adapters(
@@ -1167,8 +1253,149 @@ def validate_prompt_config(config: dict, *, name: str, source: str) -> None:
         )
 
 
+def _obtain_prompt_io_yaml_config(binding: PromptBinding) -> dict:
+    """Download and parse a prompt `binding`'s io.yaml.
+
+    A prompt binding has no weights, so this fetch is the only I/O its
+    registration does. It reads from the binding's resolved model slot
+    (`binding.target_model_name`, a base model name or the literal `"any"`) under
+    the `prompt` subdir. Only used when a composed `Adapter` wrapping a
+    `PromptBinding` is added without `config=`; `resolve_adapter` passes the
+    already-parsed config via `config=` and this is never reached.
+
+    Args:
+        binding: The `PromptBinding` to load `io.yaml` for.
+
+    Returns:
+        dict: The parsed `io.yaml` mapping.
+
+    Raises:
+        ValueError: `io.yaml` did not parse to a mapping.
+    """
+    io_yaml_path = intrinsics.obtain_io_yaml(
+        binding.name,
+        binding.target_model_name,
+        binding.repo_id,
+        revision=binding.resolved_revision(),
+        adapter_type="prompt",
+    )
+    with open(io_yaml_path, encoding="utf-8") as f:
+        loaded = yaml.safe_load(f)
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"io.yaml for prompt adapter {binding.name!r} at {io_yaml_path} "
+            f"did not parse to a mapping (got {type(loaded).__name__})."
+        )
+    return loaded
+
+
+def _normalize_adapter_type_filter(
+    adapter_types: "tuple[AdapterType, ...] | None",
+) -> frozenset[str] | None:
+    """Convert an `adapter_types` filter to a set of type strings.
+
+    Raises:
+        ValueError: `adapter_types` is empty.
+    """
+    if adapter_types is None:
+        return None
+    if len(adapter_types) == 0:
+        raise ValueError(
+            "adapter_types must name at least one adapter type; pass None to allow "
+            "every adapter type."
+        )
+    return frozenset(AdapterType(t).value for t in adapter_types)
+
+
+def _format_adapter_type_filter(allowed: frozenset[str]) -> str:
+    """Format an allowed-type set for an error message, e.g. `('alora', 'lora')`."""
+    return repr(tuple(sorted(allowed)))
+
+
+def _format_removal_hint(backend: "AdapterMixin", adapter: "_AdapterCore") -> str:
+    """Format how to remove a registered adapter, for an error message."""
+    key = _composed_adapter_key(adapter)
+    if isinstance(adapter.weights, LocalFileBinding):
+        return f"Free it first with its binding's `release()` (registered as {key!r})."
+    if type(backend).remove_adapter is AdapterMixin.remove_adapter:
+        return (
+            f"{type(backend).__name__} cannot deregister adapters; use a new "
+            "backend instance."
+        )
+    return f"Free it first with `backend.remove_adapter({key!r})`."
+
+
+def _validate_registered_type(
+    backend: "AdapterMixin",
+    name: str,
+    found: "_AdapterCore",
+    allowed: frozenset[str] | None,
+) -> "_AdapterCore":
+    """Return `found` if its type is in `allowed`.
+
+    Raises:
+        ValueError: `found`'s type is not in `allowed`.
+    """
+    if allowed is None or found.identity.adapter_type in allowed:
+        return found
+    raise ValueError(
+        f"Adapter function {name!r} is already registered on "
+        f"{type(backend).__name__} as {found.identity.adapter_type!r}, which "
+        f"adapter_types={_format_adapter_type_filter(allowed)} excludes. "
+        f"{_format_removal_hint(backend, found)}"
+    )
+
+
+def _means_no_embedded_adapter(error: BaseException) -> bool:
+    """Whether a Granite Switch discovery error means there is no embedded adapter.
+
+    `True` lets `resolve_adapter` fall back to a prompt; `False` means discovery
+    really failed and the error should be raised.
+    """
+    # The model's adapter_index.json doesn't list this capability (or lists it
+    # only as a slot type mellea can't run).
+    if isinstance(error, _NoEmbeddedAdaptersError):
+        return True
+    try:
+        from huggingface_hub.errors import (
+            GatedRepoError,
+            HFValidationError,
+            LocalEntryNotFoundError,
+            RepositoryNotFoundError,
+        )
+    except ImportError:
+        # Without huggingface_hub, discovery could only have read a local
+        # directory; a missing adapter_index.json means it isn't a Switch model.
+        return isinstance(error, FileNotFoundError)
+    # Raised when the Hub can't be reached and nothing is cached. It subclasses
+    # FileNotFoundError, so it must be checked before the next case, or an
+    # outage would silently fall back to a prompt.
+    if isinstance(error, LocalEntryNotFoundError):
+        return False
+    # FileNotFoundError: the repo downloaded but has no adapter_index.json, so
+    # it isn't a Switch model (e.g. a plain Granite model on vLLM).
+    # HFValidationError: the model id isn't a valid Hub repo id at all.
+    if isinstance(error, FileNotFoundError | HFValidationError):
+        return True
+    # `_embedded_adapters_from_hub` raises one PermissionError for both a
+    # missing repo and a gated one, keeping the Hub error as `__cause__`.
+    # - Missing (e.g. `gpt-4o`, or a private repo without auth): no adapter.
+    # - Gated: the repo exists and needs access granted, so raise it. Checked
+    #   explicitly because GatedRepoError subclasses RepositoryNotFoundError.
+    cause = error.__cause__
+    return (
+        isinstance(error, PermissionError)
+        and isinstance(cause, RepositoryNotFoundError)
+        and not isinstance(cause, GatedRepoError)
+    )
+
+
 def _register_available_composed_adapter(
-    backend: "AdapterMixin", name: str, base: str, metadata: IntrinsicsCatalogEntry
+    backend: "AdapterMixin",
+    name: str,
+    base: str,
+    metadata: IntrinsicsCatalogEntry,
+    allowed: frozenset[str] | None = None,
 ) -> None:
     """Register the first adapter in the fallback chain that exists for `base`.
 
@@ -1177,18 +1404,21 @@ def _register_available_composed_adapter(
     other errors propagate — and registers a `LocalFileBinding` (trained) or a
     `PromptBinding` (prompt, warning on `"any"`) for the first hit. Trained probes are
     limited to the catalogue's `adapter_types` for the capability; the trial-fetch is
-    the only per-model presence signal.
+    the only per-model presence signal. `allowed`, when given, skips the rungs whose
+    type it excludes.
 
     Module-level, not a method, so a spec'd mock backend in tests drives the real
     walk.
 
     Raises:
-        AdapterNotFoundError: No adapter or prompt fallback exists for `name` on
-            `base`.
+        AdapterNotFoundError: No adapter or prompt fallback allowed by `allowed`
+            exists for `name` on `base`.
     """
-    for adapter_type in (AdapterType.ALORA, AdapterType.LORA):
+    for adapter_type in _TRAINED_TYPE_PREFERENCE:
         # Skip a type the catalogue doesn't list, so a stray Hub dir can't win a denied type.
         if adapter_type not in metadata.adapter_types:
+            continue
+        if allowed is not None and adapter_type.value not in allowed:
             continue
         try:
             intrinsics.obtain_io_yaml(
@@ -1218,14 +1448,26 @@ def _register_available_composed_adapter(
         )
         return
 
+    if allowed is not None and AdapterType.PROMPT.value not in allowed:
+        raise AdapterNotFoundError(
+            f"Could not resolve an adapter of type "
+            f"{_format_adapter_type_filter(allowed)} for adapter function "
+            f"{name!r} on base model {base!r} from {metadata.repo_id}."
+        )
+
     try:
         io_yaml_path, used_any = intrinsics.resolve_prompt_io_yaml(
             name, base, metadata.repo_id, revision=metadata.revision
         )
     except AdapterNotFoundError as e:
+        wanted = (
+            "an adapter (aLoRA/LoRA) or prompt fallback"
+            if allowed is None
+            else f"an adapter of type {_format_adapter_type_filter(allowed)}"
+        )
         raise AdapterNotFoundError(
-            f"Could not resolve an adapter (aLoRA/LoRA) or prompt fallback for "
-            f"adapter function {name!r} on base model {base!r} from {metadata.repo_id}."
+            f"Could not resolve {wanted} for adapter function {name!r} on base "
+            f"model {base!r} from {metadata.repo_id}."
         ) from e
 
     target_model = "any" if used_any else base
@@ -1301,6 +1543,9 @@ class AdapterMixin(Backend, abc.ABC):
     `register_embedded_adapter_model`) when a merged decider config fails
     validation or a template check fails.
     """
+
+    _warned_about: set[str]
+    """Warn-once keys; set per instance by `FormatterBackend.__init__`."""
 
     # ---- Universal verbs (every adapter reality) ----
 
@@ -1527,7 +1772,9 @@ class AdapterMixin(Backend, abc.ABC):
         """
         return contextlib.nullcontext()
 
-    def resolve_adapter(self, name: str) -> _AdapterCore:
+    def resolve_adapter(
+        self, name: str, adapter_types: tuple[AdapterType, ...] | None = None
+    ) -> _AdapterCore:
         """Find or lazily register an adapter by capability name.
 
         Default implementation preserves Phase 0 behaviour, using the internal
@@ -1536,14 +1783,22 @@ class AdapterMixin(Backend, abc.ABC):
 
         Args:
             name (str): Capability name (e.g. `"answerability"`).
+            adapter_types (tuple[AdapterType, ...] | None): Adapter types this
+                resolve may register. A filter, not a priority list: the walk
+                order is unchanged. `None` allows every type.
 
         Returns:
             _AdapterCore: The registered adapter with the given capability.
 
         Raises:
-            ValueError: If the backend has no model ID, or (for a backend that
-                supports composed adapters) if no trained adapter and no prompt
-                fallback exists for `name` on the backend's base model.
+            ValueError: If the backend has no model ID.
+            ValueError: If `adapter_types` is an empty tuple.
+            ValueError: If `name` is already registered as a type not in
+                `adapter_types`.
+            ValueError: If the backend serves `name` only as types not in
+                `adapter_types`.
+            AdapterNotFoundError: If no adapter of a type in `adapter_types`
+                exists for `name` on the base model.
             KeyError: If the adapter cannot be found after registration.
 
         Note:
@@ -1558,9 +1813,10 @@ class AdapterMixin(Backend, abc.ABC):
             on `_adapter_activation_lock()`). A warm cache after the first
             resolve avoids the download either way.
         """
+        allowed = _normalize_adapter_type_filter(adapter_types)
         found = self._find_adapter(name)
         if found is not None:
-            return found
+            return _validate_registered_type(self, name, found, allowed)
 
         base = self.base_model_name
         if base is None:
@@ -1586,7 +1842,7 @@ class AdapterMixin(Backend, abc.ABC):
             # misleading "client code ... not idempotent" warning.
             found = self._find_adapter(name)
             if found is not None:
-                return found
+                return _validate_registered_type(self, name, found, allowed)
 
             if getattr(self, "_uses_embedded_adapters", False):
                 repo_id = (
@@ -1596,8 +1852,9 @@ class AdapterMixin(Backend, abc.ABC):
                 )
                 # Register composed Adapters discovered from the Granite Switch
                 # source. Valid only for backends whose add_adapter supports the
-                # Embedded/Granite Switch reality (currently OpenAIBackend and
-                # LocalHFBackend when configured with load_embedded_adapters=True).
+                # Embedded/Granite Switch reality and `PromptBinding` (currently
+                # OpenAIBackend and LocalHFBackend when configured with
+                # load_embedded_adapters=True).
                 #
                 # Passing config= lets add_adapter() cache it atomically with
                 # registration, gated behind its own duplicate-key guard; a
@@ -1605,24 +1862,99 @@ class AdapterMixin(Backend, abc.ABC):
                 # key) therefore never reaches the config write, so this
                 # can't clobber a live adapter's cached config the way a
                 # register-then-separately-cache sequence could.
-                discovered, skip_reasons = _discover_embedded_adapters(
-                    repo_id,
-                    revision=getattr(self, "_adapter_revision", "main"),
-                    intrinsic_name=name,
+                #
+                # When the source has no usable embedded adapter for `name`, fall
+                # back to the catalog's prompt (if `allowed` permits it).
+                fallback_to_prompt = (
+                    allowed is None or AdapterType.PROMPT.value in allowed
                 )
-                if skip_reasons:
-                    self._adapter_skip_reasons = {
-                        **self._adapter_skip_reasons,
-                        **skip_reasons,
-                    }
-                for a, config in discovered:
-                    self.add_adapter(a, config=config)
+                only_prompt = allowed == {AdapterType.PROMPT.value}
+                discovery_error: Exception | None = None
+                repo_missing = False
+                if not only_prompt:
+                    try:
+                        discovered, skip_reasons = _discover_embedded_adapters(
+                            repo_id,
+                            revision=getattr(self, "_adapter_revision", "main"),
+                            intrinsic_name=name,
+                        )
+                    except Exception as e:
+                        if not fallback_to_prompt or not _means_no_embedded_adapter(e):
+                            raise
+                        discovery_error = e
+                        repo_missing = not isinstance(e, _NoEmbeddedAdaptersError)
+                        discovered, skip_reasons = [], {}
+                    if skip_reasons:
+                        self._adapter_skip_reasons = {
+                            **self._adapter_skip_reasons,
+                            **skip_reasons,
+                        }
+                    if allowed is not None:
+                        allowed_discovered = [
+                            e
+                            for e in discovered
+                            if e[0].identity.adapter_type in allowed
+                        ]
+                        if discovered and not allowed_discovered:
+                            served = tuple(
+                                sorted({a.identity.adapter_type for a, _ in discovered})
+                            )
+                            not_available = ValueError(
+                                f"Adapter function {name!r} is not available as "
+                                f"{_format_adapter_type_filter(allowed)} on this "
+                                f"backend: {repo_id!r} serves it as {served!r}."
+                            )
+                            if not fallback_to_prompt:
+                                raise not_available
+                            discovery_error = not_available
+                        discovered = allowed_discovered
+                    for a, config in _dedupe_embedded_adapters(discovered):
+                        self.add_adapter(a, config=config)
+                if only_prompt or discovery_error is not None:
+                    # Only a catalogued capability can have a catalog prompt.
+                    if (
+                        discovery_error is not None
+                        and name not in known_intrinsic_names()
+                    ):
+                        raise discovery_error
+                    if discovery_error is not None:
+                        # An explicit `adapter_source` names a Switch model, so not
+                        # finding its repo at all likely means it is misconfigured.
+                        level = (
+                            logging.WARNING
+                            if repo_missing and getattr(self, "_adapter_source", None)
+                            else logging.DEBUG
+                        )
+                        MelleaLogger.get_logger().log(
+                            level,
+                            f"No usable embedded adapter for {name!r} in "
+                            f"{repo_id!r} ({discovery_error}); trying the prompt "
+                            "fallback.",
+                        )
+                    try:
+                        _register_available_composed_adapter(
+                            self,
+                            name,
+                            base,
+                            fetch_intrinsic_metadata(name),
+                            frozenset({AdapterType.PROMPT.value}),
+                        )
+                    except AdapterNotFoundError:
+                        if discovery_error is None:
+                            raise
+                        raise AdapterNotFoundError(
+                            f"{discovery_error} No prompt fallback for adapter "
+                            f"function {name!r} on base model {base!r} is "
+                            "published either."
+                        ) from discovery_error
             else:
                 metadata = fetch_intrinsic_metadata(name)
                 if self._supports_composed_adapters:
-                    # Register whichever adapter (or prompt) actually exists for
-                    # this base model.
-                    _register_available_composed_adapter(self, name, base, metadata)
+                    # Register whichever allowed adapter (or prompt) actually
+                    # exists for this base model.
+                    _register_available_composed_adapter(
+                        self, name, base, metadata, allowed
+                    )
                 else:
                     # A backend that does not support composed adapters predates
                     # the composed-Adapter contract (Epic #929, issue #1144).
@@ -1640,7 +1972,7 @@ class AdapterMixin(Backend, abc.ABC):
 
         found = self._find_adapter(name)
         if found is not None:
-            return found
+            return _validate_registered_type(self, name, found, allowed)
 
         # `_find_adapter` only matches `_AdapterCore` entries. If registration
         # above silently failed because a `LocalFileBinding` already claims a
@@ -1909,3 +2241,58 @@ class AdapterMixin(Backend, abc.ABC):
                 ):
                     return a
         return None
+
+    def _find_requirement_adapter(
+        self, adapter_name: str, *, explicit: bool
+    ) -> "_AdapterCore | None":
+        """Return the adapter to validate a requirement with, or `None` for LLM-as-a-judge.
+
+        An explicit `ALoraRequirement` gets whatever is registered; a plain
+        `Requirement` gets only an aLoRA or a prompt, and a skipped adapter warns
+        once.
+        """
+        found = self._find_adapter(adapter_name)
+        if explicit or found is None:
+            return found
+        if found.identity.adapter_type in ("alora", "prompt"):
+            return found
+        warn_key = f"requirement_reroute_skips_{_composed_adapter_key(found)}"
+        if warn_key not in self._warned_about:
+            self._warned_about.add(warn_key)
+            replace_hint = (
+                ""
+                if isinstance(found.weights, EmbeddedBinding)
+                else (
+                    " To route automatically, replace it with an aLoRA or prompt "
+                    f"adapter. {_format_removal_hint(self, found)}"
+                )
+            )
+            MelleaLogger.get_logger().warning(
+                f"not rerouting requirements to the {adapter_name!r} adapter: it is "
+                f"registered as {found.identity.adapter_type!r}, and automatic "
+                "routing only uses an aLoRA or a prompt; using LLM-as-a-judge "
+                "instead. To run it as is, use an ALoraRequirement."
+                f"{replace_hint} To keep LLM-as-a-judge without this warning, set "
+                "`default_to_constraint_checking_alora=False`."
+            )
+        return None
+
+    def _check_one_adapter_per_capability(self, adapter: "_AdapterCore") -> None:
+        """Raise if a different adapter for this name or capability is registered.
+
+        Raises:
+            ValueError: A different adapter for the same name or capability is
+                already registered.
+        """
+        key = _composed_adapter_key(adapter)
+        for name_or_capability in (adapter.identity.name, adapter.identity.capability):
+            if name_or_capability is None:
+                continue
+            existing = self._find_adapter(name_or_capability)
+            if existing is not None and _composed_adapter_key(existing) != key:
+                raise ValueError(
+                    f"Cannot register {key!r} on {type(self).__name__}: adapter "
+                    f"function {name_or_capability!r} is already registered as "
+                    f"{_composed_adapter_key(existing)!r}, and a backend holds one "
+                    f"adapter per capability. {_format_removal_hint(self, existing)}"
+                )

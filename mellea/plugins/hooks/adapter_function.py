@@ -17,8 +17,11 @@ class AdapterFunctionInvocationCompletePayload(MelleaBasePayload):
         name: Adapter function name (e.g. `"answerability"`).
         revision: Catalog revision of the adapter, or `None` if unpinned.
         binding_type: Weight-binding reality the adapter ran under (e.g.
-            `"local_file"`, `"embedded"`, `"prompt"`, `"server_mediated"`).
-        adapter_type: Adapter mechanism (e.g. `"lora"`, `"alora"`).
+            `"local_file"`, `"embedded"`, `"prompt"`, `"server_mediated"`),
+            or `"teacher"` when a learnable function's body answered the
+            call instead of an adapter (`mellea.stdlib.learnable`).
+        adapter_type: Adapter mechanism (e.g. `"lora"`, `"alora"`), or
+            `"teacher"` with `binding_type="teacher"`.
         outcome: `"success"`, `"schema_error"`, or `"error"`.
         error: The exception raised during invocation, or `None` on success.
 

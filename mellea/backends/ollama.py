@@ -33,6 +33,7 @@ from ..core import (
 )
 from ..core.base import AbstractMelleaTool
 from ..formatters import ChatFormatter, TemplateFormatter, granite as granite_formatters
+from ..formatters.granite.intrinsics import AdapterNotFoundError
 from ..helpers import (
     DEFAULT_CHUNK_TIMEOUT,
     ClientCache,
@@ -47,8 +48,23 @@ from ..helpers import (
 from ..stdlib.components import Intrinsic, Message
 from ..stdlib.requirements import ALoraRequirement, LLMaJRequirement, Requirement
 from ..telemetry.context import generate_request_id, with_context
-from .adapters._core import Adapter as _AdapterCore, Identity, ServerMediatedBinding
-from .adapters.adapter import AdapterInput, AdapterMixin, _composed_adapter_key
+from .adapters._core import (
+    Adapter as _AdapterCore,
+    Identity,
+    PromptBinding,
+    ServerMediatedBinding,
+)
+from .adapters.adapter import (
+    AdapterInput,
+    AdapterMixin,
+    _composed_adapter_key,
+    _format_adapter_type_filter,
+    _normalize_adapter_type_filter,
+    _obtain_prompt_io_yaml_config,
+    _register_available_composed_adapter,
+    _validate_registered_type,
+    validate_prompt_config,
+)
 from .adapters.catalog import AdapterType, fetch_intrinsic_metadata
 from .adapters.io_contracts import get_io_contract
 from .backend import FormatterBackend
@@ -284,6 +300,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         # don't redundantly re-download/re-parse the same io.yaml (resolve_adapter
         # is invoked from a worker thread via asyncio.to_thread).
         self._resolve_adapter_lock = threading.Lock()
+        # Makes add_adapter()'s checks and registry writes atomic.
+        self._adapter_lock = threading.RLock()
 
         # Setup the client and ensure that we have the model available.
         self._base_url = base_url
@@ -367,26 +385,43 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         Ollama serves adapter weights bundled into a model, so Mellea only
         registers the adapter's I/O contract and raw `io.yaml` configuration.
         The configured Ollama model tag activates the adapter at generation
-        time.
+        time. A `PromptBinding` (a weightless prompt fallback) runs against
+        the base model instead.
 
         Args:
             adapter (AdapterInput): A composed adapter with a
-                `ServerMediatedBinding`.
+                `ServerMediatedBinding` or a `PromptBinding`.
             config (dict | None): Parsed `io.yaml` configuration for the
-                adapter. Required because a composed adapter does not retain
-                the raw configuration that powers the legacy rewriter.
+                adapter. Required for a `ServerMediatedBinding` because a
+                composed adapter does not retain the raw configuration that
+                powers the legacy rewriter; fetched from the catalog when
+                omitted for a `PromptBinding`.
 
         Raises:
-            TypeError: If `adapter` does not use `ServerMediatedBinding`.
-            ValueError: If `config` is omitted for a composed adapter.
+            TypeError: If `adapter` does not use `ServerMediatedBinding` or
+                `PromptBinding`.
+            ValueError: If `config` is omitted for a server-mediated adapter.
+            ValueError: If a prompt config has no usable `instruction`.
+            ValueError: If a different adapter for the same name or capability
+                is already registered.
         """
         if not isinstance(adapter, _AdapterCore) or not isinstance(
-            adapter.weights, ServerMediatedBinding
+            adapter.weights, ServerMediatedBinding | PromptBinding
         ):
             raise TypeError(
                 "OllamaModelBackend only supports composed Adapters with a "
-                "ServerMediatedBinding. "
+                "ServerMediatedBinding or a PromptBinding. "
                 f"Got: {type(adapter).__name__}"
+            )
+        if isinstance(adapter.weights, PromptBinding):
+            binding = adapter.weights
+            if config is None:
+                config = _obtain_prompt_io_yaml_config(binding)
+            validate_prompt_config(
+                config,
+                name=binding.name,
+                source=f"on model slot {binding.target_model_name!r} "
+                f"in {binding.repo_id}",
             )
         if config is None:
             raise ValueError(
@@ -395,14 +430,16 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 "leave it discoverable but unable to generate."
             )
         key = _composed_adapter_key(adapter)
-        if key in self._added_adapters:
-            MelleaLogger.get_logger().warning(
-                f"attempted to add adapter {key!r} but it is already registered; "
-                "refusing to overwrite it."
-            )
-            return
-        self._added_adapters[key] = adapter
-        self._composed_adapter_configs[key] = config
+        with self._adapter_lock:
+            if key in self._added_adapters:
+                MelleaLogger.get_logger().warning(
+                    f"attempted to add adapter {key!r} but it is already "
+                    "registered; refusing to overwrite it."
+                )
+                return
+            self._check_one_adapter_per_capability(adapter)
+            self._added_adapters[key] = adapter
+            self._composed_adapter_configs[key] = config
 
     def list_adapters(self) -> list[str]:
         """Return qualified names of all registered adapters.
@@ -412,12 +449,16 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         """
         return list(self._added_adapters.keys())
 
-    def resolve_adapter(self, name: str) -> _AdapterCore:
+    def resolve_adapter(
+        self, name: str, adapter_types: tuple[AdapterType, ...] | None = None
+    ) -> _AdapterCore:
         """Find or register an Ollama model-mediated adapter by capability name.
 
         The model tag selected through `adapter_models` contains the adapter
         weights. Mellea downloads only the catalogued `io.yaml`, which
-        rewrites requests and processes the structured response.
+        rewrites requests and processes the structured response. Without a
+        usable tag, resolves the catalog's prompt fallback for the base model
+        instead, run against `model_id`.
 
         Concurrent calls for the same `name` are coalesced onto a single
         cold resolve rather than each independently re-downloading and
@@ -425,32 +466,42 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
 
         Args:
             name (str): Catalogued adapter function name.
+            adapter_types (tuple[AdapterType, ...] | None): Adapter types this
+                resolve may register; `None` allows any. Ollama cannot read the
+                type from the model tag, so it assumes the catalog's preferred
+                type, and the filter can only accept or refuse that type.
 
         Returns:
-            _AdapterCore: The registered server-mediated adapter.
+            _AdapterCore: The registered server-mediated or prompt adapter.
 
         Raises:
-            ValueError: If `name` has no entry in `adapter_models`, or if the
-                catalogued `io.yaml` is invalid.
+            ValueError: If `name` has no entry in `adapter_models` and
+                `adapter_types` excludes `"prompt"`, or if the catalogued
+                `io.yaml` is invalid.
+            ValueError: If `adapter_types` is an empty tuple.
+            ValueError: If `name` is already registered as a type not in
+                `adapter_types`.
+            ValueError: If the configured model tag serves `name` as a type not
+                in `adapter_types` and `adapter_types` excludes `"prompt"`.
+            AdapterNotFoundError: If there is no usable tag and no prompt
+                fallback is published for `name` on the base model.
+            ImportError: If `huggingface_hub` is not installed.
             KeyError: If registration does not yield a discoverable adapter.
         """
+        allowed = _normalize_adapter_type_filter(adapter_types)
         found = self._find_adapter(name)
         if found is not None:
-            return found
+            return _validate_registered_type(self, name, found, allowed)
         with self._resolve_adapter_lock:
-            return self._resolve_adapter_uncoalesced(name)
+            return self._resolve_adapter_uncoalesced(name, allowed)
 
-    def _resolve_adapter_uncoalesced(self, name: str) -> _AdapterCore:
+    def _resolve_adapter_uncoalesced(
+        self, name: str, allowed: frozenset[str] | None = None
+    ) -> _AdapterCore:
         """Cold-resolve path for `resolve_adapter`, run under `_resolve_adapter_lock`."""
         found = self._find_adapter(name)
         if found is not None:
-            return found
-
-        if name not in self._adapter_models:
-            raise ValueError(
-                f"No Ollama model tag configured for adapter function {name!r}; "
-                "add one to `adapter_models` before resolving it."
-            )
+            return _validate_registered_type(self, name, found, allowed)
 
         metadata = fetch_intrinsic_metadata(name)
         # Prefer aLoRA (shares the base model's KV cache) where the catalog
@@ -458,7 +509,50 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         # hallucination_detection, context-attribution ship LoRA only).
         use_alora = AdapterType.ALORA in metadata.adapter_types
         adapter_type = AdapterType.ALORA if use_alora else AdapterType.LORA
+        # A configured tag wins unless `allowed` excludes the type Ollama assumes
+        # it serves. Without a usable tag, fall back to the catalog's prompt (if
+        # `allowed` permits it).
+        fallback_to_prompt = allowed is None or AdapterType.PROMPT.value in allowed
+        tag_error: ValueError | None = None
+        if name not in self._adapter_models:
+            tag_error = ValueError(
+                f"No Ollama model tag configured for adapter function {name!r}; "
+                "add one to `adapter_models` before resolving it."
+            )
+        elif allowed is not None and adapter_type.value not in allowed:
+            tag_error = ValueError(
+                f"Adapter function {name!r} is not available as "
+                f"{_format_adapter_type_filter(allowed)} on this backend: Ollama "
+                f"assumes model tag {self._adapter_models[name]!r} serves it as "
+                f"{adapter_type.value!r}, the catalog's preferred type, since it "
+                "cannot read the type from the tag."
+            )
         try:
+            if tag_error is not None:
+                if not fallback_to_prompt:
+                    raise tag_error
+                if name in self._adapter_models:
+                    MelleaLogger.get_logger().debug(
+                        f"{tag_error} Trying the prompt fallback."
+                    )
+                try:
+                    _register_available_composed_adapter(
+                        self,
+                        name,
+                        self.base_model_name,
+                        metadata,
+                        frozenset({AdapterType.PROMPT.value}),
+                    )
+                except AdapterNotFoundError:
+                    raise AdapterNotFoundError(
+                        f"{tag_error} No prompt fallback for adapter function "
+                        f"{name!r} on base model {self.base_model_name!r} is "
+                        "published either."
+                    ) from tag_error
+                found = self._find_adapter(name)
+                if found is None:
+                    raise KeyError(f"Adapter {name!r} not found after registration")
+                return found
             config_path = granite_formatters.intrinsics.obtain_io_yaml(
                 name,
                 self.base_model_name,
@@ -668,6 +762,57 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         )
         return merged
 
+    def _warn_if_tool_schema_is_trimmed(
+        self, tools: dict[str, AbstractMelleaTool]
+    ) -> None:
+        """Warn once per tool when the `ollama` client drops part of a parameter's schema.
+
+        The `ollama` client re-validates every tool into its own `Tool` model, which keeps
+        only the keywords it declares. A parameter that carries `properties`, `required` or
+        `anyOf` (a Pydantic-model parameter, or `Model | None`) therefore reaches the model
+        without them. `OpenAIBackend` against Ollama's `/v1` endpoint sends the schema as is.
+
+        Args:
+            tools: The tools about to be sent, keyed by name.
+        """
+        # Read from the installed client so the warning stops once upstream keeps these keywords.
+        dropped_by_client = {"properties", "required", "anyOf"} - set(
+            ollama.Tool.Function.Parameters.Property.model_fields
+        )
+        for name, tool in tools.items():
+            # Keyed by tool name only, on purpose. A later tool with the same name but a
+            # different schema does not warn again. One warning per name is enough in practice.
+            warn_key = f"ollama_tool_schema_trimmed:{name}"
+            if warn_key in self._warned_about:
+                continue
+            parameters = tool.as_json_tool.get("function", {}).get("parameters", {})
+            trimmed = {
+                param: sorted(dropped_by_client & schema.keys())
+                for param, schema in (parameters.get("properties") or {}).items()
+                if isinstance(schema, dict) and dropped_by_client & schema.keys()
+            }
+            if not trimmed:
+                continue
+            self._warned_about.add(warn_key)
+            details = "; ".join(f"`{p}` loses {k}" for p, k in trimmed.items())
+            # The client has already resolved `base_url`/`OLLAMA_HOST` into a full URL;
+            # httpx keeps a trailing slash when the URL has a path, hence the rstrip.
+            # `_client` is private to `ollama.Client`; fall back to the configured URL if it goes away.
+            inner = getattr(self._client, "_client", None)
+            base_url = (
+                getattr(inner, "base_url", None)
+                or self._base_url
+                or "http://127.0.0.1:11434"
+            )
+            v1_url = f"{str(base_url).rstrip('/')}/v1"
+            MelleaLogger.get_logger().warning(
+                f"Tool '{name}': the `ollama` client drops parts of these parameter schemas "
+                f"before the request is sent ({details}), so the model may not see their "
+                f"fields. Use `OpenAIBackend(base_url='{v1_url}', "
+                "api_key='ollama')` for tools with Pydantic-model or `Model | None` "
+                "parameters."
+            )
+
     def _make_backend_specific_and_remove(
         self, model_options: dict[str, Any]
     ) -> dict[str, Any]:
@@ -708,7 +853,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         it to the Ollama model that bundles the adapter, and post-processes the
         model output through the intrinsic's result processor. The adapter is
         activated by the instruction text the rewriter appends to the
-        conversation, so no extra request field is needed.
+        conversation, so no extra request field is needed. A prompt fallback
+        sends the same rewritten conversation to the base model instead.
 
         Intrinsics default to options provided by `io.yaml`. Model options
         override these defaults. All model options besides streaming are
@@ -741,12 +887,12 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 "Intrinsics do not support streaming due to structured output parsing."
             )
 
-        allowed_types = tuple(at.value for at in action.adapter_types)
-        adapter = self._find_adapter(action.intrinsic_name, allowed_types)
+        adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
                 f"backend ({self}) has no adapter for processing adapter function: "
-                f"{action.intrinsic_name}"
+                f"{action.intrinsic_name}{hint}"
             )
         key = _composed_adapter_key(adapter)
         intrinsic_config = self._composed_adapter_configs.get(key)
@@ -758,21 +904,17 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
 
         # Ollama's chat API has no extra_body passthrough (unlike the OpenAI-
         # compatible endpoints this rewriter otherwise targets). If the
-        # io.yaml leaves `docs_as_message` unset, force "roles" here so the
+        # io.yaml leaves `docs_as_message` unset, force an encoding here so the
         # rewriter (encode) and result processor (decode) agree on where
         # documents live. Encoding them into the message without updating
         # this config would leave the result processor still looking for
         # documents in `extra_body`, where they no longer are — it would
         # silently decode zero document sentences instead of raising.
+        # A prompt runs on any model, whose chat template may drop the
+        # `document <id>` roles Granite templates render, so it gets "json".
         if not intrinsic_config.get("docs_as_message"):
-            intrinsic_config = {**intrinsic_config, "docs_as_message": "roles"}
-
-        rewriter = granite_formatters.IntrinsicsRewriter(
-            config_dict=intrinsic_config, model_name=adapter.identity.name
-        )
-        result_processor = granite_formatters.IntrinsicsResultProcessor(
-            config_dict=intrinsic_config
-        )
+            encoding = "json" if isinstance(adapter.weights, PromptBinding) else "roles"
+            intrinsic_config = {**intrinsic_config, "docs_as_message": encoding}
 
         linearized_context = ctx.view_for_generation()
         assert linearized_context is not None, (
@@ -792,10 +934,20 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         )
 
         docs = messages_to_docs(messages)
+        if not docs:
+            intrinsic_config = {**intrinsic_config, "docs_as_message": None}
 
+        rewriter = granite_formatters.IntrinsicsRewriter(
+            config_dict=intrinsic_config, model_name=adapter.identity.name
+        )
+        result_processor = granite_formatters.IntrinsicsResultProcessor(
+            config_dict=intrinsic_config
+        )
+
+        # `docs_as_message` would turn an empty list into an empty documents message.
         request_json: dict = {
             "messages": conversation,
-            "extra_body": {"documents": docs},
+            "extra_body": {"documents": docs} if docs else {},
         }
 
         rewritten = rewriter.transform(request_json, **action.intrinsic_kwargs)
@@ -805,6 +957,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
             add_tools_from_model_options(tools, model_options)
             add_tools_from_context_actions(tools, ctx.actions_for_available_tools())
             MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
+            self._warn_if_tool_schema_is_trimmed(tools)
 
         # io.yaml parameters are defaults, user model options override them
         params = dict(rewriter.parameters)
@@ -815,20 +968,25 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
         logprobs = model_opts.pop("logprobs", None)
         top_logprobs = model_opts.pop("top_logprobs", None)
 
-        # Each adapter function is served by its own ollama model tag.
-        # `ServerMediatedBinding` doesn't yet carry its own server target
-        # (issue #1633), so it's not enough that `_find_adapter` above found
-        # a registered adapter — that only proves it's discoverable, not that
-        # we know which tag serves it. An adapter added directly via
-        # add_adapter() (bypassing adapter_models) would otherwise silently
-        # fall back to the plain base model here.
-        if action.intrinsic_name not in self._adapter_models:
-            raise ValueError(
-                f"No Ollama model tag configured for adapter function "
-                f"{action.intrinsic_name!r}; add one to `adapter_models` "
-                "before generating with it."
-            )
-        model = self._adapter_models[action.intrinsic_name]
+        # A prompt fallback runs against the base model.
+        if isinstance(adapter.weights, PromptBinding):
+            adapter.weights.activate()
+            model = self._model_id
+        else:
+            # Each adapter function is served by its own ollama model tag.
+            # `ServerMediatedBinding` doesn't yet carry its own server target
+            # (issue #1633), so it's not enough that `_find_adapter` above found
+            # a registered adapter — that only proves it's discoverable, not that
+            # we know which tag serves it. An adapter added directly via
+            # add_adapter() (bypassing adapter_models) would otherwise silently
+            # fall back to the plain base model here.
+            if action.intrinsic_name not in self._adapter_models:
+                raise ValueError(
+                    f"No Ollama model tag configured for adapter function "
+                    f"{action.intrinsic_name!r}; add one to `adapter_models` "
+                    "before generating with it."
+                )
+            model = self._adapter_models[action.intrinsic_name]
 
         messages_dicts = []
         for m in rewritten.messages:
@@ -928,8 +1086,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
 
         Raises:
             ValueError: If `action` is an `ALoraRequirement` and its adapter is
-                unavailable (not registered on this backend, excluded by
-                `adapter_types`, unresolvable, or missing an Ollama model tag).
+                unavailable (not registered on this backend, unresolvable, or
+                missing an Ollama model tag).
 
         Returns:
             tuple[ModelOutputThunk[C], Context]: A thunk holding the (lazy) model output
@@ -950,12 +1108,6 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 reroute_to_alora = self.default_to_constraint_checking_alora
                 adapter_name = "requirement-check"
 
-                # Check this before the adapter search below: an LLMaJRequirement
-                # never reroutes, so there's no reason to pay for a resolve_adapter()
-                # download (io.yaml fetch from the Hub) on its account.
-                if issubclass(type(action), LLMaJRequirement):
-                    reroute_to_alora = False
-
                 if isinstance(action, ALoraRequirement):
                     reroute_to_alora = True
                     adapter_name = action.intrinsic_name
@@ -966,25 +1118,26 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                explicit_types = getattr(alora_action, "_adapter_types", None)
-                search_types = (
-                    tuple(adapter_type.value for adapter_type in explicit_types)
-                    if explicit_types
-                    else ("alora",)
+                # Check this before the adapter search below: an LLMaJRequirement
+                # never reroutes, so there's no reason to pay for a resolve_adapter()
+                # download (io.yaml fetch from the Hub) on its account.
+                if issubclass(type(action), LLMaJRequirement):
+                    reroute_to_alora = False
+
+                # An explicit ALoraRequirement runs whatever is registered under its
+                # name; the automatic reroute runs only an aLoRA or a prompt.
+                alora_req_adapter = (
+                    self._find_requirement_adapter(
+                        adapter_name, explicit=isinstance(action, ALoraRequirement)
+                    )
+                    if reroute_to_alora
+                    else None
                 )
-                alora_req_adapter = self._find_adapter(adapter_name, search_types)
-                # resolve_adapter() has no way to request a specific adapter
-                # type — it picks aLoRA over LoRA whenever the catalog says
-                # aLoRA is published. Skip the opportunistic resolve only
-                # when an explicit override would rule out whatever it
-                # produces (i.e. the override excludes aLoRA); an explicit
-                # override that includes aLoRA is exactly what a cold resolve
-                # would satisfy, so it shouldn't block the attempt.
                 if (
                     alora_req_adapter is None
                     and reroute_to_alora
                     and adapter_name in self._adapter_models
-                    and (not explicit_types or AdapterType.ALORA in explicit_types)
+                    and self._find_adapter(adapter_name) is None
                 ):
                     try:
                         await asyncio.to_thread(self.resolve_adapter, adapter_name)
@@ -1000,8 +1153,8 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                             f"defaulting to regular generation: {e}"
                         )
                     else:
-                        alora_req_adapter = self._find_adapter(
-                            adapter_name, search_types
+                        alora_req_adapter = self._find_requirement_adapter(
+                            adapter_name, explicit=isinstance(action, ALoraRequirement)
                         )
                 # An adapter can be warm (added via add_adapter()) without a
                 # matching adapter_models entry — the cold-resolve gate above
@@ -1009,9 +1162,10 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 # would hit the hard raise in _generate_from_intrinsic, so
                 # a plain Requirement's best-effort reroute must degrade the
                 # same way the not-found case below does, not propagate out
-                # of validate().
+                # of validate(). A prompt fallback needs no tag.
                 if (
                     alora_req_adapter is not None
+                    and not isinstance(alora_req_adapter.weights, PromptBinding)
                     and adapter_name not in self._adapter_models
                 ):
                     if isinstance(action, ALoraRequirement):
@@ -1027,7 +1181,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                         "generation"
                     )
                     alora_req_adapter = None
-                if alora_req_adapter is None:
+                if alora_req_adapter is None and reroute_to_alora:
                     if isinstance(action, ALoraRequirement):
                         raise ValueError(
                             f"cannot validate an ALoraRequirement: backend {self} has "
@@ -1204,6 +1358,7 @@ class OllamaModelBackend(FormatterBackend, AdapterMixin):
                 # Add the tools from the action for this generation last so that
                 # they overwrite conflicting names.
                 add_tools_from_context_actions(tools, [action])
+                self._warn_if_tool_schema_is_trimmed(tools)
             MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
         # Extract top-level Ollama params that must not be forwarded into `options`.
         logprobs = model_opts.pop("logprobs", None)

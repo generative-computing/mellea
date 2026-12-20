@@ -12,9 +12,10 @@ Sampling strategies control how Mellea handles validation failures during genera
   feedback. Adds failure reasons to the instruction and retries. Best for simple tasks where
   feedback can be incorporated into the instruction.
 
-- **MultiTurnStrategy**: Multi-turn conversational repair (requires ChatContext). Adds validation
-  failure reasons as new user messages in the conversation, allowing iterative improvement through
-  dialogue. Best for complex tasks and agentic workflows.
+- **MultiTurnStrategy**: Multi-turn conversational repair (requires ChatContext; a `TypeError`
+  is raised before non-streaming generation if more than one attempt is allowed and the context
+  is not a ChatContext). Adds validation failure reasons as new user messages in the conversation,
+  allowing iterative improvement through dialogue. Best for complex tasks and agentic workflows.
 """
 
 import abc
@@ -31,6 +32,7 @@ from ...core import (
     BaseModelSubclass,
     CBlock,
     Component,
+    ComponentParseError,
     ComputedModelOutputThunk,
     Context,
     MelleaLogger,
@@ -48,6 +50,59 @@ from ...stdlib import functional as mfuncs
 from ...telemetry.context import with_context
 from ..components import Instruction, Message
 from ..context import ChatContext
+
+
+def finalize_parsed_repr(
+    result: ComputedModelOutputThunk, action: Component[S] | CBlock | ModelOutputThunk
+) -> list[tuple[Requirement, ValidationResult]]:
+    """Set `result.parsed_repr` by parsing it against the caller's `action`.
+
+    Sampling strategies may generate from a different component than the caller's
+    action (a repair `Message`, an S2 prompt), and the backend parses the output
+    against the component it generated from. Strategies call this so the parsed
+    type is always the one the caller's action produces.
+
+    Only a Component knows how to `.parse()` a result. A CBlock has no parse
+    semantics, and a ModelOutputThunk does not retain its originating Component —
+    only the already-parsed *value* (see ModelOutputThunk.avalue in core/base.py,
+    which stores `parsed_repr = value` for CBlock/MOT actions). So there is no
+    Component to re-parse against, even for a MOT[Component]; fall back to the raw
+    value (mirrors how backends handle non-Component actions).
+
+    If the output cannot be parsed against `action` (e.g. a model answered a
+    `@generative` call in prose), `parsed_repr` falls back to the raw value and the
+    parse error is returned as a failing validation, so the strategy counts the
+    attempt as failed (and can repair it with the error as feedback) instead of
+    aborting the whole sampling call or reporting success on a value of the wrong
+    type.
+
+    Args:
+        result: The computed output to set `parsed_repr` on.
+        action: The action the caller asked to sample.
+
+    Returns:
+        An empty list if the output parsed (or there is no Component to parse
+        against); otherwise one failing `(Requirement, ValidationResult)` pair
+        describing the parse error, to add to the attempt's validation results.
+    """
+    if not isinstance(action, Component):
+        result.parsed_repr = result.value  # type: ignore[assignment]
+        return []
+    try:
+        result.parsed_repr = action.parse(result)
+    except ComponentParseError as e:
+        MelleaLogger.get_logger().warning(
+            f"Could not parse the sampled output against {type(action).__name__}; "
+            f"keeping the raw value and failing the attempt. {e}"
+        )
+        result.parsed_repr = result.value  # type: ignore[assignment]
+        failure = ValidationResult(False, reason=str(e))
+        parse_req = Requirement(
+            "The output must be in the expected output format.",
+            validation_fn=lambda _ctx: failure,
+        )
+        return [(parse_req, failure)]
+    return []
 
 
 @dataclass
@@ -475,20 +530,7 @@ class BaseSamplingStrategy(SamplingStrategy):
                 # Sampling strategies may use different components from the original
                 # action. This might cause discrepancies in the expected parsed_repr
                 # type / value. Explicitly overwrite that here.
-                # TODO: See if there's a more elegant way for this so that each sampling
-                # strategy doesn't have to re-implement it.
-                # Only a Component knows how to `.parse()` a result. A CBlock has no
-                # parse semantics, and a ModelOutputThunk does not retain its
-                # originating Component — only the already-parsed *value* (see
-                # ModelOutputThunk.avalue in core/base.py, which stores
-                # `parsed_repr = value` for CBlock/MOT actions). So there is no
-                # Component to re-parse against, even for a MOT[Component]; fall back
-                # to the raw value (mirrors how backends handle non-Component actions).
-                result.parsed_repr = (
-                    action.parse(result)
-                    if isinstance(action, Component)
-                    else result.value  # type: ignore[assignment]
-                )
+                parse_scores = finalize_parsed_repr(result, action)
 
                 # validation pass; validate over the caller's validation context if they
                 # supplied one, otherwise over this attempt's post-generation context.
@@ -505,7 +547,7 @@ class BaseSamplingStrategy(SamplingStrategy):
                 )
                 val_scores = await val_scores_co
 
-                constraint_scores = list(zip(requirements, val_scores))
+                constraint_scores = list(zip(requirements, val_scores)) + parse_scores
                 all_validations_passed = all(bool(s[1]) for s in constraint_scores)
                 await self._emit_sampling_iteration(
                     sampling_id=sampling_id,
@@ -739,8 +781,59 @@ class RepairTemplateStrategy(BaseSamplingStrategy):
         return pa, old_ctx
 
 
+def _require_chat_context(context: Context) -> None:
+    """Validate the context for multi-turn repair."""
+    if not isinstance(context, ChatContext):
+        raise TypeError(
+            "MultiTurnStrategy needs a ChatContext to repair across turns, "
+            f"but got {type(context).__name__}. Use MelleaSession(backend, ChatContext()), "
+            "start_session(ctx=ChatContext()), or loop_budget=1."
+        )
+
+
 class MultiTurnStrategy(BaseSamplingStrategy):
-    """Rejection sampling strategy with (agentic) multi-turn repair."""
+    """Rejection sampling with multi-turn conversational repair.
+
+    When the effective loop budget exceeds one, sampling raises `TypeError`
+    before the first generation unless the context is a `ChatContext`.
+    Streaming checks the context when a failed attempt needs repair.
+    Use `MelleaSession(backend, ChatContext())` or `start_session(ctx=ChatContext())`
+    for conversation history, or use `loop_budget=1` for a single attempt per branch.
+    """
+
+    async def _sample(
+        self,
+        action: Component[S] | CBlock | ModelOutputThunk,
+        context: Context,
+        backend: Backend,
+        requirements: list[Requirement],
+        *,
+        effective_loop_budget: int,
+        validation_ctx: Context | None = None,
+        format: type[BaseModelSubclass] | None = None,
+        model_options: dict | None = None,
+        tool_calls: bool = False,
+        sampling_id: str,
+        show_progress: bool = True,
+        sample_index: int | None = None,
+    ) -> SamplingResult[S]:
+        """Check the context before starting subsample producers."""
+        if effective_loop_budget > 1:
+            _require_chat_context(context)
+        return await super()._sample(
+            action,
+            context,
+            backend,
+            requirements,
+            effective_loop_budget=effective_loop_budget,
+            validation_ctx=validation_ctx,
+            format=format,
+            model_options=model_options,
+            tool_calls=tool_calls,
+            sampling_id=sampling_id,
+            show_progress=show_progress,
+            sample_index=sample_index,
+        )
 
     @staticmethod
     def select_from_failure(
@@ -782,10 +875,11 @@ class MultiTurnStrategy(BaseSamplingStrategy):
 
         Returns:
             The next action component and context to be used for the next generation attempt.
+
+        Raises:
+            TypeError: If `new_ctx` is not a `ChatContext`.
         """
-        assert isinstance(new_ctx, ChatContext), (
-            " Need chat context to run agentic sampling."
-        )
+        _require_chat_context(new_ctx)
 
         # Get failed requirements and their detailed validation reasons
         failed_items = [(req, val) for req, val in past_val[-1] if not val.as_bool()]
@@ -832,10 +926,11 @@ class MultiTurnStrategy(BaseSamplingStrategy):
 
         Returns:
             The next action and context for the next generation attempt.
+
+        Raises:
+            TypeError: If `new_ctx` is not a `ChatContext`.
         """
-        assert isinstance(new_ctx, ChatContext), (
-            " Need chat context to run agentic sampling."
-        )
+        _require_chat_context(new_ctx)
         repair_lines = [
             f"* {pvr.reason}" if pvr.reason else f"* {req.description}"
             for req, pvr in past_stream_val[-1]

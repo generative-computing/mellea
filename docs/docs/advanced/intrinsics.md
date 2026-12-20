@@ -26,10 +26,12 @@ capability stays available — see [Prompt fallback](#prompt-fallback).
 >   `load_embedded_adapters=True`; install `mellea[hf]` first. Only
 >   adapter functions embedded in the checkpoint are then available. Requires a
 >   GPU or Apple Silicon Mac.
-> - **OpenAIBackend** — uses a Granite Switch model served via vLLM with
->   `load_embedded_adapters=True`. Only adapter functions embedded in the model are
->   available — check the model's `adapter_index.json` for the list.
->   See [`docs/examples/granite-switch/README.md`](https://github.com/generative-computing/mellea/blob/main/docs/examples/granite-switch/README.md)
+> - **OpenAIBackend** — uses a Granite Switch model served via vLLM or
+>   llama-server with `load_embedded_adapters=True`. Only adapter functions
+>   embedded in the model are available — check the model's
+>   `adapter_index.json` for the list. See
+>   [Granite Switch on llama-server](#granite-switch-on-llama-server) and
+>   [`docs/examples/granite-switch/README.md`](https://github.com/generative-computing/mellea/blob/main/docs/examples/granite-switch/README.md)
 > - **OllamaModelBackend** — uses an Ollama model that bundles the adapter.
 >   Ollama bundles one adapter per model, so pass
 >   `adapter_models={"uncertainty": "<tag>", ...}` to route each adapter function
@@ -158,6 +160,62 @@ See
 [`docs/examples/intrinsics/uncertainty_ollama.py`](https://github.com/generative-computing/mellea/blob/main/docs/examples/intrinsics/uncertainty_ollama.py)
 for the complete executable example.
 
+## Granite Switch on llama-server
+
+`OpenAIBackend` also serves Granite Switch checkpoints from
+[llama-server](https://github.com/ggml-org/llama.cpp) (v0.6.0 or newer; tested
+on v0.6.0 and v0.9.0), so the
+adapter functions run on a Mac or any machine without a GPU. Adapter
+activation, document-based adapter functions and each adapter's constrained
+decoding work as they do under vLLM.
+
+Both commands below serve on `http://127.0.0.1:8081` (the base-Granite server
+keeps 8080), so run one at a time or move the second: change `--port` on the
+`llama-server` command, or set `LLAMACPP_SWITCH_PORT` for the script. Set
+`LLAMACPP_SWITCH_BASE_URL` to match so the examples find the moved server. Both
+need `llama-server` on `PATH` (`brew install llama.cpp` on macOS). Pick the
+checkpoint by the adapter functions you need (see
+[Choosing a model](#choosing-a-model)):
+
+```bash
+# Decisions and guardian-core: IBM's published 8b GGUF (Q4_K_M, ~6.4 GB).
+# --alias makes the server report the name Mellea's examples look for.
+llama-server -hf ibm-granite/granite-switch-4.1-8b-GGUF:Q4_K_M \
+  --alias ibm-granite/granite-switch-4.1-8b --port 8081 --jinja
+
+# RAG, core and guardian adapter functions: the 3b preview, which has no
+# published GGUF, so this script converts it (~7 GB download, ~9 GB GGUF)
+./scripts/start_llamacpp_switch.sh
+```
+
+The script also needs `git`, `curl` and `uv`; its converter runs from its own
+pinned llama.cpp checkout, whatever llama-server version you have. IBM also
+publishes `granite-switch-4.1-30b-GGUF` in the same quantizations.
+
+Then point the backend at the server; llama-server ignores the API key, but the
+OpenAI client needs one:
+
+```python
+from mellea.backends.openai import OpenAIBackend
+from mellea.formatters import TemplateFormatter
+
+MODEL = "ibm-granite/granite-switch-4.1-8b"  # the server's --alias
+
+backend = OpenAIBackend(
+    model_id=MODEL,
+    formatter=TemplateFormatter(model_id=MODEL),
+    base_url="http://127.0.0.1:8081/v1",
+    api_key="llamacpp",
+    load_embedded_adapters=True,
+)
+```
+
+Runnable examples, which skip with the start command when the right server is
+not up:
+[`answerability_llamacpp.py`](../../examples/granite-switch/answerability_llamacpp.py)
+(3b preview) and
+[`decisions_llamacpp.py`](../../examples/intrinsics/decisions_llamacpp.py) (8b).
+
 ## Use a local Granite Switch checkpoint
 
 Granite Switch checkpoints contain their adapter functions already. Pass the
@@ -249,7 +307,7 @@ from mellea.formatters import TemplateFormatter
 
 MODEL = "ibm-granite/granite-switch-4.1-8b"
 
-# Served via vLLM or llama-server:
+# Served via vLLM (or llama-server, on http://127.0.0.1:8081/v1):
 backend = OpenAIBackend(
     model_id=MODEL,
     formatter=TemplateFormatter(model_id=MODEL),
@@ -263,7 +321,8 @@ backend = LocalHFBackend(model_id=MODEL, load_embedded_adapters=True)
 ```
 
 Decisions also work against [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
-`llama-server` and the HuggingFace backend (`LocalHFBackend` with
+`llama-server` (see [Granite Switch on llama-server](#granite-switch-on-llama-server))
+and the HuggingFace backend (`LocalHFBackend` with
 `granite-switch[hf]>=0.1.1`). Runnable examples:
 [`decisions.py`](../../examples/intrinsics/decisions.py) (vLLM) and
 [`decisions_llamacpp.py`](../../examples/intrinsics/decisions_llamacpp.py).
@@ -408,13 +467,47 @@ Every decision is logged with its question, answer distribution, label
 mass, and latency; set `MELLEA_LOGS_LEVEL=DEBUG` to also log option
 descriptions and the full state.
 
+## Choosing an adapter
+
+Use this table to pick an adapter from one place. Import each helper from its
+module (`from mellea.stdlib.components.intrinsic import core, guardian, rag`);
+the notes below the table compare the adapters that overlap most.
+
+| Helper (adapter) | Module | Input | Output | Reach for this when |
+|---|---|---|---|---|
+| `check_answerability` (`answerability`) | `rag` | question, documents, context | `"answerable"` / `"unanswerable"` | You need to know whether retrieved documents can answer the question at all, before generating. |
+| `rewrite_question` (`query_rewrite`) | `rag` | question, context | `str` | A follow-up question depends on earlier turns (for example, pronouns) and needs a standalone form before retrieval. |
+| `clarify_query` (`query_clarification`) | `rag` | question, documents, context | clarifying question `str`, or `"CLEAR"` | The question is ambiguous given the retrieved documents and you want to ask the user to clarify. |
+| `flag_hallucinated_content` (`hallucination_detection`) | `rag` | response, documents, context | `list[dict]`, one record per sentence with a `faithfulness` label | You want each response sentence checked against documents you provide. |
+| `find_citations` (`citations`) | `rag` | response, documents, context | `list[dict]` of response-to-document sentence spans | You want each response sentence linked to the document sentences that support it. |
+| `find_context_attributions` (`context-attribution`) | `core` | response, documents, context | `list[dict]` of spans from documents and earlier messages | You want to know which documents or earlier turns drove each response sentence. |
+| `check_certainty` (`uncertainty`) | `core` | context ending with an assistant answer | `float` (higher = more certain) | You want the model's confidence in its last answer. |
+| `requirement_check` (`requirement-check`) | `core` | context ending with the assistant answer, requirement | `float` between 0.0 and 1.0 (higher = more likely satisfied) | You want to check one stated requirement against an answer. |
+| `policy_guardrails` (`policy-guardrails`) | `guardian` | context whose last message describes the scenario, policy text | `"Yes"` / `"No"` / `"Ambiguous"` (`"Yes"` = compliant) | You want to check whether a scenario or message complies with a written policy. |
+| `guardian_check` (`guardian-core`) | `guardian` | context, criteria | `float` risk score from 0.0 to 1.0 | You want a risk score against safety or quality criteria. |
+| `factuality_detection` (`factuality-detection`) | `guardian` | context ending with the assistant answer, optional documents | `"yes"` / `"no"` (`"yes"` = factually incorrect) | You want one verdict on whether the last answer is factually incorrect. |
+| `factuality_correction` (`factuality-correction`) | `guardian` | context ending with the assistant answer, optional documents | corrected answer `str` | You want a factually wrong answer rewritten, not just flagged. |
+
+Overlapping pairs to compare most often:
+
+- `factuality-detection` vs. `hallucination_detection`: both check an answer
+  against reference documents; the first gives one yes/no verdict for the
+  whole answer, the second labels each sentence as faithful, partial,
+  unfaithful, or NA.
+- `requirement_check` vs. `policy_guardrails`: the first returns a score for
+  one requirement you state; the second returns a Yes/No/Ambiguous label
+  against a policy or rule set.
+- `context-attribution` vs. `citations`: `citations` links sentences to
+  supporting documents; `context-attribution` explains which context
+  influenced the response.
+
 ## Answerability
 
 Check whether a set of retrieved documents can answer a given question:
 
 ```python
 # Requires: mellea[hf]
-# Returns: bool
+# Returns: str
 from mellea.backends.huggingface import LocalHFBackend
 from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
@@ -427,8 +520,8 @@ question = "What is the square root of 4?"
 docs_answerable = [Document("The square root of 4 is 2.")]
 docs_not_answerable = [Document("The square root of 8 is approximately 2.83.")]
 
-print(rag.check_answerability(question, docs_answerable, context, backend))   # True
-print(rag.check_answerability(question, docs_not_answerable, context, backend))  # False
+print(rag.check_answerability(question, docs_answerable, context, backend))   # "answerable"
+print(rag.check_answerability(question, docs_not_answerable, context, backend))  # "unanswerable"
 ```
 
 ## Hallucination detection
@@ -437,7 +530,7 @@ Flag sentences in an assistant response that are not grounded in the source docu
 
 ```python
 # Requires: mellea[hf]
-# Returns: list[str]
+# Returns: list[dict]
 from mellea.backends.huggingface import LocalHFBackend
 from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
@@ -458,31 +551,6 @@ documents = [
 result = rag.flag_hallucinated_content(response, documents, context, backend)
 print(result)
 # Flags "Green bumble fish are also yellow." as hallucinated
-```
-
-## Answer relevance rewriting
-
-Rewrite a vague or incomplete answer to be more grounded in the source documents:
-
-```python
-# Requires: mellea[hf]
-# Returns: str
-from mellea.backends.huggingface import LocalHFBackend
-from mellea.stdlib.components import Document, Message
-from mellea.stdlib.components.intrinsic import rag
-from mellea.stdlib.context import ChatContext
-
-backend = LocalHFBackend(model_id="ibm-granite/granite-4.1-3b")
-context = ChatContext().add(Message("user", "Who attended the meeting?"))
-documents = [
-    Document("Meeting attendees: Alice, Bob, Carol."),
-    Document("Meeting time: 9:00 am to 11:00 am."),
-]
-original = "Many people attended the meeting."
-
-result = rag.rewrite_answer_for_relevance(original, documents, context, backend)
-print(result)
-# A more specific, grounded answer — output will vary
 ```
 
 ## Query rewriting
@@ -518,7 +586,7 @@ Find supporting sentences in source documents for a given assistant response:
 
 ```python
 # Requires: mellea[hf]
-# Returns: dict
+# Returns: list[dict]
 from mellea.backends.huggingface import LocalHFBackend
 from mellea.stdlib.components import Document, Message
 from mellea.stdlib.components.intrinsic import rag
@@ -542,6 +610,49 @@ result = rag.find_citations(response, documents, context, backend)
 print(result)
 # Maps each response sentence to supporting document sentences
 ```
+
+## Combining adapters in a pipeline
+
+A common RAG pattern runs `answerability` first, generates only when the
+documents can answer, then checks the generated answer with
+`hallucination_detection` and `citations`:
+
+```python
+# Requires: mellea[hf]
+# Returns: None
+from mellea.backends.huggingface import LocalHFBackend
+import mellea.stdlib.functional as mfuncs
+from mellea.stdlib.components import Document, Message
+from mellea.stdlib.components.intrinsic import rag
+from mellea.stdlib.context import ChatContext
+
+backend = LocalHFBackend(model_id="ibm-granite/granite-4.1-3b")
+question = "What is the square root of 4?"
+documents = [Document(doc_id="1", text="The square root of 4 is 2.")]
+context = ChatContext()
+
+# 1. Stop early if the documents cannot answer the question.
+if rag.check_answerability(question, documents, context, backend) != "answerable":
+    print("The documents do not contain an answer.")
+else:
+    # 2. Generate an answer grounded in the documents.
+    answer, _ = mfuncs.chat(question, context, backend, documents=documents)
+
+    # The checks attach the documents themselves, so give them a context that
+    # ends at the question, without the copy attached during generation.
+    qa_context = context.add(Message("user", question))
+
+    # 3. Label each sentence of the answer as faithful, partial, unfaithful, or NA.
+    print(rag.flag_hallucinated_content(answer.content, documents, qa_context, backend))
+
+    # 4. Link each answer sentence to its supporting document sentences.
+    print(rag.find_citations(answer.content, documents, qa_context, backend))
+```
+
+Each step reuses the same backend, so the adapters run on the same model
+without extra setup.
+
+> **Full example:** [`docs/examples/intrinsics/rag_pipeline.py`](https://github.com/generative-computing/mellea/blob/main/docs/examples/intrinsics/rag_pipeline.py)
 
 ## Direct adapter function usage
 
@@ -598,7 +709,7 @@ out, _ = mfuncs.act(
 print(out)  # {"requirement_check": {"score": 1.0}}
 ```
 
-The `Intrinsic` component loads aLoRA adapters (falling back to LoRA) by task name.
+The `Intrinsic` component runs whatever adapter is registered for its task name.
 For OpenAI backends with Granite Switch, adapters are loaded from the model's
 Hugging Face repository configuration instead of the adapter function catalog.
 Output format is task-specific — `requirement-check` returns `{"requirement_check": {"score": <float>}}`.
@@ -606,6 +717,31 @@ Output format is task-specific — `requirement-check` returns `{"requirement_ch
 For a fully custom, non-catalog adapter — your own trained LoRA/aLoRA weights,
 not one of the built-in adapter functions — see
 [Adding a custom adapter function in 20 lines](../tutorials/07-custom-adapter-function.md).
+
+### Choosing an adapter type
+
+To pin an adapter type, pass `adapter_types` when registering:
+
+```python
+from mellea.backends.adapters import AdapterType
+
+backend.resolve_adapter("answerability", adapter_types=(AdapterType.LORA,))
+```
+
+Later helper calls and `Intrinsic`s for that capability then use the LoRA.
+`adapter_types` is a filter, not a priority list: resolution keeps its usual order
+and skips any type not listed.
+
+A backend holds one adapter per capability, so pin the type before the first helper
+call for that capability: `resolve_adapter` raises if the registered adapter is a
+type the filter excludes. On a backend that serves a fixed set of adapters (e.g., a
+Granite Switch model), the filter can only choose among what is served. Ollama
+cannot read an adapter's type from a model tag, so it assumes the catalog's
+preferred type and filters on that.
+
+Pinning the `requirement-check` LoRA does not change `Requirement.validate()`: its
+automatic routing skips a LoRA and uses LLM-as-a-judge (see
+[How automatic routing works](lora-and-alora-adapters.md#how-automatic-routing-works)).
 
 ## Prompt fallback
 
@@ -619,13 +755,23 @@ adapter exists for a capability on the target model, resolution falls back to a
 plain base model. This keeps the capability available — including on models a LoRA
 cannot be loaded into — rather than failing.
 
-Resolution walks the chain in order and uses the first rung that exists:
+Resolution uses the backend's own adapter for the capability first, and falls back to a
+prompt when there isn't one:
 
-1. a model-specific aLoRA adapter,
-2. a model-specific LoRA adapter,
-3. a model-specific prompt,
-4. a model-agnostic `any` prompt (Mellea logs a warning, since an `any` prompt is
-   less accurate than a model-tuned one).
+1. the backend's trained adapter (aLoRA or LoRA)
+   - `LocalHFBackend`: a model-specific one from the catalog, aLoRA first; or, with
+     `load_embedded_adapters=True`, the one embedded in the checkpoint
+   - `OpenAIBackend`: the one embedded in the served Granite Switch model
+   - `OllamaModelBackend`: the model tag in `adapter_models`
+2. a model-specific prompt
+3. a model-agnostic `any` prompt (Mellea logs a warning, since an `any` prompt is
+   less accurate than a model-tuned one)
+
+A Granite Switch model whose Hugging Face repo Mellea can't find looks the same as one
+without the adapter, so resolution falls back to a prompt. That includes a private repo
+you aren't authenticated for, so authenticate first (`hf auth login`). If vLLM serves
+the model under another name (`--served-model-name`), pass its repo ID to
+`OpenAIBackend` as `adapter_source`.
 
 The fallback is transparent: the same helper calls (`rag.check_answerability`,
 `core.requirement_check`, …) work unchanged — there is no adapter to register and
@@ -640,18 +786,19 @@ still. To see which rung served a capability, read the resolved binding's
 `binding_type`:
 
 ```python
-# -> "local_file", "prompt", or "embedded"
+# -> "local_file", "embedded", "server_mediated", or "prompt"
 backend.resolve_adapter("requirement-check").weights.binding_type
 ```
 
 ## Composable adapter construction (advanced)
 
 `Adapter` composes an `Identity`, an output contract (`IOContract`), and a
-weights binding into a single, inspectable object. Both `LocalHFBackend` and
-`OpenAIBackend` accept a composed `Adapter` directly via `add_adapter` —
-dispatching on the weights binding's reality (`LocalFileBinding` for
-LocalFile/PEFT, `EmbeddedBinding` for Embedded/Granite Switch, `PromptBinding`
-for a weightless prompt fallback). The composed `Adapter` is now the only
+weights binding into a single, inspectable object. `LocalHFBackend`,
+`OpenAIBackend` and `OllamaModelBackend` accept a composed `Adapter` directly via
+`add_adapter` — dispatching on the weights binding's reality (`LocalFileBinding` for
+LocalFile/PEFT, `EmbeddedBinding` for Embedded/Granite Switch,
+`ServerMediatedBinding` for an Ollama bundled adapter model, `PromptBinding` for a
+weightless prompt fallback). The composed `Adapter` is now the only
 registration path — the earlier shim classes have been removed (Epic #929,
 issue #1144). An `EmbeddedBinding` adapter additionally requires
 `add_adapter`'s `config=` argument (the raw io.yaml mapping) — `add_adapter`
@@ -707,17 +854,16 @@ switch_backend.register_embedded_adapter_model(
 
 `PromptBinding` has no weights to manage, so there is nothing to load or activate.
 Its lifecycle verbs are no-ops (`activate()` only logs that the fallback fired), and
-generation runs against the base model with the injected instruction. You never
-construct one directly; `resolve_adapter` registers it when the chain lands on a
-prompt.
+generation runs against the base model with the injected instruction.
+`resolve_adapter` registers it when resolution falls back to a prompt.
 
 Weights-binding support by backend today:
 
 | Backend | `LocalFileBinding` (LocalFile/PEFT) | `EmbeddedBinding` (Embedded/Granite Switch) | `ServerMediatedBinding` | `PromptBinding` (prompt fallback) |
 | --- | --- | --- | --- | --- |
-| `LocalHFBackend` | ✅ shipping — `add_adapter` accepts a composed `Adapter` or a bare `LocalFileBinding` directly | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when the fallback chain lands on a prompt |
-| `OpenAIBackend` | — | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | — |
-| `OllamaModelBackend` | — | — | ✅ model selection through `adapter_models` for catalogued adapter functions; lifecycle telemetry is tracked separately | — |
+| `LocalHFBackend` | ✅ shipping — `add_adapter` accepts a composed `Adapter` or a bare `LocalFileBinding` directly | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when no catalog adapter exists for the model |
+| `OpenAIBackend` | — | ✅ shipping — `load_embedded_adapters=True`, or `add_adapter(adapter, config=...)`/`register_embedded_adapter_model` with a composed `Adapter` | — | ✅ shipping — registered by `resolve_adapter` when no embedded adapter serves the capability |
+| `OllamaModelBackend` | — | — | ✅ model selection through `adapter_models` for catalogued adapter functions; lifecycle telemetry is tracked separately | ✅ shipping — registered by `resolve_adapter` when the capability has no `adapter_models` tag, or when `adapter_types` excludes the type Ollama assumes the tag serves |
 
 `ServerMediatedBinding` currently supports Ollama's bundled-model path. A full
 server-mediated lifecycle and telemetry contract is tracked separately.

@@ -240,8 +240,7 @@ _YAML_JSON_COMBOS_LIST = [
         inputs_file=_INPUT_JSON_DIR / "context-attribution.json",
         task="context-attribution",
         repo_id=_CORE_R1_REPO_NAME,
-        # No Granite 4.1 version of this adapter
-        base_model_id="ibm-granite/granite-4.0-micro",
+        base_model_id="ibm-granite/granite-4.1-3b",
     ),
     YamlJsonCombo(
         short_name="requirement_check",
@@ -307,7 +306,6 @@ _YAML_JSON_COMBOS = {c.short_name: c for c in _YAML_JSON_COMBOS_LIST}
 # Base models that are small enough to run locally with transformers
 _LOCAL_BASE_MODELS = {
     "ibm-granite/granite-4.1-3b",
-    "ibm-granite/granite-4.0-micro",
     "ibm-granite/granite-3.3-2b-instruct",
 }
 
@@ -449,7 +447,7 @@ def test_read_yaml():
     with hf_skip():
         local_path = intrinsics_util.obtain_io_yaml(
             "answerability",
-            "granite-4.0-micro",
+            "granite-4.1-3b",
             _RAG_INTRINSICS_REPO_NAME,
             revision=_REPO_PINNED_SHAS[_RAG_INTRINSICS_REPO_NAME],
         )
@@ -512,6 +510,95 @@ def test_rewriter_transform_with_name_field():
 
     # Both should produce identical output (name is metadata-only)
     assert after_with.model_dump_json() == after_without.model_dump_json()
+
+
+# Shape of the published context-attribution io.yaml.
+_DOCS_AND_HISTORY_CONFIG = {
+    "model": None,
+    "response_format": None,
+    "parameters": None,
+    "sentence_boundaries": {
+        "last_message": "r",
+        "documents": "c",
+        "all_but_last_message": "c",
+    },
+    "transformations": [
+        {"type": "explode", "input_path": [], "target_field": "c"},
+        {
+            "type": "decode_sentences",
+            "source": ["documents", "all_but_last_message"],
+            "input_path": [None, "c"],
+            "output_names": {
+                "document_id": "attribution_doc_id",
+                "message_index": "attribution_msg_index",
+                "text": "attribution_text",
+            },
+        },
+    ],
+}
+
+_DOCS_AND_HISTORY_REQUEST = {
+    "messages": [
+        {"role": "user", "content": "Tell me about Paris. Keep it short."},
+        {"role": "assistant", "content": "Paris is the capital of France."},
+    ],
+    "extra_body": {
+        "documents": [
+            {
+                "doc_id": "0",
+                "text": "Paris is the capital of France. It is on the Seine.",
+            },
+            {"doc_id": "1", "text": "Berlin is the capital of Germany."},
+        ]
+    },
+}
+
+
+@pytest.mark.parametrize("docs_as_message", [None, "json", "roles"])
+@pytest.mark.parametrize("instruction", [None, "Attribute the last response."])
+def test_history_decoding_skips_documents_moved_into_messages(
+    docs_as_message, instruction
+):
+    config = {
+        **_DOCS_AND_HISTORY_CONFIG,
+        "docs_as_message": docs_as_message,
+        "instruction": instruction,
+    }
+    rewritten = IntrinsicsRewriter(config_dict=config).transform(
+        ChatCompletion.model_validate(_DOCS_AND_HISTORY_REQUEST)
+    )
+    # <c0>, <c1> are document 0's sentences, <c2> is document 1's; <c3> starts
+    # the user turn.
+    model_output = ChatCompletionResponse.model_validate(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps([{"r": 0, "c": [1, 2, 3]}]),
+                    },
+                }
+            ]
+        }
+    )
+
+    result = IntrinsicsResultProcessor(config_dict=config).transform(
+        model_output, rewritten
+    )
+    content = result.choices[0].message.content
+    assert content is not None
+    doc_record, second_doc_record, history_record = json.loads(content)
+
+    assert doc_record["attribution_doc_id"] == "0"
+    assert doc_record["attribution_text"].startswith("It is on the Seine.")
+    assert doc_record["attribution_msg_index"] is None
+    assert second_doc_record["attribution_doc_id"] == "1"
+    assert second_doc_record["attribution_text"].startswith("Berlin is")
+    assert second_doc_record["attribution_msg_index"] is None
+    assert history_record["attribution_doc_id"] is None
+    assert history_record["attribution_msg_index"] == 0
+    assert history_record["attribution_text"].startswith("Tell me about Paris.")
 
 
 _CANNED_INPUT_EXPECTED_DIR = _TEST_DATA_DIR / "test_canned_input"

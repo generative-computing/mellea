@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -38,7 +39,7 @@ from mellea.core.sampling import SamplingResult
 from mellea.plugins import HookType, PluginResult, hook, register
 from mellea.stdlib.components import Instruction, Message
 from mellea.stdlib.context import ChatContext, SimpleContext
-from mellea.stdlib.sampling.base import RejectionSamplingStrategy
+from mellea.stdlib.sampling.base import MultiTurnStrategy, RejectionSamplingStrategy
 from mellea.stdlib.sampling.budget_forcing import BudgetForcingSamplingStrategy
 from mellea.stdlib.sampling.sofai import SOFAISamplingStrategy
 
@@ -970,6 +971,37 @@ class TestSamplingHookCallSites:
             show_progress=False,
         )
         assert observed[0].loop_budget == 3
+
+    @pytest.mark.parametrize(("configured", "effective"), [(1, 3), (3, 1)])
+    async def test_multi_turn_uses_hook_budget(
+        self, configured: int, effective: int
+    ) -> None:
+        @hook("sampling_loop_start")
+        async def change_budget(payload: Any, ctx: Any) -> PluginResult:
+            return PluginResult(
+                continue_processing=True,
+                modified_payload=payload.model_copy(update={"loop_budget": effective}),
+            )
+
+        register(change_budget)
+        backend = _MockBackend()
+        with patch.object(
+            backend, "generate_from_context", wraps=backend.generate_from_context
+        ) as generate:
+            sample = MultiTurnStrategy(loop_budget=configured).sample(
+                Instruction("x"),
+                context=SimpleContext(),
+                backend=backend,
+                requirements=[],
+            )
+            if effective > 1:
+                with pytest.raises(TypeError, match="ChatContext"):
+                    await sample
+                generate.assert_not_awaited()
+            else:
+                result = await sample
+                assert len(result.sample_generations) == 1
+                generate.assert_awaited_once()
 
     @pytest.mark.parametrize("bad_budget", [0, -1])
     async def test_sampling_loop_start_rejects_non_positive_loop_budget(
@@ -2767,7 +2799,7 @@ class _MockLazyBackend(Backend):
             thunk._underlying_value += str(chunk)
 
         async def _post_process(thunk):
-            pass
+            thunk.generation.model = self._model_id
 
         mot._gen.process = _process
         mot._gen.post_process = _post_process
@@ -2850,6 +2882,30 @@ class TestGenerationPostCallObserveOnlyLazyPath:
         # Second avalue call should not re-fire
         await result.avalue()
         assert fire_count == 1
+
+
+class TestDebugPluginModelName:
+    """Regression test for #1864: the debug plugin logs the model, not model=unknown."""
+
+    async def test_log_generation_post_call_logs_backend_model_name(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """log_generation_post_call logs the backend model_id instead of model=unknown."""
+        from mellea.plugins.builtin_debug.generation import log_generation_post_call
+
+        register(log_generation_post_call)
+        backend = _MockLazyBackend()
+
+        with caplog.at_level(
+            logging.DEBUG, logger="mellea.plugins.builtin_debug.generation"
+        ):
+            mot, _ = await backend.generate_from_context(
+                CBlock("debug log test"), MagicMock(spec=Context)
+            )
+            await mot.avalue()
+
+        assert "model=mock-lazy-model" in caplog.text
+        assert "model=unknown" not in caplog.text
 
 
 class TestSamplingLoopEndObserveOnly:

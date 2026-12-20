@@ -30,8 +30,10 @@ from mellea.backends.adapters import (
     ServerMediatedBinding,
     get_io_contract,
 )
+from mellea.backends.adapters._core import PromptBinding
 from mellea.backends.ollama import OllamaModelBackend, _to_chat_completion_dict
 from mellea.core import ModelOutputThunk
+from mellea.formatters.granite.intrinsics import AdapterNotFoundError
 from mellea.stdlib import functional as mfuncs
 from mellea.stdlib.components import Intrinsic, Message
 from mellea.stdlib.context import ChatContext
@@ -260,6 +262,8 @@ async def test_documents_folded_into_message_when_not_docs_as_message():
 
     messages = mock_chat.call_args.kwargs["messages"]
     assert any("4 is 2 squared." in m["content"] for m in messages)
+    # A tag's Granite chat template renders documents as `document <id>` roles.
+    assert any(m["role"].startswith("document ") for m in messages)
 
 
 async def test_instruction_appended_as_last_message():
@@ -345,23 +349,17 @@ async def test_alora_requirement_resolves_mapped_adapter(
     assert backend.list_adapters() == ["requirement-check_alora"]
 
 
-async def test_alora_requirement_with_explicit_alora_type_still_resolves(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    """An explicit `adapter_types=(ALORA,)` override doesn't block the resolve.
-
-    `resolve_adapter()` has no way to request a specific type — it always
-    prefers aLoRA when the catalog publishes it. An override that asks for
-    exactly that is satisfied by a cold resolve, so it shouldn't be treated
-    like an override the resolve can't satisfy.
-    """
-    config_path = tmp_path / "io.yaml"
-    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
-    monkeypatch.setattr(
-        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
-        lambda *_args, **_kwargs: config_path,
-    )
+async def test_alora_requirement_runs_a_registered_lora():
+    """An explicit `ALoraRequirement` runs whatever is registered under its name, not only an aLoRA."""
     backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type="lora"),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
+    )
     mock_chat = AsyncMock(return_value=_simple_chat_response())
     mock_client = MagicMock()
     mock_client.chat = mock_chat
@@ -373,9 +371,7 @@ async def test_alora_requirement_with_explicit_alora_type_still_resolves(
         return_value=mock_client,
     ):
         mot, _ = await mfuncs.aact(
-            ALoraRequirement(
-                "The response is correct.", adapter_types=(AdapterType.ALORA,)
-            ),
+            ALoraRequirement("The response is correct."),
             _make_context(),
             backend,
             strategy=None,
@@ -383,46 +379,215 @@ async def test_alora_requirement_with_explicit_alora_type_still_resolves(
         await mot.avalue()
 
     assert mock_chat.call_args.kwargs["model"] == _ADAPTER_TAG
+    assert backend.list_adapters() == ["requirement-check_lora"]
 
 
-async def test_alora_requirement_with_explicit_lora_type_skips_resolve(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("adapter_type", "rerouted"), [("alora", True), ("lora", False)]
+)
+async def test_plain_requirement_reroutes_to_an_alora_but_not_a_lora(
+    caplog, adapter_type, rerouted
 ):
-    """An explicit override that excludes aLoRA does not trigger a cold resolve.
-
-    `resolve_adapter()` can't be steered to a specific type, so resolving
-    here could register the wrong one. An explicit `ALoraRequirement` that
-    can't get its adapter raises instead of degrading to LLMaJ.
-    """
-    config_path = tmp_path / "io.yaml"
-    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
-    resolve_calls: list[str] = []
-
-    def _fake_obtain_io_yaml(name, *_args, **_kwargs) -> Path:
-        resolve_calls.append(name)
-        return config_path
-
-    monkeypatch.setattr(
-        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
-        _fake_obtain_io_yaml,
-    )
+    """A plain `Requirement` reroutes to a registered aLoRA; a LoRA falls back and warns."""
     backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
-    action = ALoraRequirement(
-        "The response is correct.", adapter_types=(AdapterType.LORA,)
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type=adapter_type),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
     )
-    ctx = _make_context()
+
+    with (
+        patch.object(
+            OllamaModelBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+        patch.object(OllamaModelBackend, "resolve_adapter") as mock_resolve,
+        caplog.at_level("WARNING"),
+    ):
+        mock_standard.return_value = MagicMock()
+        await backend._generate_from_context(
+            Requirement("The response is correct."), _make_context(), model_options={}
+        )
+
+    assert mock_intrinsic.await_count == int(rerouted)
+    assert mock_standard.await_count == int(not rerouted)
+    assert caplog.text.count("registered as 'lora'") == int(not rerouted)
+    # Already registered, so the gate doesn't cold-resolve it again.
+    mock_resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("routing_off", ["llmaj_requirement", "default_off"])
+async def test_requirement_that_never_reroutes_does_not_warn_about_a_lora(
+    caplog, routing_off
+):
+    """No skipped-LoRA warning when the requirement would not reroute anyway."""
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+    backend.default_to_constraint_checking_alora = routing_off != "default_off"
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type="lora"),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
+    )
+    action = (
+        LLMaJRequirement("The response is correct.")
+        if routing_off == "llmaj_requirement"
+        else Requirement("The response is correct.")
+    )
 
     with (
         patch.object(
             OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
         ) as mock_standard,
-        pytest.raises(ValueError, match="no usable 'requirement-check' adapter"),
+        caplog.at_level("WARNING"),
     ):
-        await backend._generate_from_context(action, ctx, model_options={})
+        mock_standard.return_value = MagicMock()
+        await backend._generate_from_context(action, _make_context(), model_options={})
 
-    assert resolve_calls == []
+    mock_standard.assert_awaited_once()
+    assert "registered as 'lora'" not in caplog.text
+
+
+async def test_requirement_that_is_both_alora_and_llmaj_uses_llmaj():
+    """A requirement subclassing both `ALoraRequirement` and `LLMaJRequirement` is judged."""
+
+    class _JudgedALoraRequirement(ALoraRequirement, LLMaJRequirement):
+        pass
+
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+    backend.add_adapter(
+        Adapter(
+            identity=Identity(name="requirement-check", adapter_type="alora"),
+            io_contract=get_io_contract("requirement-check"),
+            weights=ServerMediatedBinding(),
+        ),
+        config=_SIMPLE_CONFIG,
+    )
+
+    with (
+        patch.object(
+            OllamaModelBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+        ) as mock_intrinsic,
+        patch.object(
+            OllamaModelBackend, "generate_from_chat_context", new_callable=AsyncMock
+        ) as mock_standard,
+    ):
+        mock_standard.return_value = MagicMock()
+        await backend._generate_from_context(
+            _JudgedALoraRequirement("The response is correct.", "requirement-check"),
+            _make_context(),
+            model_options={},
+        )
+
+    mock_intrinsic.assert_not_awaited()
+    mock_standard.assert_awaited_once()
+
+
+@pytest.mark.parametrize("adapter_types", [(AdapterType.LORA,), (AdapterType.PROMPT,)])
+def test_resolve_adapter_refuses_type_the_tag_does_not_serve(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, adapter_types
+):
+    """The model tag fixes the adapter type, so a filter can only accept or refuse it.
+
+    `requirement-check` is served as an aLoRA. With `PROMPT` allowed it falls
+    back to the prompt, which isn't published here.
+    """
+    config_path = tmp_path / "io.yaml"
+    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
+    monkeypatch.setattr(
+        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
+        lambda *_args, **_kwargs: config_path,
+    )
+    monkeypatch.setattr(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+        MagicMock(side_effect=AdapterNotFoundError("no prompt")),
+    )
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+
+    with pytest.raises(ValueError, match=r"not available as .* serves it as 'alora'"):
+        backend.resolve_adapter("requirement-check", adapter_types=adapter_types)
     assert backend.list_adapters() == []
-    mock_standard.assert_not_awaited()
+
+
+def test_resolve_adapter_falls_back_to_prompt_when_tag_type_is_filtered_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(json.dumps(_PROMPT_CONFIG), encoding="utf-8")
+    monkeypatch.setattr(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+        MagicMock(return_value=(io_yaml, False)),
+    )
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+
+    adapter = backend.resolve_adapter(
+        "requirement-check", adapter_types=(AdapterType.LORA, AdapterType.PROMPT)
+    )
+
+    assert isinstance(adapter.weights, PromptBinding)
+    assert backend.list_adapters() == ["requirement-check_prompt"]
+
+
+def test_resolve_adapter_accepts_type_the_tag_serves(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    config_path = tmp_path / "io.yaml"
+    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
+    monkeypatch.setattr(
+        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
+        lambda *_args, **_kwargs: config_path,
+    )
+    backend = _make_backend(adapter_models={"requirement-check": _ADAPTER_TAG})
+
+    adapter = backend.resolve_adapter(
+        "requirement-check", adapter_types=(AdapterType.LORA, AdapterType.ALORA)
+    )
+    assert adapter.identity.adapter_type == "alora"
+
+
+def test_resolve_adapter_conflicting_filter_on_warm_hit_raises():
+    """A filter that excludes what's registered raises; Ollama can't deregister."""
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+
+    with pytest.raises(ValueError, match="cannot deregister adapters"):
+        backend.resolve_adapter("uncertainty", adapter_types=(AdapterType.LORA,))
+    assert backend.resolve_adapter("uncertainty").identity.adapter_type == "alora"
+
+
+def test_add_adapter_refuses_second_adapter_for_a_capability():
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    lora = Adapter(
+        identity=Identity(name="uncertainty", adapter_type="lora"),
+        io_contract=get_io_contract("uncertainty"),
+        weights=ServerMediatedBinding(),
+    )
+
+    with pytest.raises(ValueError, match="one adapter per capability"):
+        backend.add_adapter(lora, config=_SIMPLE_CONFIG)
+    assert backend.list_adapters() == ["uncertainty_alora"]
+
+
+def test_add_adapter_same_key_duplicate_warns_and_keeps_original(caplog):
+    backend = _make_backend_with_adapter(_SIMPLE_CONFIG)
+    original = backend._added_adapters["uncertainty_alora"]
+    duplicate = Adapter(
+        identity=Identity(name="uncertainty", adapter_type="alora"),
+        io_contract=get_io_contract("uncertainty"),
+        weights=ServerMediatedBinding(),
+    )
+
+    with caplog.at_level("WARNING"):
+        backend.add_adapter(duplicate, config=_SIMPLE_CONFIG)
+
+    assert "already registered; refusing to overwrite it" in caplog.text
+    assert backend._added_adapters["uncertainty_alora"] is original
 
 
 async def test_llmaj_requirement_never_attempts_adapter_resolve():
@@ -574,6 +739,25 @@ async def test_alora_requirement_raises_when_warm_adapter_has_no_tag():
     mock_standard.assert_not_awaited()
 
 
+async def test_plain_requirement_reroutes_to_a_registered_prompt_without_tag():
+    """A registered prompt needs no `adapter_models` tag to serve `validate()`."""
+    backend = _make_backend(adapter_models={})
+    backend.add_adapter(
+        _prompt_adapter("requirement-check"),
+        config={**_PROMPT_CONFIG, "instruction": "Check: {requirement}"},
+    )
+
+    with patch.object(
+        OllamaModelBackend, "_generate_from_intrinsic", new_callable=AsyncMock
+    ) as mock_intrinsic:
+        mock_intrinsic.return_value = MagicMock()
+        await backend._generate_from_context(
+            Requirement("The response is correct."), _make_context(), model_options={}
+        )
+
+    mock_intrinsic.assert_awaited_once()
+
+
 async def test_result_processor_applied():
     """Full uncertainty config: likelihood + project transforms produce the expected JSON."""
     backend = _make_backend_with_adapter(_UNCERTAINTY_CONFIG)
@@ -697,16 +881,22 @@ def test_add_adapter_requires_io_yaml_config():
 
 
 def test_resolve_adapter_requires_configured_model_tag():
-    """Resolving without a configured tag raises instead of silently succeeding.
+    """Without a tag or a published prompt, resolving raises and keeps the tag hint.
 
-    A cold resolve with no `adapter_models` entry used to register the io.yaml
-    anyway; generation would then fall back to the base `model_id`, producing a
-    schema-valid score from a model with no adapter weights.
+    Registering the adapter's io.yaml without a tag would make generation run
+    the base `model_id` with none of the adapter's weights.
     """
     backend = _make_backend()
 
-    with pytest.raises(ValueError, match=r"No Ollama model tag configured"):
+    with (
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+            side_effect=AdapterNotFoundError("no prompt"),
+        ),
+        pytest.raises(ValueError, match=r"No Ollama model tag configured"),
+    ):
         backend.resolve_adapter("uncertainty")
+    assert backend.list_adapters() == []
 
 
 def test_resolve_adapter_falls_back_to_lora_when_alora_unavailable(
@@ -857,3 +1047,146 @@ def test_to_chat_completion_dict_without_logprobs():
     result = _to_chat_completion_dict(_simple_chat_response())
 
     assert result["choices"][0]["logprobs"] is None
+
+
+# ---------------------------------------------------------------------------
+# Prompt fallback
+# ---------------------------------------------------------------------------
+
+_PROMPT_CONFIG = {**_SIMPLE_CONFIG, "instruction": "Rate your certainty from 0 to 9."}
+
+
+def _prompt_adapter(name: str = "uncertainty") -> Adapter:
+    return Adapter(
+        identity=Identity(name=name, adapter_type="prompt", capability=name),
+        io_contract=get_io_contract(name),
+        weights=PromptBinding(
+            name=name,
+            repo_id="ibm-granite/granitelib-core-r1.0",
+            revision="abc123",
+            target_model_name="granite-4.1-3b",
+        ),
+    )
+
+
+def test_resolve_adapter_without_tag_falls_back_to_prompt(tmp_path: Path):
+    io_yaml = tmp_path / "io.yaml"
+    io_yaml.write_text(json.dumps(_PROMPT_CONFIG), encoding="utf-8")
+    backend = _make_backend()
+
+    with patch(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml",
+        return_value=(io_yaml, False),
+    ) as resolve_prompt:
+        adapter = backend.resolve_adapter("uncertainty")
+
+    assert isinstance(adapter.weights, PromptBinding)
+    assert adapter.weights.target_model_name == "granite-4.1-3b"
+    assert resolve_prompt.call_args.args[1] == "granite-4.1-3b"
+    assert backend.list_adapters() == ["uncertainty_prompt"]
+
+
+def test_resolve_adapter_tag_wins_over_prompt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    config_path = tmp_path / "io.yaml"
+    config_path.write_text(json.dumps(_SIMPLE_CONFIG), encoding="utf-8")
+    monkeypatch.setattr(
+        "mellea.backends.ollama.granite_formatters.intrinsics.obtain_io_yaml",
+        lambda *_args, **_kwargs: config_path,
+    )
+    backend = _make_backend(adapter_models={"uncertainty": _ADAPTER_TAG})
+
+    with patch(
+        "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml"
+    ) as resolve_prompt:
+        adapter = backend.resolve_adapter("uncertainty")
+
+    assert isinstance(adapter.weights, ServerMediatedBinding)
+    resolve_prompt.assert_not_called()
+
+
+def test_resolve_adapter_without_tag_raises_if_fallback_registers_nothing():
+    backend = _make_backend()
+
+    with (
+        patch("mellea.backends.ollama._register_available_composed_adapter"),
+        pytest.raises(KeyError, match="not found after registration"),
+    ):
+        backend.resolve_adapter("uncertainty")
+
+
+def test_resolve_adapter_without_tag_and_prompt_excluded_raises():
+    backend = _make_backend()
+
+    with (
+        patch(
+            "mellea.formatters.granite.intrinsics.resolve_prompt_io_yaml"
+        ) as resolve_prompt,
+        pytest.raises(ValueError, match=r"No Ollama model tag configured"),
+    ):
+        backend.resolve_adapter("uncertainty", adapter_types=(AdapterType.ALORA,))
+    resolve_prompt.assert_not_called()
+
+
+def test_add_adapter_accepts_prompt_binding_and_self_fetches():
+    backend = _make_backend()
+    with patch(
+        "mellea.backends.ollama._obtain_prompt_io_yaml_config",
+        return_value=dict(_PROMPT_CONFIG),
+    ) as fetch:
+        backend.add_adapter(_prompt_adapter())
+
+    fetch.assert_called_once()
+    assert backend.list_adapters() == ["uncertainty_prompt"]
+
+
+def test_add_adapter_prompt_without_instruction_raises():
+    backend = _make_backend()
+    with pytest.raises(ValueError, match="no usable 'instruction'"):
+        backend.add_adapter(
+            _prompt_adapter(), config={**_PROMPT_CONFIG, "instruction": None}
+        )
+    assert backend.list_adapters() == []
+
+
+async def test_prompt_generation_runs_the_base_model():
+    backend = _make_backend(adapter_models={})
+    backend.add_adapter(_prompt_adapter(), config=dict(_PROMPT_CONFIG))
+    _, mock_chat = await _run_intrinsic(backend, _simple_chat_response())
+
+    kwargs = mock_chat.call_args.kwargs
+    assert kwargs["model"] == "granite4.1:3b"
+    assert kwargs["messages"][-1]["content"] == _PROMPT_CONFIG["instruction"]
+
+
+@pytest.mark.parametrize("with_docs", [True, False])
+async def test_prompt_generation_sends_documents_in_a_user_message(with_docs):
+    """A prompt runs on any model, so documents go in a user message, not roles."""
+    backend = _make_backend(adapter_models={})
+    backend.add_adapter(_prompt_adapter(), config=dict(_PROMPT_CONFIG))
+    documents = ["4 is 2 squared."] if with_docs else None
+    context = ChatContext().add(
+        Message("user", "What is the square root of 4?", documents=documents)
+    )
+    mock_chat = AsyncMock(return_value=_simple_chat_response())
+    mock_client = MagicMock()
+    mock_client.chat = mock_chat
+    with patch.object(
+        OllamaModelBackend,
+        "_async_client",
+        new_callable=PropertyMock,
+        return_value=mock_client,
+    ):
+        mot, _ = await mfuncs.aact(
+            Intrinsic("uncertainty"), context, backend, strategy=None
+        )
+        await mot.avalue()
+
+    messages = mock_chat.call_args.kwargs["messages"]
+    assert not any(m["role"].startswith("document ") for m in messages)
+    if with_docs:
+        assert messages[0]["role"] == "user"
+        assert "4 is 2 squared." in messages[0]["content"]
+    else:
+        assert messages[0]["content"] == "What is the square root of 4?"

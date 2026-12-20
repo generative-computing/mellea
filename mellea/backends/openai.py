@@ -11,6 +11,7 @@ import inspect
 import os
 import threading
 from collections.abc import Coroutine, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import openai
@@ -33,12 +34,14 @@ from ..core import (
     MelleaLogger,
     ModelOutputThunk,
     RawProviderResponse,
+    RenderedRequest,
     Requirement,
     Span,
 )
 from ..core.base import AbstractMelleaTool
 from ..formatters import ChatFormatter, TemplateFormatter, granite as granite_formatters
 from ..formatters.granite import intrinsics as intrinsics
+from ..formatters.granite.intrinsics.util import json_field as _json_field
 from ..helpers import (
     DEFAULT_CHUNK_TIMEOUT,
     ClientCache,
@@ -64,6 +67,7 @@ from ._options import resolve_model_options
 from .adapters import EmbeddedActivationRequest, EmbeddedBinding, Identity
 from .adapters._core import (
     Adapter as _AdapterCore,
+    PromptBinding,
     WeightsBinding,
     _afire_invocation_complete,
     _await_generation_reporting_error,
@@ -72,7 +76,10 @@ from .adapters.adapter import (
     AdapterInput,
     AdapterMixin,
     _composed_adapter_key,
+    _dedupe_embedded_adapters,
     _discover_embedded_adapters,
+    _obtain_prompt_io_yaml_config,
+    validate_prompt_config,
 )
 from .backend import FormatterBackend
 from .model_options import ModelOption
@@ -95,6 +102,27 @@ _VLLM_MAX_LOGPROB_TOKEN_IDS = 128
 """vLLM rejects a `logprob_token_ids` list longer than this."""
 
 
+@dataclass
+class _IntrinsicRender:
+    """An intrinsic call rendered: the request, and what generating it needs."""
+
+    request: RenderedRequest
+    rewriter: Any  # granite_formatters.IntrinsicsRewriter
+    rewritten: Any  # granite_formatters.ChatCompletion
+    conversation: list[dict]
+    tools: dict[str, AbstractMelleaTool]
+
+
+@dataclass
+class _ChatRender:
+    """A chat call rendered: the request, and what generating it needs."""
+
+    request: RenderedRequest
+    conversation: list[dict]
+    tools: dict[str, AbstractMelleaTool]
+    response_format: dict[str, Any] | None
+
+
 class OpenAIBackend(FormatterBackend, AdapterMixin):
     """A generic OpenAI compatible backend.
 
@@ -108,8 +136,9 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         base_url (str | None): Base URL for the API endpoint; defaults to the
             standard OpenAI endpoint if not set.
         model_options (dict | None): Default model options for generation requests.
-        default_to_constraint_checking_alora (bool): If `False`, deactivates aLoRA
-            constraint checking; primarily for benchmarking and debugging.
+        default_to_constraint_checking_alora (bool): If `False`, deactivates
+            automatic rerouting of a plain `Requirement` to the
+            `requirement-check` adapter; primarily for benchmarking and debugging.
         load_embedded_adapters (bool): If `True`, automatically registers
             embedded intrinsic adapters from *adapter_source* (or *model_id* if
             *adapter_source* is not set). Looks first for a local directory
@@ -375,29 +404,48 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
 
         Accepts the full `AdapterInput` union to honour the mixin contract, but
         currently only a composed `Adapter` whose `weights` is an
-        `EmbeddedBinding` (the Embedded/Granite Switch reality) is supported;
-        other realities are rejected at runtime. As a side effect, the
+        `EmbeddedBinding` (the Embedded/Granite Switch reality) or a
+        `PromptBinding` (a weightless prompt fallback) is supported; other
+        realities are rejected at runtime. As a side effect, an
         `EmbeddedBinding` weights handler is stamped with this backend's
         `base_model_name` in its `source` field. Refuses a name already
         registered instead of silently overwriting it.
 
         Args:
             adapter (AdapterInput): The adapter to register. Must be a composed
-                `Adapter` whose `weights` is an `EmbeddedBinding`.
+                `Adapter` whose `weights` is an `EmbeddedBinding` or a
+                `PromptBinding`.
             config (dict | None): Raw io.yaml config for the composed `Adapter`.
-                Required (its config cannot be cheaply re-derived later).
+                Required for an `EmbeddedBinding` (its config cannot be cheaply
+                re-derived later); fetched from the catalog when omitted for a
+                `PromptBinding`.
 
         Raises:
-            TypeError: If `adapter` is not a supported Embedded adapter.
-            ValueError: If `config` is not given — registering the adapter
-                without one would make it discoverable but permanently unable
-                to generate.
+            TypeError: If `adapter` is not a supported Embedded or prompt
+                adapter.
+            ValueError: If `config` is not given for an `EmbeddedBinding` —
+                registering the adapter without one would make it discoverable
+                but permanently unable to generate.
+            ValueError: If a prompt config has no usable `instruction`.
+            ValueError: If a different adapter for the same name or capability
+                is already registered.
         """
         if isinstance(adapter, _AdapterCore):
-            if not isinstance(adapter.weights, EmbeddedBinding):
+            if isinstance(adapter.weights, PromptBinding):
+                binding = adapter.weights
+                if config is None:
+                    config = _obtain_prompt_io_yaml_config(binding)
+                validate_prompt_config(
+                    config,
+                    name=binding.name,
+                    source=f"on model slot {binding.target_model_name!r} "
+                    f"in {binding.repo_id}",
+                )
+            elif not isinstance(adapter.weights, EmbeddedBinding):
                 raise TypeError(
                     "OpenAIBackend only supports the Embedded/Granite Switch "
-                    f"reality for a composed Adapter; got {type(adapter.weights).__name__}."
+                    "reality or a prompt fallback for a composed Adapter; got "
+                    f"{type(adapter.weights).__name__}."
                 )
             # Validated ahead of the duplicate-registration guard below: a
             # malformed config= argument must raise even when the call would
@@ -426,14 +474,16 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                         "registered; refusing to overwrite it."
                     )
                     return
-                adapter.weights.source = self.base_model_name
+                self._check_one_adapter_per_capability(adapter)
+                if isinstance(adapter.weights, EmbeddedBinding):
+                    adapter.weights.source = self.base_model_name
                 self._added_adapters[key] = adapter
                 self._composed_adapter_configs[key] = config
             return
 
         raise TypeError(
             "OpenAIBackend currently only supports a composed Adapter whose "
-            "weights is an EmbeddedBinding. "
+            "weights is an EmbeddedBinding or a PromptBinding. "
             f"Got: {type(adapter).__name__}"
         )
 
@@ -516,6 +566,12 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                 f"No io.yaml config cached for composed adapter {key!r}; register "
                 "it via register_embedded_adapter_model() or resolve_adapter()."
             )
+        # Prompts can run on servers that reject `extra_body.documents`. "json" is
+        # the only encoding with a standard role that the result processor decodes.
+        if isinstance(adapter.weights, PromptBinding) and not config.get(
+            "docs_as_message"
+        ):
+            config = {**config, "docs_as_message": "json"}
         return adapter.identity.name, config
 
     def register_embedded_adapter_model(
@@ -544,6 +600,9 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             PermissionError: If the model repository is private or gated.
             FileNotFoundError: If the source has no adapter index.
             ValueError: If the source has no matching embedded adapter functions.
+            ValueError: If `intrinsic_name` is given and a different adapter is
+                already registered for its name or capability. Without
+                `intrinsic_name`, such an adapter is skipped with a warning.
             TypeError: If an adapter from the source has an unsupported binding.
         """
         # Locked (unlike __init__'s call to this, which still runs
@@ -571,21 +630,31 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                     **skip_reasons,
                 }
             names = []
-            for adapter, config in discovered:
-                key = _composed_adapter_key(adapter)
-                # add_adapter() caches config atomically with registration now, so
-                # a refused duplicate (a different object already holding `key`)
-                # never reaches that write — no separate clobber guard needed for
-                # the config. The identity check below is still required, though:
-                # add_adapter() returns None on both success and silent refusal,
-                # so this is the only way to know whether *this* adapter is the
-                # one that actually ended up registered, for the `names` result.
-                self.add_adapter(adapter, config=config)
-                with self._adapter_activation_lock():
-                    registered = self._added_adapters.get(key) is adapter
-                if not registered:
-                    continue
-                names.append(adapter.identity.name)
+            # Under the activation lock across the whole loop: each conflict
+            # check stays atomic with its add (no I/O here). Safe to hold
+            # across add_adapter(), which takes only this lock.
+            with self._adapter_activation_lock():
+                for adapter, config in _dedupe_embedded_adapters(discovered):
+                    # A bulk load skips an adapter whose capability is already
+                    # registered; a request for one named adapter raises.
+                    try:
+                        self._check_one_adapter_per_capability(adapter)
+                    except ValueError as e:
+                        if intrinsic_name is not None:
+                            raise
+                        MelleaLogger.get_logger().warning(f"Skipping: {e}")
+                        continue
+                    key = _composed_adapter_key(adapter)
+                    # add_adapter() caches config atomically with registration now, so
+                    # a refused duplicate (a different object already holding `key`)
+                    # never reaches that write — no separate clobber guard needed for
+                    # the config. The identity check below is still required, though:
+                    # add_adapter() returns None on both success and silent refusal,
+                    # so this is the only way to know whether *this* adapter is the
+                    # one that actually ended up registered, for the `names` result.
+                    self.add_adapter(adapter, config=config)
+                    if self._added_adapters.get(key) is adapter:
+                        names.append(adapter.identity.name)
             return names
 
     @property
@@ -915,19 +984,19 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                     )
                     alora_action = ALoraRequirement(action.description, adapter_name)
 
-                # An explicit adapter_types override (Epic #929, issue #1144)
-                # is honoured here — e.g. a custom, LoRA-only adapter would
-                # never be found by the ("alora",)-only default search,
-                # silently falling back to regular generation regardless of
-                # what the caller asked for.
-                explicit_types = getattr(alora_action, "_adapter_types", None)
-                search_types = (
-                    tuple(t.value for t in explicit_types)
-                    if explicit_types
-                    else ("alora",)
+                if issubclass(type(action), LLMaJRequirement):
+                    reroute_to_alora = False
+
+                # An explicit ALoraRequirement runs whatever is registered under its
+                # name; the automatic reroute runs only an aLoRA or a prompt.
+                alora_req_adapter = (
+                    self._find_requirement_adapter(
+                        adapter_name, explicit=isinstance(action, ALoraRequirement)
+                    )
+                    if reroute_to_alora
+                    else None
                 )
-                alora_req_adapter = self._find_adapter(adapter_name, search_types)
-                if alora_req_adapter is None:
+                if alora_req_adapter is None and reroute_to_alora:
                     if isinstance(action, ALoraRequirement):
                         raise ValueError(
                             f"cannot validate an ALoraRequirement: backend {self} has "
@@ -936,14 +1005,11 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                         )
                     reroute_to_alora = False
 
-                if issubclass(type(action), LLMaJRequirement):
-                    reroute_to_alora = False
-
                 # The requirement-check adapter judges the last assistant turn of the
                 # conversation it is given, and this path never renders the requirement
                 # template -- so unlike LLM-as-a-judge it has no inlined copy of the output
                 # to fall back on. A context that renders nothing leaves it nothing to judge.
-                adapter_view = ctx.view_for_generation()
+                adapter_view = ctx.view_for_generation() if reroute_to_alora else None
                 if reroute_to_alora and not adapter_view:
                     # `None` means the history is non-linear and cannot be rendered at all;
                     # `[]` means it renders, but to nothing. Neither gives the adapter an
@@ -1046,6 +1112,142 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         self._label_token_id_cache[key] = ids
         return ids
 
+    def _intrinsic_messages(self, ctx: Context) -> tuple[list[Span], list[Message]]:
+        """The context's linearized spans and chat messages, for the intrinsic path.
+
+        Raises:
+            ValueError: If a message carries audio (intrinsics are evaluated
+                over a text-only conversation).
+        """
+        linearized_context = ctx.view_for_generation()
+        assert linearized_context is not None, (
+            "If ctx.is_chat_context, then the context should be linearizable."
+        )
+
+        # NOTE: Explicitly do not add the action to the context here.
+        #       Intrinsics modify the context through their rewriters.
+        messages: list[Message] = self.formatter.to_chat_messages(linearized_context)
+
+        # Intrinsics render through IntrinsicsRewriter, which validates the conversation
+        # against a strict ChatCompletion whose message `content` must be a plain string
+        # (or None on a tool-call-only assistant turn).
+        # Any multimodal content list fails that with a dozen pydantic errors naming
+        # message variants the caller never chose, so reject it here with something
+        # actionable. Mirrors LocalHFBackend, which guards its intrinsic path the same way
+        # (see `_check_no_multimodal_blocks`). Checked before the prefetch in
+        # `_generate_from_intrinsic` so a URL block is not downloaded only to be rejected.
+        if any(m.audio for m in messages):
+            raise ValueError(
+                "OpenAIBackend does not support audio on the intrinsic path: intrinsics "
+                "are evaluated over a text-only conversation. Remove audio from the "
+                "context before calling an intrinsic, or transcribe it and pass the "
+                "transcript as text."
+            )
+        return linearized_context, messages
+
+    def _render_intrinsic(
+        self,
+        action: Intrinsic,
+        ctx: Context,
+        messages: list[Message],
+        *,
+        adapter_name: str,
+        intrinsic_config: dict,
+        model_options: dict[str, Any],
+        tool_calls: bool,
+    ) -> "_IntrinsicRender":
+        """Render an intrinsic call: the conversation, rewritten, and its tools.
+
+        Shared by `render_request` and `_generate_from_intrinsic`, so what is
+        recorded is what is sent. Taken after the intrinsic's rewriter.
+        """
+        rewriter = granite_formatters.IntrinsicsRewriter(
+            config_dict=intrinsic_config, model_name=adapter_name
+        )
+
+        # Extract system prompt and prepend to conversation.
+        system_prompt = model_options.get(ModelOption.SYSTEM_PROMPT, "")
+        conversation: list[dict] = []
+        if system_prompt != "":
+            conversation.append({"role": "system", "content": system_prompt})
+        # Intrinsic/adapter calls are single-shot evaluations over a rewritten
+        # conversation, not multi-turn generation, so reasoning is never replayed
+        # here (no `replay_reasoning=`) — unlike the chat path in
+        # `_generate_from_context`, which applies `should_replay_reasoning`.
+        conversation.extend(
+            [message_to_openai_message(m, provider=self._provider) for m in messages]
+        )
+
+        docs = messages_to_docs(messages)
+
+        # Convert our conversation into a proper chat completions dict.
+        # `docs_as_message` would turn an empty list into an empty documents message.
+        request_json: dict = {
+            "messages": conversation,
+            "extra_body": {"documents": docs} if docs else {},
+        }
+
+        rewritten = rewriter.transform(request_json, **action.intrinsic_kwargs)
+        MelleaLogger.get_logger().debug(
+            "Intrinsic '%s' rendered messages: %s",
+            action.intrinsic_name,
+            [m.content for m in rewritten.messages],
+        )
+
+        # Collect tools if tool_calls is enabled.
+        tools: dict[str, AbstractMelleaTool] = dict()
+        if tool_calls:
+            add_tools_from_model_options(tools, model_options)
+            add_tools_from_context_actions(tools, ctx.actions_for_available_tools())
+            MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
+
+        formatted_tools = convert_tools_to_json(tools)
+        # An adapter function's io.yaml may declare the tools it was trained
+        # with; a call that passes none is served with those.
+        if not formatted_tools and intrinsic_config.get("tools"):
+            formatted_tools = [dict(t) for t in intrinsic_config["tools"]]
+        use_tools = len(formatted_tools) > 0
+
+        # The rewriter may add instruction messages where 'role' is a default
+        # (e.g. UserMessage with role="user").  exclude_unset would drop it,
+        # so we always force 'role' into the serialized dict.
+        messages_dicts = []
+        for m in rewritten.messages:
+            d = m.model_dump(exclude_unset=True)
+            if "role" not in d:
+                d["role"] = m.role
+            messages_dicts.append(d)
+
+        # --- tool_choice for the intrinsic path ----------------------------
+        # An adapter function's io.yaml declares its `tool_choice`; without one
+        # it is "none": no catalog adapter generates tool calls, they only need
+        # the tool declarations in the prompt for context.  Without an explicit
+        # tool_choice, vLLM defaults to "auto" and rejects the request unless
+        # --enable-auto-tool-choice is set.
+        intrinsic_tool_choice = intrinsic_config.get("tool_choice") or "none"
+
+        tool_choice_value: str | None = intrinsic_tool_choice if use_tools else None
+
+        labels = intrinsics.input._first_token_labels(
+            intrinsic_config.get("transformations")
+        )
+        constraint: dict[str, Any] | None = None
+        if labels is not None:
+            constraint = {"labels": list(labels)}
+        elif intrinsic_config.get("response_format") is not None:
+            constraint = {
+                "json_schema": _json_field(intrinsic_config["response_format"])
+            }
+
+        request = RenderedRequest(
+            messages=messages_dicts,
+            tools=formatted_tools if use_tools else None,
+            tool_choice=tool_choice_value,
+            constraint=constraint,
+            adapter=adapter_name,
+        )
+        return _IntrinsicRender(request, rewriter, rewritten, conversation, tools)
+
     async def _generate_from_intrinsic(
         self,
         action: Intrinsic,
@@ -1054,13 +1256,21 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         model_options: dict[str, Any],
         tool_calls: bool = False,
     ) -> ModelOutputThunk:
-        """Generate a completion for an intrinsic action using an embedded adapter.
+        """Generate a completion for an intrinsic via an embedded adapter or a prompt.
 
         Applies the intrinsic's I/O rewriter to transform the conversation,
         injects `intrinsic_name` into `chat_template_kwargs` so that the
-        Granite Switch chat template activates the correct adapter, and
-        post-processes the model output through the intrinsic's result
-        processor.
+        Granite Switch chat template activates the correct adapter, mirrors
+        `documents` into `chat_template_kwargs` so servers without a
+        first-class documents field still render them, sends the io.yaml
+        schema as `response_format` as well as vLLM's `structured_outputs`
+        so every server constrains decoding (a caller's `response_format`
+        replaces the io.yaml schema in both fields), and post-processes the model
+        output through the intrinsic's result processor.
+
+        A prompt fallback skips the adapter activation and runs the base model
+        as is, and sends `structured_outputs` only when the server is vLLM;
+        `response_format` still carries the schema everywhere.
 
         Intrinsics default to options provided by `io.yaml`. Model options
         override these defaults. All model options besides streaming are
@@ -1081,11 +1291,11 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             NotImplementedError: If the context isn't a chat context, or if
                 streaming is requested (intrinsic post-processing requires
                 the complete response).
-            ValueError: If no embedded adapter is registered for the requested
+            ValueError: If no adapter is registered for the requested
                 intrinsic, or a composed `Adapter` has no io.yaml config
                 cached (see `_intrinsic_adapter_name_and_config`).
             TypeError: If the adapter is not a composed `Adapter`, or its
-                `weights` isn't an `EmbeddedBinding`.
+                `weights` isn't an `EmbeddedBinding` or a `PromptBinding`.
         """
         if not ctx.is_chat_context:
             raise NotImplementedError("Intrinsics require a chat context.")
@@ -1097,12 +1307,12 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             )
 
         # --- adapter lookup ------------------------------------------------
-        allowed_types = tuple(at.value for at in action.adapter_types)
-        adapter = self._find_adapter(action.intrinsic_name, allowed_types)
+        adapter = self._find_adapter(action.intrinsic_name)
         if adapter is None:
+            hint = "" if action.metadata.repo_id else " (no catalog entry)"
             raise ValueError(
                 f"backend ({self}) has no adapter for processing adapter function: "
-                f"{action.intrinsic_name}"
+                f"{action.intrinsic_name}{hint}"
             )
 
         # TODO: OpenAIBackend only supports EmbeddedAdapters.
@@ -1117,37 +1327,13 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             adapter
         )
 
-        rewriter = granite_formatters.IntrinsicsRewriter(
-            config_dict=intrinsic_config, model_name=adapter_name
-        )
+        linearized_context, messages = self._intrinsic_messages(ctx)
+        if intrinsic_config.get("docs_as_message") and not messages_to_docs(messages):
+            intrinsic_config = {**intrinsic_config, "docs_as_message": None}
+
         result_processor = granite_formatters.IntrinsicsResultProcessor(
             config_dict=intrinsic_config
         )
-
-        # --- linearize context and build conversation ----------------------
-        linearized_context = ctx.view_for_generation()
-        assert linearized_context is not None, (
-            "If ctx.is_chat_context, then the context should be linearizable."
-        )
-
-        # NOTE: Explicitly do not add the action to the context here.
-        #       Intrinsics modify the context through their rewriters.
-        messages: list[Message] = self.formatter.to_chat_messages(linearized_context)
-
-        # Intrinsics render through IntrinsicsRewriter, which validates the conversation
-        # against a strict ChatCompletion whose message `content` must be a plain string.
-        # Any multimodal content list fails that with a dozen pydantic errors naming
-        # message variants the caller never chose, so reject it here with something
-        # actionable. Mirrors LocalHFBackend, which guards its intrinsic path the same way
-        # (see `_check_no_multimodal_blocks`). Checked before the prefetch below so a URL
-        # block is not downloaded only to be rejected.
-        if any(m.audio for m in messages):
-            raise ValueError(
-                "OpenAIBackend does not support audio on the intrinsic path: intrinsics "
-                "are evaluated over a text-only conversation. Remove audio from the "
-                "context before calling an intrinsic, or transcribe it and pass the "
-                "transcript as text."
-            )
 
         # Same off-thread resolution as the chat path below. The shared cache makes this
         # a hit whenever a prior generation touched the URL, but an intrinsic run against
@@ -1155,33 +1341,19 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         # would otherwise download it inline and block the event loop.
         await prefetch_audio_urls(messages)
 
-        # Extract system prompt and prepend to conversation.
-        system_prompt = model_options.get(ModelOption.SYSTEM_PROMPT, "")
-        conversation: list[dict] = []
-        if system_prompt != "":
-            conversation.append({"role": "system", "content": system_prompt})
-        # Intrinsic/adapter calls are single-shot evaluations over a rewritten
-        # conversation, not multi-turn generation, so reasoning is never replayed
-        # here (no `replay_reasoning=`) — unlike the chat path in
-        # `_generate_from_context`, which applies `should_replay_reasoning`.
-        conversation.extend(
-            [message_to_openai_message(m, provider=self._provider) for m in messages]
+        render = self._render_intrinsic(
+            action,
+            ctx,
+            messages,
+            adapter_name=adapter_name,
+            intrinsic_config=intrinsic_config,
+            model_options=model_options,
+            tool_calls=tool_calls,
         )
-
-        docs = messages_to_docs(messages)
-
-        # Convert our conversation into a proper chat completions dict.
-        request_json: dict = {
-            "messages": conversation,
-            "extra_body": {"documents": docs},
-        }
-
-        rewritten = rewriter.transform(request_json, **action.intrinsic_kwargs)
-        MelleaLogger.get_logger().debug(
-            "Intrinsic '%s' rendered messages: %s",
-            action.intrinsic_name,
-            [m.content for m in rewritten.messages],
-        )
+        rewriter, rewritten = render.rewriter, render.rewritten
+        conversation, tools = render.conversation, render.tools
+        formatted_tools = render.request.tools or []
+        use_tools = len(formatted_tools) > 0
 
         # --- prepare extra_body and api_params --------------------------------
         extra_body = {}
@@ -1192,16 +1364,6 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         api_params: dict[str, Any] = {}
         if rewriter.parameters:
             api_params.update(rewriter.parameters)
-
-        # Collect tools if tool_calls is enabled.
-        tools: dict[str, AbstractMelleaTool] = dict()
-        if tool_calls:
-            add_tools_from_model_options(tools, model_options)
-            add_tools_from_context_actions(tools, ctx.actions_for_available_tools())
-            MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
-
-        formatted_tools = convert_tools_to_json(tools)
-        use_tools = len(formatted_tools) > 0
 
         # Remap and filter remaining model options, then overlay onto api_params
         # so user values override rewriter/io.yaml defaults.
@@ -1246,32 +1408,100 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             if label_ids is not None:
                 extra_body["logprob_token_ids"] = label_ids
 
+        # vLLM reads documents from its first-class request field, but other
+        # OpenAI-compatible servers (llama-server is the tested one) drop
+        # unknown top-level fields and only reach chat-template variables
+        # through `chat_template_kwargs` — there, the Granite Switch
+        # template's `documents` variable never renders and every RAG
+        # adapter sees an empty document set. Mirror documents into
+        # `chat_template_kwargs` so both server families render them; vLLM
+        # folds both shapes into the same template context, so the duplicate
+        # is harmless there. A caller's own `chat_template_kwargs.documents`
+        # wins on llama-server. On vLLM, which copy wins depends on the
+        # version (current `build_chat_params` merges the top-level field over
+        # it; 0.11 and earlier let `chat_template_kwargs` win), so don't rely
+        # on such an override there.
+        documents = extra_body.get("documents")
+        if documents:
+            kwargs = dict(extra_body.get("chat_template_kwargs") or {})
+            if "documents" not in kwargs:
+                kwargs["documents"] = documents
+                extra_body["chat_template_kwargs"] = kwargs
+
+        # The same split applies to constrained decoding: the io.yaml schema
+        # arrives as vLLM's own `structured_outputs` field, which llama-server
+        # ignores, so adapters would decode unconstrained there. Also send it
+        # as the OpenAI-standard `response_format`, which both servers honour;
+        # vLLM folds it back into the same `structured_outputs.json`.
+        #
+        # A caller's own `response_format` wins on both servers. vLLM applies
+        # `response_format` on top of `structured_outputs` rather than
+        # replacing it, so a caller's `json_object` would collide with the
+        # io.yaml `json` constraint and a caller's `text` would leave it in
+        # force. Drop the io.yaml constraint unless the caller set
+        # `structured_outputs` themselves. The caller's format can arrive as a
+        # model option or inside `extra_body` (which the SDK merges over the
+        # typed kwargs), so resolve it from both. A `None` value counts as
+        # unset, so it cannot switch constraining off.
+        caller_response_format = user_api_params.get("response_format")
+        if caller_response_format is None:
+            caller_response_format = extra_body.get("response_format")
+        if caller_response_format is not None and not (
+            user_extra_body and "structured_outputs" in user_extra_body
+        ):
+            extra_body.pop("structured_outputs", None)
+        structured_outputs = extra_body.get("structured_outputs")
+        schema = (
+            structured_outputs.get("json")
+            if isinstance(structured_outputs, dict)
+            else None
+        )
+        if (
+            isinstance(schema, dict)
+            and api_params.get("response_format") is None
+            and caller_response_format is None
+        ):
+            api_params["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": action.intrinsic_name, "schema": schema},
+            }
+
         # Embedded adapters activate via control tokens in the chat template;
         # the binding owns the final request edit so callers cannot override
         # the adapter selected for this intrinsic. A composed embedded Adapter
         # always carries an EmbeddedBinding, but guard against a mismatched
         # `.weights` (e.g. a wrongly-constructed adapter) so activation fails
         # loudly here rather than silently sending an unactivated request.
-        if not isinstance(adapter.weights, EmbeddedBinding):
+        # A prompt fallback runs the base model as is, so it edits no
+        # activation fields.
+        if isinstance(adapter.weights, PromptBinding):
+            adapter.weights.activate()
+            # The rewriter sets `model` to the adapter name; `model` is passed
+            # to the client separately below.
+            api_params.pop("model", None)
+            # `structured_outputs` is vLLM's own field, and hosted endpoints
+            # reject unknown fields; `response_format` above carries the
+            # schema to every server.
+            if not self._use_structured_output_for_raw:
+                extra_body.pop("structured_outputs", None)
+        elif isinstance(adapter.weights, EmbeddedBinding):
+            activation_request = EmbeddedActivationRequest(
+                extra_body=extra_body, api_params=api_params
+            )
+            await adapter.weights.apply_activation(activation_request, adapter.identity)
+        else:
             raise TypeError(
-                f"embedded adapter weights must be an EmbeddedBinding; "
+                f"adapter weights must be an EmbeddedBinding or a PromptBinding; "
                 f"got {type(adapter.weights).__name__}. Activation cannot proceed."
             )
-        activation_request = EmbeddedActivationRequest(
-            extra_body=extra_body, api_params=api_params
-        )
-        await adapter.weights.apply_activation(activation_request, adapter.identity)
 
         # --- call the OpenAI-compatible API --------------------------------
-        # The rewriter may add instruction messages where 'role' is a default
-        # (e.g. UserMessage with role="user").  exclude_unset would drop it,
-        # so we always force 'role' into the serialized dict.
-        messages_dicts = []
-        for m in rewritten.messages:
-            d = m.model_dump(exclude_unset=True)
-            if "role" not in d:
-                d["role"] = m.role
-            messages_dicts.append(d)
+        messages_dicts = render.request.messages
+        # `tool_choice` is sent only when the render sets one (tools are
+        # declared): an explicit `null` next to structured outputs is rejected
+        # by vLLM >= 0.23. A caller's own `ModelOption.TOOL_CHOICE` wins.
+        if render.request.tool_choice is not None:
+            api_params.setdefault("tool_choice", render.request.tool_choice)
 
         chat_response = _await_generation_reporting_error(
             self._async_client.chat.completions.create(
@@ -1429,43 +1659,23 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
         )
         return mot, ctx.add(action).add(mot)
 
-    async def _generate_from_chat_context_standard(
+    def _render_chat(
         self,
         action: Span,
         ctx: Context,
+        messages: list[Message],
         *,
-        _format: type[BaseModelSubclass]
-        | None = None,  # Type[BaseModelSubclass] is a class object of a subclass of BaseModel
-        model_options: dict | None = None,
-        tool_calls: bool = False,
-    ) -> ModelOutputThunk:
-        model_opts = self._simplify_and_merge(
-            model_options, is_chat_context=ctx.is_chat_context
-        )
-        linearized_context = ctx.view_for_generation()
-        assert linearized_context is not None, (
-            "Cannot generate from a non-linear context in a FormatterBackend."
-        )
-        # Convert our linearized context into a sequence of chat messages. Template formatters have a standard way of doing this.
-        messages: list[Message] = self.formatter.to_chat_messages(linearized_context)
-        messages.extend(self.formatter.to_chat_messages([action]))
+        model_opts: dict[str, Any],
+        _format: type[BaseModelSubclass] | None,
+        tool_calls: bool,
+    ) -> _ChatRender:
+        """Render a chat call: its conversation, response format and tools.
 
-        # Issue #1597: refuse to send an empty user prompt; see
-        # `has_user_content` for why whitespace-only text still counts as empty.
-        if not has_user_content(messages):
-            raise ValueError(
-                "Refusing to call the model: no user-role content in the assembled "
-                "conversation. This usually means a stateless context (e.g. "
-                "SimpleContext) was combined with an empty or whitespace-only "
-                "action; recorded turns are not forwarded to the model."
-            )
-
+        Shared by `render_request` and `_generate_from_chat_context_standard`,
+        so what is recorded is what is sent. `messages` are the context's and
+        the action's, as chat messages.
+        """
         conversation: list[dict] = []
-
-        # Resolve any audio URLs off-thread so the sync serializer below hits the cache
-        # instead of blocking the event loop on a download.
-        await prefetch_audio_urls(messages)
-
         system_prompt = model_opts.get(ModelOption.SYSTEM_PROMPT, "")
         if system_prompt != "":
             conversation.append({"role": "system", "content": system_prompt})
@@ -1479,7 +1689,7 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             ]
         )
 
-        extra_params: dict[str, Any] = {}
+        response_format: dict[str, Any] | None = None
         if _format is not None:
             if self._server_type == _ServerType.OPENAI:
                 # The OpenAI platform requires that additionalProperties=False on all response_format schemas.
@@ -1493,7 +1703,7 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                 # https://platform.openai.com/docs/guides/structured-outputs?api-mode=chat
                 monkey_patched_response_schema = _format.model_json_schema()  # type: ignore
                 monkey_patched_response_schema["additionalProperties"] = False
-                extra_params["response_format"] = {
+                response_format = {
                     "type": "json_schema",
                     "json_schema": {
                         "name": _format.__name__,
@@ -1502,7 +1712,7 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
                     },
                 }
             else:
-                extra_params["response_format"] = {
+                response_format = {
                     "type": "json_schema",
                     "json_schema": {
                         "name": _format.__name__,
@@ -1528,6 +1738,157 @@ class OpenAIBackend(FormatterBackend, AdapterMixin):
             MelleaLogger.get_logger().info(f"Tools for call: {tools.keys()}")
 
         formatted_tools = convert_tools_to_json(tools)
+        constraint = (
+            None
+            if response_format is None
+            else {"json_schema": response_format["json_schema"]["schema"]}
+        )
+        request = RenderedRequest(
+            messages=conversation, tools=formatted_tools or None, constraint=constraint
+        )
+        return _ChatRender(request, conversation, tools, response_format)
+
+    def _chat_messages(
+        self, action: Span, ctx: Context
+    ) -> tuple[list[Span], list[Message]]:
+        """The context's linearized spans, and its and the action's chat messages.
+
+        Raises:
+            ValueError: If no user-role message has non-whitespace text,
+                images, audio, or documents.
+        """
+        linearized_context = ctx.view_for_generation()
+        assert linearized_context is not None, (
+            "Cannot generate from a non-linear context in a FormatterBackend."
+        )
+        # Convert our linearized context into a sequence of chat messages. Template formatters have a standard way of doing this.
+        messages: list[Message] = self.formatter.to_chat_messages(linearized_context)
+        messages.extend(self.formatter.to_chat_messages([action]))
+
+        # Issue #1597: refuse to send an empty user prompt; see
+        # `has_user_content` for why whitespace-only text still counts as empty.
+        if not has_user_content(messages):
+            raise ValueError(
+                "Refusing to call the model: no user-role content in the assembled "
+                "conversation. This usually means a stateless context (e.g. "
+                "SimpleContext) was combined with an empty or whitespace-only "
+                "action; recorded turns are not forwarded to the model."
+            )
+        return linearized_context, messages
+
+    def render_request(
+        self,
+        action: Component[C] | CBlock | ModelOutputThunk,
+        ctx: Context,
+        *,
+        format: type[BaseModelSubclass] | None = None,
+        model_options: dict | None = None,
+        tool_calls: bool = False,
+    ) -> RenderedRequest:
+        """The request `generate_from_context` would send, without sending it.
+
+        The same rendering the generate path uses: for an `Intrinsic`, taken
+        after its rewriter. An `Intrinsic` with no adapter registered under its
+        name renders with the `io_config` it declares (an adapter function not
+        yet trained). Audio URLs in a chat context are fetched inline.
+
+        Args:
+            action: The component to generate from, passed separately from `ctx`.
+            ctx: The rest of the context, excluding `action` (a chat context).
+            format: A response format for structured outputs (chat path only).
+            model_options: Per-call model options.
+            tool_calls: Whether the call exposes tools to the model.
+
+        Returns:
+            The request, as the generate path would send it.
+
+        Raises:
+            NotImplementedError: For a non-chat context, or for a `Requirement`
+                action (whose rerouting to a requirement adapter is the
+                generate path's decision).
+            ValueError: For an `Intrinsic` with no adapter registered and no
+                `io_config`; or when the conversation is empty or, on the
+                intrinsic path, carries audio.
+            TypeError: If the registered adapter is not a composed `Adapter`.
+        """
+        if not ctx.is_chat_context:
+            raise NotImplementedError("render_request needs a chat context.")
+        if isinstance(action, Requirement):
+            raise NotImplementedError(
+                "render_request does not render a Requirement: rerouting it to "
+                "a requirement adapter is decided when generating."
+            )
+        if isinstance(action, Intrinsic):
+            model_opts = self._simplify_and_merge(model_options, is_chat_context=True)
+            adapter = self._find_adapter(action.intrinsic_name)
+            if adapter is None:
+                if action.io_config is None:
+                    raise ValueError(
+                        f"backend ({self}) has no adapter for processing adapter "
+                        f"function: {action.intrinsic_name}, and the call declares "
+                        "no io_config to render it with"
+                    )
+                adapter_name, config = action.intrinsic_name, action.io_config
+            else:
+                if not isinstance(adapter, _AdapterCore):
+                    raise TypeError(
+                        "OpenAIBackend only supports a composed Adapter, "
+                        f"got: {type(adapter).__name__}"
+                    )
+                adapter_name, config = self._intrinsic_adapter_name_and_config(adapter)
+            _, messages = self._intrinsic_messages(ctx)
+            return self._render_intrinsic(
+                action,
+                ctx,
+                messages,
+                adapter_name=adapter_name,
+                intrinsic_config=config,
+                model_options=model_opts,
+                tool_calls=tool_calls,
+            ).request
+        model_opts = self._simplify_and_merge(model_options, is_chat_context=True)
+        _, messages = self._chat_messages(action, ctx)
+        return self._render_chat(
+            action,
+            ctx,
+            messages,
+            model_opts=model_opts,
+            _format=format,
+            tool_calls=tool_calls,
+        ).request
+
+    async def _generate_from_chat_context_standard(
+        self,
+        action: Span,
+        ctx: Context,
+        *,
+        _format: type[BaseModelSubclass]
+        | None = None,  # Type[BaseModelSubclass] is a class object of a subclass of BaseModel
+        model_options: dict | None = None,
+        tool_calls: bool = False,
+    ) -> ModelOutputThunk:
+        model_opts = self._simplify_and_merge(
+            model_options, is_chat_context=ctx.is_chat_context
+        )
+        linearized_context, messages = self._chat_messages(action, ctx)
+
+        # Resolve any audio URLs off-thread so the sync serializer below hits the cache
+        # instead of blocking the event loop on a download.
+        await prefetch_audio_urls(messages)
+
+        render = self._render_chat(
+            action,
+            ctx,
+            messages,
+            model_opts=model_opts,
+            _format=_format,
+            tool_calls=tool_calls,
+        )
+        conversation, tools = render.conversation, render.tools
+        extra_params: dict[str, Any] = {}
+        if render.response_format is not None:
+            extra_params["response_format"] = render.response_format
+        formatted_tools = render.request.tools or []
         use_tools = len(formatted_tools) > 0
 
         # NOTE: don't pass THINKING to non-reasoning models (e.g. gpt-4o).
