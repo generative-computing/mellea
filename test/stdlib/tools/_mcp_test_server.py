@@ -4,9 +4,9 @@
 """Minimal MCP server for the transport tests in `test_mcp_transports.py`.
 
 Usage:
-    python mcp_test_server.py stdio
-    python mcp_test_server.py streamable_http <port>
-    python mcp_test_server.py sse <port>
+    python _mcp_test_server.py stdio
+    python _mcp_test_server.py streamable_http <port>
+    python _mcp_test_server.py sse <port>
 """
 
 import sys

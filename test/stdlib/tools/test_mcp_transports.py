@@ -5,7 +5,7 @@
 
 `test_mcp.py` mocks `_open_session`, so the transport code (HTTP client
 construction, stream unpacking, session setup) never runs there. These tests
-start `mcp_test_server.py` in a subprocess and talk to it over stdio,
+start `_mcp_test_server.py` in a subprocess and talk to it over stdio,
 Streamable HTTP and SSE.
 """
 
@@ -28,7 +28,7 @@ from mellea.stdlib.tools.mcp import (
 
 pytestmark = pytest.mark.integration
 
-_SERVER = str(Path(__file__).with_name("mcp_test_server.py"))
+_SERVER = str(Path(__file__).with_name("_mcp_test_server.py"))
 
 
 def _free_port() -> int:

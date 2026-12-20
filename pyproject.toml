@@ -119,7 +119,7 @@ backends = ["mellea[watsonx,hf,litellm]"]
 
 hooks = [
     # cpex >= 0.2 will change the api and silently break plugins.
-    "cpex>=0.1.0,<0.2",
+    "cpex>=0.1.4,<0.2",
     "grpcio>=1.78.0",
 ]
 
