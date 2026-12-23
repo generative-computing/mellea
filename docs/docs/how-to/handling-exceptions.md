@@ -86,6 +86,45 @@ A requirement that fails on every attempt usually indicates one of:
 - The `validation_fn` has a bug (returns `False` unconditionally or has a logic error).
 - The requirement is genuinely contradictory with the instruction.
 
+### Subsample exceptions: `SamplingResult.exceptions`
+
+Sampling is best effort: if a subsample raises an exception (for example, a transient
+backend `ConnectionError`) after at least one attempt has already completed in that
+branch or a concurrent branch, Mellea logs the error at `WARNING` level and records it
+in `SamplingResult.exceptions` instead of discarding it or aborting the other branches.
+If every subsample raises without completing a single attempt, the first exception is
+re-raised.
+
+Use `return_sampling_results=True` to distinguish a pure budget exhaustion from a run
+where one or more subsamples errored:
+
+```python
+# Requires: mellea
+# Returns: SamplingResult
+from mellea import start_session
+from mellea.stdlib.sampling import RejectionSamplingStrategy
+
+m = start_session()
+result = m.instruct(
+    "Write a haiku about the ocean.",
+    requirements=["Use exactly three lines."],
+    strategy=RejectionSamplingStrategy(loop_budget=3),
+    return_sampling_results=True,
+)
+
+if result.exceptions:
+    print(f"{len(result.exceptions)} subsample(s) raised an exception:")
+    for exc in result.exceptions:
+        print(f"  {type(exc).__name__}: {exc}")
+
+if result.success:
+    print(str(result.result))
+else:
+    print(
+        f"Failed after {len(result.sample_generations)} completed attempt(s)."
+    )
+```
+
 ### Precondition failures: `PreconditionException`
 
 When `precondition_requirements` are attached to a `@generative` call, Mellea

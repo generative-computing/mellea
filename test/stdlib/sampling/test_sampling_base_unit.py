@@ -878,5 +878,133 @@ async def test_other_strategies_still_accept_simple_context(strategy_cls):
     assert backend.calls == 3
 
 
+# --- Subsample exception recording (#1896) ---
+
+
+async def test_subsample_exception_after_failed_attempt_is_recorded_and_logged(caplog):
+    """When attempt 1 fails validation and attempt 2 raises, return failed result with exception recorded."""
+    calls = 0
+    backend = Mock()
+
+    async def fail_then_raise(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            action = args[0] if args else kwargs["action"]
+            output = ModelOutputThunk("attempt 1")
+            output._generate_log = GenerateLog()
+            return output, kwargs["ctx"].add(action).add(output)
+        raise ConnectionError("backend dropped connection")
+
+    backend.generate_from_context = fail_then_raise
+
+    strategy = RejectionSamplingStrategy(loop_budget=3, concurrency_budget=1)
+    with caplog.at_level("WARNING"):
+        result = await strategy.sample(
+            action=Instruction(description="x"),
+            context=ChatContext(),
+            backend=backend,
+            requirements=[_ALWAYS_FAIL],
+            show_progress=False,
+        )
+
+    assert result.success is False
+    assert len(result.sample_generations) == 1
+    assert calls == 2  # branch stopped after raising; attempt 3 was not run
+    assert len(result.exceptions) == 1
+    assert isinstance(result.exceptions[0], ConnectionError)
+    assert "backend dropped connection" in str(result.exceptions[0])
+    assert "backend dropped connection" in caplog.text
+
+
+async def test_concurrent_subsample_exception_recorded_when_other_branch_succeeds(
+    caplog,
+):
+    """When one concurrent branch raises and another succeeds, return success and record the exception."""
+    calls = 0
+    backend = Mock()
+
+    async def one_raises_one_succeeds(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(0.01)
+            raise ConnectionError("branch 1 failed")
+        await asyncio.sleep(0.05)
+        action = args[0] if args else kwargs["action"]
+        output = ModelOutputThunk("good")
+        output._generate_log = GenerateLog()
+        return output, kwargs["ctx"].add(action).add(output)
+
+    backend.generate_from_context = one_raises_one_succeeds
+
+    always_pass = Requirement(
+        "always_pass", validation_fn=lambda _ctx: ValidationResult(result=True)
+    )
+    strategy = RejectionSamplingStrategy(loop_budget=1, concurrency_budget=2)
+
+    with caplog.at_level("WARNING"):
+        result = await strategy.sample(
+            action=Instruction(description="x"),
+            context=ChatContext(),
+            backend=backend,
+            requirements=[always_pass],
+            show_progress=False,
+        )
+
+    assert result.success is True
+    assert len(result.exceptions) == 1
+    assert isinstance(result.exceptions[0], ConnectionError)
+    assert "branch 1 failed" in caplog.text
+
+
+async def test_concurrent_subsample_exception_recorded_when_other_branch_exhausts_budget():
+    """When one concurrent branch raises and another exhausts budget without success, record the exception."""
+    calls = 0
+    backend = Mock()
+
+    async def one_raises_one_fails(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("branch 1 error")
+        action = args[0] if args else kwargs["action"]
+        output = ModelOutputThunk(f"attempt {calls}")
+        output._generate_log = GenerateLog()
+        return output, kwargs["ctx"].add(action).add(output)
+
+    backend.generate_from_context = one_raises_one_fails
+
+    strategy = RejectionSamplingStrategy(loop_budget=2, concurrency_budget=2)
+    result = await strategy.sample(
+        action=Instruction(description="x"),
+        context=ChatContext(),
+        backend=backend,
+        requirements=[_ALWAYS_FAIL],
+        show_progress=False,
+    )
+
+    assert result.success is False
+    assert len(result.sample_generations) == 2
+    assert len(result.exceptions) == 1
+    assert isinstance(result.exceptions[0], ConnectionError)
+
+
+async def test_sampling_result_exceptions_empty_when_no_errors(mocked_context_backend):
+    """SamplingResult.exceptions is an empty list when no subsample raises."""
+    always_pass = Requirement(
+        "always_pass", validation_fn=lambda _ctx: ValidationResult(result=True)
+    )
+    result = await RejectionSamplingStrategy(loop_budget=1).sample(
+        action=Instruction(description="x"),
+        context=ChatContext(),
+        backend=mocked_context_backend,
+        requirements=[always_pass],
+        show_progress=False,
+    )
+    assert result.success is True
+    assert result.exceptions == []
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

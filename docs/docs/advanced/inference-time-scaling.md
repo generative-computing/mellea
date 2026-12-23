@@ -51,6 +51,7 @@ With `return_sampling_results=True`, `instruct()` returns a `SamplingResult` wit
 - `result.success` — whether any attempt passed all requirements
 - `result.result` — the passing output (if any)
 - `result.sample_generations` — all intermediate generations
+- `result.exceptions` — any non-cancellation exceptions raised by subsamples when at least one attempt completed
 
 Without `return_sampling_results=True`, `instruct()` returns a `ModelOutputThunk`
 directly (the last generation, regardless of whether validation passed).

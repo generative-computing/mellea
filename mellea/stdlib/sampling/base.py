@@ -126,6 +126,7 @@ def _get_sampling_result(
         ],
         int,
     ],
+    exceptions: Sequence[BaseException] | None = None,
 ) -> SamplingResult[S]:
     """Aggregate per-iteration slices into a SamplingResult.
 
@@ -163,6 +164,7 @@ def _get_sampling_result(
         sample_validations=sample_validations,
         sample_actions=sample_actions,
         sample_contexts=sample_contexts,
+        exceptions=exceptions,
     )
 
 
@@ -445,24 +447,26 @@ class BaseSamplingStrategy(SamplingStrategy):
                 if progress_indicator is not None:
                     progress_indicator.close()
 
-            # If no slices made it through, surface the first non-cancellation
-            # exception from a producer rather than letting the empty-slices
-            # state crash later in SamplingResult with a misleading assertion.
-            for r in producer_results:
-                if isinstance(r, BaseException) and not isinstance(
-                    r, asyncio.CancelledError
-                ):
-                    flog.warning("A concurrent subsample raised an exception: %s", r)
+            # Collect non-cancellation exceptions raised by subsample producers.
+            # Log every exception (default instruct() callers do not inspect
+            # SamplingResult), re-raise the first if no attempts completed, and
+            # otherwise attach them to SamplingResult.exceptions.
+            subsample_exceptions: list[BaseException] = [
+                r
+                for r in producer_results
+                if isinstance(r, BaseException)
+                and not isinstance(r, asyncio.CancelledError)
+            ]
+            for exc in subsample_exceptions:
+                flog.warning("A concurrent subsample raised an exception: %s", exc)
 
-            if not slices:
-                for r in producer_results:
-                    if isinstance(r, BaseException) and not isinstance(
-                        r, asyncio.CancelledError
-                    ):
-                        raise r
+            if not slices and subsample_exceptions:
+                raise subsample_exceptions[0]
 
             s_result = _get_sampling_result(
-                slices=slices, select_from_failure=self.select_from_failure
+                slices=slices,
+                select_from_failure=self.select_from_failure,
+                exceptions=subsample_exceptions,
             )
 
             if s_result.success:

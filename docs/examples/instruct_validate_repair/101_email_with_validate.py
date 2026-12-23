@@ -34,3 +34,8 @@ else:
     print(
         f"===> Requirement for this sample: \n{req_print(email_v2_samples.sample_validations[selected_index])}"
     )
+
+if email_v2_samples.exceptions:
+    print("===> Subsample exceptions encountered during sampling:")
+    for exc in email_v2_samples.exceptions:
+        print(f"  - {type(exc).__name__}: {exc}")
