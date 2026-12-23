@@ -361,5 +361,37 @@ def test_s2_best_attempt_skips_detail_when_reason_equals_description():
     assert action.content.count("State the opening time.") == 1
 
 
+def test_sofai_repair_requires_chat_context():
+    """SOFAISamplingStrategy.repair() raises TypeError for non-ChatContext inputs."""
+    from mellea.stdlib.context import SimpleContext
+
+    with pytest.raises(TypeError, match="SimpleContext"):
+        SOFAISamplingStrategy.repair(ChatContext(), SimpleContext(), [], [], [[]])
+
+
+async def test_sofai_sample_requires_chat_context_before_generation():
+    """SOFAISamplingStrategy.sample() raises TypeError up front for non-ChatContext."""
+    from mellea.stdlib.context import SimpleContext
+
+    s1 = MagicMock(spec=Backend)
+    s2 = MagicMock(spec=Backend)
+    strategy = SOFAISamplingStrategy(s1, s2, loop_budget=2)
+
+    with pytest.raises(TypeError) as exc_info:
+        await strategy.sample(
+            action=Instruction(description="x"),
+            context=SimpleContext(),
+            backend=s1,
+            requirements=[],
+            show_progress=False,
+        )
+
+    assert "SOFAISamplingStrategy" in str(exc_info.value)
+    assert "SimpleContext" in str(exc_info.value)
+    assert "ChatContext" in str(exc_info.value)
+    s1.generate_from_context.assert_not_called()
+    s2.generate_from_context.assert_not_called()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

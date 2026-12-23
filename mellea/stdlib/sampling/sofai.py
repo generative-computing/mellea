@@ -57,6 +57,17 @@ _GENERIC_VALIDATION_REASONS = frozenset(
 )
 
 
+def _require_chat_context(context: Context) -> None:
+    """Validate that the context is a `ChatContext` for SOFAI."""
+    if not isinstance(context, ChatContext):
+        raise TypeError(
+            "SOFAISamplingStrategy requires a ChatContext for conversation "
+            f"management, but got {type(context).__name__}. Use "
+            "MelleaSession(backend, ChatContext()) or "
+            "start_session(ctx=ChatContext())."
+        )
+
+
 class SOFAISamplingStrategy(SamplingStrategy):
     """SOFAI (Slow and Fast AI) two-solver sampling strategy.
 
@@ -152,10 +163,11 @@ class SOFAISamplingStrategy(SamplingStrategy):
 
         Returns:
             Tuple of (Message component with repair feedback, new context).
+
+        Raises:
+            TypeError: If `new_ctx` is not a `ChatContext`.
         """
-        assert isinstance(new_ctx, ChatContext), (
-            "SOFAI requires ChatContext for conversation continuity."
-        )
+        _require_chat_context(new_ctx)
 
         # Extract failed requirements with their validation reasons
         failed_items = [(req, val) for req, val in past_val[-1] if not val.as_bool()]
@@ -676,13 +688,14 @@ class SOFAISamplingStrategy(SamplingStrategy):
 
         Returns:
             SamplingResult with success status and all generation history.
+
+        Raises:
+            TypeError: If `context` is not a `ChatContext`.
         """
         # ---------------------------------------------------------------------
         # Setup and Validation
         # ---------------------------------------------------------------------
-        assert isinstance(context, ChatContext), (
-            "SOFAI requires ChatContext for conversation management."
-        )
+        _require_chat_context(context)
 
         flog = MelleaLogger.get_logger()
 

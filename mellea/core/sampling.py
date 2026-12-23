@@ -49,6 +49,8 @@ class SamplingResult(CBlock, Generic[S]):
             results; each inner list contains one tuple per requirement evaluated.
         sample_actions (Sequence[SampleActionType] | None): The actions used to produce each generation.
         sample_contexts (list[Context] | None): The contexts associated with each generation.
+        exceptions (Sequence[BaseException] | None): Non-cancellation exceptions raised by
+            subsamples during sampling when at least one attempt was produced.
 
     Attributes:
         result_index (int): Index into `sample_generations` identifying the chosen final output.
@@ -61,6 +63,8 @@ class SamplingResult(CBlock, Generic[S]):
             always a list (`None` input is normalised to `[]`).
         sample_contexts (list[Context]): The contexts associated with each generation;
             always a list (`None` input is normalised to `[]`).
+        exceptions (list[BaseException]): Exceptions raised by subsamples that terminated early
+            while other attempts completed; always a list (`None` input is normalised to `[]`).
     """
 
     def __init__(
@@ -73,6 +77,7 @@ class SamplingResult(CBlock, Generic[S]):
         | None = None,
         sample_actions: Sequence[SampleActionType] | None = None,
         sample_contexts: list[Context] | None = None,
+        exceptions: Sequence[BaseException] | None = None,
     ):
         """Initialize SamplingResult with the chosen output index, success flag, and generation history."""
         if sample_generations is None:
@@ -84,6 +89,7 @@ class SamplingResult(CBlock, Generic[S]):
         sample_actions = list(sample_actions) if sample_actions is not None else []
         if sample_contexts is None:
             sample_contexts = []
+        exceptions_list = list(exceptions) if exceptions is not None else []
 
         assert result_index is not None
         assert (
@@ -99,6 +105,7 @@ class SamplingResult(CBlock, Generic[S]):
         self.sample_validations = sample_validations
         self.sample_actions = sample_actions
         self.sample_contexts = sample_contexts
+        self.exceptions = exceptions_list
 
     @property
     def result(self) -> ComputedModelOutputThunk[S]:
