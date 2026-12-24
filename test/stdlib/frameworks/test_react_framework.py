@@ -183,6 +183,27 @@ async def test_react_tools_from_model_options_merged():
 
 
 @pytest.mark.asyncio
+async def test_react_does_not_mutate_caller_tools_list():
+    """Tools merged from model_options must not be written into the caller's list."""
+    base = _make_tool("base")
+    extra = _make_tool("extra_tool")
+    caller_tools = [base]
+    backend = ScriptedBackend([_final_answer_call("ok"), _final_answer_call("ok")])
+
+    for _ in range(2):
+        await react(
+            goal="g",
+            context=ChatContext(),
+            backend=backend,
+            tools=caller_tools,
+            model_options={ModelOption.TOOLS: [extra]},
+            loop_budget=5,
+        )
+
+    assert caller_tools == [base]
+
+
+@pytest.mark.asyncio
 async def test_react_format_triggers_second_generation():
     """When format is set, a second generation call is made after final_answer."""
     backend = ScriptedBackend(
