@@ -234,6 +234,10 @@ class SamplingStrategy(abc.ABC):
                     sampling_id=sampling_id,
                     show_progress=show_progress,
                 )
+                # The result index is authoritative; keep the legacy flag for log readers.
+                selected_log = s_result.result.generate_log
+                if selected_log is not None:
+                    selected_log.is_final_result = True
                 return s_result
 
             except BaseException as exc:
