@@ -278,9 +278,10 @@ Documentation lives in `docs/docs/`. The writing guide at
 checklist, and the review process for documentation contributions. Key points:
 
 - Start body content with H2 — Docusaurus renders the frontmatter `title` as the page heading; do not repeat it as an H1 in the body.
-- Omit `.md` extensions from internal links.
+- Use relative links with the `.md` extension for internal docs pages.
 - Tag every fenced code block with a language.
-- Run `npx markdownlint-cli2` and fix all warnings before committing.
+- From the repository root, run `uv run pre-commit run markdownlint --all-files`
+  and fix all reported issues before committing.
 
 ## Getting help
 

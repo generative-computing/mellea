@@ -526,11 +526,14 @@ uv run poe apidocs   # from repo root
 
 ## Linting
 
-All pages under `docs/docs/` must pass `markdownlint` with zero warnings **per page before moving on**.
+All pages under `docs/docs/` must pass the same pinned Markdown lint hook used
+by CI. Run this command from the repository root:
 
 ```bash
-npx markdownlint-cli2 "docs/docs/**/*.md"
+uv run pre-commit run markdownlint --all-files
 ```
+
+Fix every warning on the page you edited before moving on to the next page.
 
 ---
 

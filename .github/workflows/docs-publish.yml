@@ -83,16 +83,6 @@ jobs:
       - name: Run CLI reference tests
         run: uv run pytest tooling/docs-autogen/test_cli_reference.py -v --tb=short
 
-      # -- Validate static docs ------------------------------------------------
-
-      - name: Lint static docs (markdownlint)
-        id: markdownlint
-        run: |
-          set -o pipefail
-          npx --yes markdownlint-cli "docs/docs/**/*.md" --config docs/docs/.markdownlint.json 2>&1 \
-            | tee /tmp/markdownlint.log
-        continue-on-error: true
-
       # -- Validate generated API docs -----------------------------------------
 
       - name: Validate generated API docs
@@ -153,7 +143,6 @@ jobs:
       - name: Write job summary
         if: always()
         env:
-          MARKDOWNLINT_OUTCOME: ${{ steps.markdownlint.outcome }}
           VALIDATE_API_OUTCOME: ${{ steps.validate_api.outcome }}
           AUDIT_COVERAGE_OUTCOME: ${{ steps.audit_coverage.outcome }}
           QUALITY_GATE_OUTCOME: ${{ steps.quality_gate.outcome }}
@@ -164,7 +153,6 @@ jobs:
             echo ""
             echo "| Check | Result |"
             echo "|-------|--------|"
-            echo "| Markdownlint | ${MARKDOWNLINT_OUTCOME} |"
             echo "| API Validation | ${VALIDATE_API_OUTCOME} |"
             echo "| API Coverage | ${AUDIT_COVERAGE_OUTCOME} |"
             echo "| Docstring Quality | ${QUALITY_GATE_OUTCOME} |"
