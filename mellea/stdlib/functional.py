@@ -1110,10 +1110,6 @@ async def aact(
 
             new_ctx = sampling_result.result_ctx
             result = sampling_result.result
-            assert sampling_result.result._generate_log is not None
-            assert sampling_result.result._generate_log.is_final_result, (
-                "generate logs from the final result returned by the sampling strategy must be marked as final"
-            )
 
         # Enforce the input==output context-type convention (issue #1522)
         # BEFORE the success hook fires. A rejected context must emit only the

@@ -325,8 +325,7 @@ class BaseSamplingStrategy(SamplingStrategy):
 
         Raises:
             AssertionError: If `select_from_failure` returns an out-of-range index
-                into `sample_generations`, or if the selected result's
-                `_generate_log` is `None`.
+                into `sample_generations`.
             Exception: If all subsamples raise without producing a result,
                 the first non-cancellation exception is re-raised (e.g. a
                 backend error).
@@ -475,9 +474,6 @@ class BaseSamplingStrategy(SamplingStrategy):
             assert s_result.result_index < len(s_result.sample_generations), (
                 "The select_from_failure method did not return a valid result. It must return an index into failed_results."
             )
-            assert s_result.result._generate_log is not None
-            s_result.result._generate_log.is_final_result = True
-
             return s_result
 
     async def _subsample_iteration(

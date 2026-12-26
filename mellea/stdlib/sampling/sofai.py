@@ -769,8 +769,6 @@ class SOFAISamplingStrategy(SamplingStrategy):
                 # Check for success
                 if all(bool(score[1]) for score in constraint_scores):
                     flog.info(f"SOFAI S1: SUCCESS on attempt {loop_count}")
-                    assert result._generate_log is not None
-                    result._generate_log.is_final_result = True
 
                     # Exit with success
                     return SamplingResult(
@@ -880,10 +878,6 @@ class SOFAISamplingStrategy(SamplingStrategy):
                 validation_results=constraint_scores,
                 backend=backend,
             )
-
-            # Check S2 success
-            assert result._generate_log is not None
-            result._generate_log.is_final_result = True
 
             if all(bool(score[1]) for score in constraint_scores):
                 flog.info("SOFAI S2: SUCCESS")

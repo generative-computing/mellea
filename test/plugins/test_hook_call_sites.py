@@ -2178,14 +2178,14 @@ class TestMajorityVotingHookCallSites:
 
 
 def _make_minimal_sampling_result(
-    context: Context, *, success: bool = True
+    context: Context, *, success: bool = True, value: str = "stub output"
 ) -> SamplingResult:
     """Build the smallest valid SamplingResult from a pre-computed thunk.
 
     Used by TestSamplingWrapperContract to return a handcrafted result without
     running any real sampling machinery.
     """
-    mot = ModelOutputThunk(value="stub output")
+    mot = ModelOutputThunk(value=value)
     glog = GenerateLog()
     glog.prompt = "stub prompt"
     mot._generate_log = glog
@@ -2220,6 +2220,54 @@ class _MinimalStrategy(RejectionSamplingStrategy):
 
 class TestSamplingWrapperContract:
     """The `SamplingStrategy.sample` wrapper fires lifecycle hooks regardless of subclass implementation."""
+
+    @pytest.mark.parametrize("with_log", [True, False])
+    async def test_loop_end_preserves_selected_result_and_legacy_log(
+        self, with_log: bool
+    ) -> None:
+        """Selection comes from result_index, not the last attempt or its log."""
+        observed: list[Any] = []
+
+        @hook("sampling_loop_end")
+        async def recorder(payload: Any, ctx: Any) -> Any:
+            observed.append(payload)
+            return None
+
+        register(recorder)
+        context = SimpleContext()
+        selected = _make_minimal_sampling_result(context, value="selected").result
+        last_attempt = _make_minimal_sampling_result(context, value="last").result
+        if not with_log:
+            selected._generate_log = None
+
+        async def _impl(action, context, backend, requirements, **kwargs):
+            return SamplingResult(
+                result_index=0,
+                success=False,
+                sample_generations=[selected, last_attempt],
+                sample_validations=[[], []],
+                sample_actions=[action, action],
+                sample_contexts=[context, context],
+            )
+
+        result = await _MinimalStrategy(_impl).sample(
+            Instruction("Keep the first attempt"),
+            context=context,
+            backend=_MockBackend(),
+            requirements=[],
+            show_progress=False,
+        )
+
+        assert result.result is selected
+        assert len(observed) == 1
+        assert observed[0].final_result.value == "selected"
+        if with_log:
+            assert selected.generate_log is not None
+            assert selected.generate_log.is_final_result is True
+        else:
+            assert selected.generate_log is None
+        assert last_attempt.generate_log is not None
+        assert last_attempt.generate_log.is_final_result is False
 
     async def test_loop_start_fires_from_wrapper_not_subclass(self) -> None:
         """sampling_loop_start fires even when only _sample is overridden."""
