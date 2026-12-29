@@ -16,6 +16,7 @@ import mellea.stdlib.tools.interpreter as _interpreter_mod
 from mellea.stdlib.tools import CapabilityPolicy, ExecutionResult, python_tool
 from mellea.stdlib.tools.interpreter import (
     LLMSandboxEnvironment,
+    UnsafeEnvironment,
     _needs_matplotlib_preamble,
     _scan_artifacts,
     _validate_package_names,
@@ -1042,6 +1043,34 @@ def test_docker_export_directory_artifact(monkeypatch, tmp_path: Path):
     assert artifact.path.is_dir()
     assert artifact.size_bytes is None, "directory artifact should have size_bytes=None"
     assert {p.name for p in artifact.path.iterdir()} == {"a.txt", "b.txt"}
+
+
+# endregion
+
+
+# region non-ASCII code and output
+
+
+def test_unsafe_env_writes_source_as_utf8(monkeypatch):
+    """Code is written as UTF-8 whatever the locale encoding (cp1252 on Windows)."""
+    real_ntf = _interpreter_mod.tempfile.NamedTemporaryFile
+
+    def cp1252_default(*args, **kwargs):
+        kwargs.setdefault("encoding", "cp1252")
+        return real_ntf(*args, **kwargs)
+
+    monkeypatch.setattr(_interpreter_mod.tempfile, "NamedTemporaryFile", cp1252_default)
+    result = UnsafeEnvironment().execute('s = "café → 中"\nprint(len(s))')
+    assert result.success, result.stderr or result.skip_message
+    assert result.stdout == "8"
+
+
+def test_unsafe_env_non_ascii_stdout(monkeypatch):
+    """Non-ASCII output survives a legacy stdio encoding such as cp1252."""
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    result = UnsafeEnvironment().execute('print("→ 中文")')
+    assert result.success, result.stderr
+    assert result.stdout == "→ 中文"
 
 
 # endregion

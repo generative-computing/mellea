@@ -385,7 +385,11 @@ class UnsafeEnvironment(ExecutionEnvironment):
         return "local" if self.policy is not None else "local_unsafe"
 
     def _execute_subprocess(self, code: str, timeout: int) -> ExecutionResult:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+        # Python reads source files as UTF-8 (PEP 3120), so write them as UTF-8
+        # rather than in the locale encoding (cp1252 on most Windows installs).
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", delete=False, encoding="utf-8"
+        ) as f:
             f.write(code)
             temp_file = f.name
         os.chmod(
@@ -397,6 +401,11 @@ class UnsafeEnvironment(ExecutionEnvironment):
                 [sys.executable, temp_file],
                 capture_output=True,
                 text=True,
+                # Pin the child's stdio to UTF-8 so non-ASCII output does not
+                # fail under a legacy console code page, and decode it to match.
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                 timeout=timeout,
                 cwd=self.working_directory,
             )
