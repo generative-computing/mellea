@@ -5,8 +5,9 @@
 
 import dataclasses
 import re
+import textwrap
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Literal
 
 from mellea.stdlib.tools.execution_policy import (
@@ -142,6 +143,48 @@ def _extract_code_from_tool_call(tool_call: ModelToolCall) -> str | None:
     return None
 
 
+_PYTHON_FENCE_TAGS = frozenset({"python", "python3", "py", "py3"})
+
+_FENCE_OPEN = re.compile(r"(?P<fence>```?)(?P<info>[^\n`]*)\n")
+_FENCE_CLOSE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{2,})", re.MULTILINE)
+
+
+def _iter_fenced_blocks(content: str) -> Iterator[tuple[list[str], str]]:
+    """Yield the info-string words and dedented body of each fenced block, in order.
+
+    A fence at the start of a line, indented or not, always opens a block. A
+    fence later in a line opens one only with a Python tag, or with no tag when
+    nothing before it on that line is inline code, so the closing backticks of
+    inline code are not read as an opening fence. A block closes at the next
+    line that starts with at least as many backticks, indented no more than
+    three columns past the opening fence, so a fence nested deeper inside the
+    code (for example in a docstring) does not end it. Unclosed blocks are
+    skipped.
+    """
+    pos = 0
+    while opening := _FENCE_OPEN.search(content, pos):
+        prefix = content[content.rfind("\n", 0, opening.start()) + 1 : opening.start()]
+        info = opening.group("info").split()
+        pos = opening.end("fence")
+        if (
+            prefix.strip()
+            and not (info and info[0].lower() in _PYTHON_FENCE_TAGS)
+            and (info or "`" in prefix)
+        ):
+            continue
+        indent = 0 if prefix.strip() else len(prefix)
+        fence_len = len(opening.group("fence"))
+        for closing in _FENCE_CLOSE.finditer(content, opening.end()):
+            if (
+                len(closing.group("indent")) <= indent + 3
+                and len(closing.group("fence")) >= fence_len
+            ):
+                body = content[opening.end() : closing.start()]
+                yield info, textwrap.dedent(body).strip()
+                pos = closing.end()
+                break
+
+
 def _has_python_code_listing(ctx: Context) -> ValidationResult:
     """Extract Python code from context, checking both text blocks and tool_calls.
 
@@ -170,24 +213,18 @@ def _has_python_code_listing(ctx: Context) -> ValidationResult:
     if last_output.value is not None:
         content = last_output.value
 
-        # Look for code blocks with python specifier
-        # Pattern for ```python / ```python3 / ```py / ```py3 / `python blocks (Markdown and RST),
-        # case-insensitive, as GitHub Linguist and Pygments resolve these tags to Python
-        python_blocks = re.findall(
-            r"```?(?:python|py)3?\s*\n(.*?)\n```?", content, re.DOTALL | re.IGNORECASE
-        )
-
-        # Pattern for generic ``` / ` blocks (Markdown and RST)
-        generic_blocks = re.findall(r"```?\s*\n(.*?)\n```?", content, re.DOTALL)
-
-        # Add python blocks with high priority
-        for block in python_blocks:
-            all_blocks.append((block.strip(), _score_code_block(block.strip()) + 10))
-
-        # Add generic blocks if they look like Python
-        for block in generic_blocks:
-            block = block.strip()
-            if block and any(
+        # Walk the fenced blocks (Markdown ``` and RST-style ``) in order, so the
+        # closing fence of one block is never read as the opening of the next, and
+        # allow fences indented inside list items. Tags are matched
+        # case-insensitively: python, python3, py and py3 are the tags GitHub
+        # Linguist and Pygments resolve to Python. Untagged blocks count when they
+        # look like Python; blocks tagged with another language are skipped.
+        for info, block in _iter_fenced_blocks(content):
+            if not block:
+                continue
+            if info and info[0].lower() in _PYTHON_FENCE_TAGS:
+                all_blocks.append((block, _score_code_block(block) + 10))
+            elif not info and any(
                 keyword in block
                 for keyword in ["def ", "class ", "import ", "print(", "if __name__"]
             ):
